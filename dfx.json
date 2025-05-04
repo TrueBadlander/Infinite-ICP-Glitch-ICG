@@ -1,0 +1,26 @@
+{
+  "canisters": {
+    "ICG_backend": {
+      "main": "src/ICG_backend/main.mo",
+      "type": "motoko"
+    },
+    "ICG_frontend": {
+      "dependencies": [
+        "ICG_backend"
+      ],
+      "source": [
+        "src/ICG_frontend/dist"
+      ],
+      "type": "assets",
+      "workspace": "ICG_frontend"
+    }
+  },
+  "defaults": {
+    "build": {
+      "args": "",
+      "packtool": ""
+    }
+  },
+  "output_env_file": ".env",
+  "version": 1
+}
