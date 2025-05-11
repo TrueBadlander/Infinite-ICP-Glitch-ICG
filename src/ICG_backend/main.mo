@@ -79,13 +79,13 @@ actor class DexTaxLedger(init : {
     amount : Tokens;
   };
 
-  // Modified Tax type to include swap timing
+  // Modified Tax type to focus on ICG token taxation
   public type Tax = CommonFields and {
     from : Account;
     to : Account; // Treasury account
     amount : Tokens;
     trade_type : { #Buy; #Sell };
-    swap_timing : { #PreSwap; #PostSwap }; // New field to track when tax is collected
+    token_type : { #ICG }; // Specify we're only handling ICG tokens
   };
 
   public type Allowance = { allowance : Nat; expires_at : ?Nat64 };
@@ -193,15 +193,15 @@ actor class DexTaxLedger(init : {
     };
   };
 
-  // Modified tax calculation to handle pre/post swap
+  // Modified tax calculation to handle ICG-only taxation
   func calculateTax(amount : Tokens, tradeType : { #Buy; #Sell }) : Tokens {
     switch(tradeType) {
       case (#Buy) {
-        // For buys, tax is calculated on the input amount before swap
+        // For buys, we tax the ICG tokens being received
         amount * init.tax_rate / 100
       };
       case (#Sell) {
-        // For sells, tax is calculated on the output amount after swap
+        // For sells, we tax the ICG tokens being sold
         amount * init.tax_rate / 100
       };
     }
@@ -504,24 +504,22 @@ actor class DexTaxLedger(init : {
           
           switch(tradeType) {
             case (#Buy) {
-              // For buys, collect tax before the swap
+              // For buys, we tax the ICG tokens being received by the buyer
               let taxAmount = calculateTax(args.amount, #Buy);
               let _ = recordTaxTransaction(
-                args.from, 
-                taxAmount, 
-                #Buy, 
-                #PreSwap,
+                args.to, // Tax the buyer's received tokens
+                taxAmount,
+                #Buy,
                 now
               );
             };
             case (#Sell) {
-              // For sells, collect tax after the swap
+              // For sells, we tax the ICG tokens being sold
               let taxAmount = calculateTax(args.amount, #Sell);
               let _ = recordTaxTransaction(
-                args.from, 
-                taxAmount, 
-                #Sell, 
-                #PostSwap,
+                args.from, // Tax the seller's tokens
+                taxAmount,
+                #Sell,
                 now
               );
             };
@@ -897,4 +895,24 @@ created_at_time : ?Timestamp;
 
         return { transactions = Array.freeze(result) };
     };
+
+  // Add DEX integration hooks for KongSwap
+  public type DexIntegration = {
+    dex_principal : Principal;
+    integration_type : { #KongSwap };
+    tax_collection_mode : { #ICGOnly };
+  };
+
+  // Function to register DEX integration details
+  public shared({ caller }) func registerDexIntegration(
+    integration : DexIntegration
+  ) : async Result<(), Text> {
+    if (caller != init.minting_account.owner) {
+      return #Err("Only the token admin can register DEX integrations");
+    };
+    
+    // Store DEX integration details
+    dexRegistry.put(integration.dex_principal, true);
+    #Ok(());
+  };
 };
