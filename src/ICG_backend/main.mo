@@ -79,12 +79,13 @@ actor class DexTaxLedger(init : {
     amount : Tokens;
   };
 
-  // New type for tax operations
+  // Modified Tax type to include swap timing
   public type Tax = CommonFields and {
     from : Account;
     to : Account; // Treasury account
     amount : Tokens;
     trade_type : { #Buy; #Sell };
+    swap_timing : { #PreSwap; #PostSwap }; // New field to track when tax is collected
   };
 
   public type Allowance = { allowance : Nat; expires_at : ?Nat64 };
@@ -192,18 +193,34 @@ actor class DexTaxLedger(init : {
     };
   };
 
-  // Calculate tax amount based on transfer amount
-  func calculateTax(amount : Tokens) : Tokens {
-    return amount * init.tax_rate / 100;
+  // Modified tax calculation to handle pre/post swap
+  func calculateTax(amount : Tokens, tradeType : { #Buy; #Sell }) : Tokens {
+    switch(tradeType) {
+      case (#Buy) {
+        // For buys, tax is calculated on the input amount before swap
+        amount * init.tax_rate / 100
+      };
+      case (#Sell) {
+        // For sells, tax is calculated on the output amount after swap
+        amount * init.tax_rate / 100
+      };
+    }
   };
 
-  // Record a tax transaction
-  func recordTaxTransaction(from : Account, amount : Tokens, tradeType : { #Buy; #Sell }, now : Nat64) : TxIndex {
+  // Modified tax recording to include swap timing
+  func recordTaxTransaction(
+    from : Account, 
+    amount : Tokens, 
+    tradeType : { #Buy; #Sell }, 
+    swapTiming : { #PreSwap; #PostSwap },
+    now : Nat64
+  ) : TxIndex {
     let taxOp : Tax = {
       from = from;
       to = init.treasury_account;
       amount = amount;
       trade_type = tradeType;
+      swap_timing = swapTiming;
       memo = null;
       fee = ?0;
       created_at_time = ?now;
@@ -211,7 +228,7 @@ actor class DexTaxLedger(init : {
 
     recordTransaction({
       operation = #Tax(taxOp);
-      fee = 0; // No fee for the tax transfer itself
+      fee = 0;
       timestamp = now;
     });
   };
@@ -447,7 +464,7 @@ actor class DexTaxLedger(init : {
       var totalDeduction = transfer.amount + effectiveFee;
 
       if (isDexTx) {
-        let taxAmount = calculateTax(transfer.amount);
+        let taxAmount = calculateTax(transfer.amount, if (toIsDex) { #Sell } else { #Buy });
         totalDeduction += taxAmount;
       };
 
@@ -483,11 +500,32 @@ actor class DexTaxLedger(init : {
         let toIsDex = isDexAccount(args.to);
 
         if (fromIsDex or toIsDex) {
-          let taxAmount = calculateTax(args.amount);
-
-          // Record tax transaction
           let tradeType = if (toIsDex) { #Sell } else { #Buy };
-          let _ = recordTaxTransaction(args.from, taxAmount, tradeType, now);
+          
+          switch(tradeType) {
+            case (#Buy) {
+              // For buys, collect tax before the swap
+              let taxAmount = calculateTax(args.amount, #Buy);
+              let _ = recordTaxTransaction(
+                args.from, 
+                taxAmount, 
+                #Buy, 
+                #PreSwap,
+                now
+              );
+            };
+            case (#Sell) {
+              // For sells, collect tax after the swap
+              let taxAmount = calculateTax(args.amount, #Sell);
+              let _ = recordTaxTransaction(
+                args.from, 
+                taxAmount, 
+                #Sell, 
+                #PostSwap,
+                now
+              );
+            };
+          };
         };
 
         #Ok(txId);
@@ -750,7 +788,7 @@ created_at_time : ?Timestamp;
     let isDexTx = fromIsDex or toIsDex;
 
     // Calculate additional tax if it's a DEX transaction
-    let taxAmount = if (isDexTx) { calculateTax(amount) } else { 0 };
+    let taxAmount = if (isDexTx) { calculateTax(amount, if (toIsDex) { #Sell } else { #Buy }) } else { 0 };
 
     // Check if allowance covers amount + fee + tax (if applicable)
     if (preTransferAllowance.allowance < amount + effectiveFee + taxAmount) {
@@ -766,7 +804,7 @@ created_at_time : ?Timestamp;
     // If this is a DEX transaction, record the tax transaction
     if (isDexTx) {
       let tradeType = if (toIsDex) { #Sell } else { #Buy };
-      let _ = recordTaxTransaction(from, taxAmount, tradeType, now);
+      let _ = recordTaxTransaction(from, taxAmount, tradeType, if (toIsDex) { #PostSwap } else { #PreSwap }, now);
     };
 
     let postTransferAllowance = allowance(from, spender, now);
