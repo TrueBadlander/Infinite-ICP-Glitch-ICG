@@ -915,4 +915,71 @@ created_at_time : ?Timestamp;
     dexRegistry.put(integration.dex_principal, true);
     #Ok(());
   };
+
+  // Function to notify the canister of a swap event (for KongSwap integration)
+  public shared({ caller }) func notifySwap(
+    swapper : Account,
+    amount : Tokens,
+    direction : { #Buy; #Sell },
+    pool : Principal,
+    details : ?Text
+  ) : async Result<TxIndex, Text> {
+    // Only allow registered DEXes (including KongSwap) to call this
+    if (not isDexAccount({ owner = caller; subaccount = null })) {
+      return #Err("Caller is not a registered DEX");
+    };
+    let now = Nat64.fromNat(Int.abs(Time.now()));
+    let taxAmount = calculateTax(amount, direction);
+    let _ = recordTaxTransaction(
+      swapper,
+      taxAmount,
+      direction,
+      if (direction == #Buy) { #PreSwap } else { #PostSwap },
+      now
+    );
+    #Ok(log.size() - 1); // Return the TxIndex of the tax transaction
+  }
+
+  // --- DORMANT STUBS FOR FUTURE KONGSWAP/DEX FEATURES ---
+
+  // Stub for future swap validation logic (to be implemented)
+  /*
+  public func validateSwap(
+    swapper : Account,
+    amount : Tokens,
+    direction : { #Buy; #Sell },
+    pool : Principal,
+    details : ?Text
+  ) : Bool {
+    // TODO: Implement swap validation logic (e.g., slippage, min received, etc.)
+    true // Always valid for now
+  }
+  */
+
+  // Stub for future analytics logging (to be implemented)
+  /*
+  public func logSwapAnalytics(
+    swapper : Account,
+    amount : Tokens,
+    direction : { #Buy; #Sell },
+    pool : Principal,
+    details : ?Text
+  ) : () {
+    // TODO: Implement analytics logging (e.g., store swap stats, emit events, etc.)
+  }
+  */
+
+  // Stub for future compliance/audit hooks (to be implemented)
+  /*
+  public func complianceCheck(
+    swapper : Account,
+    amount : Tokens,
+    direction : { #Buy; #Sell },
+    pool : Principal,
+    details : ?Text
+  ) : Bool {
+    // TODO: Implement compliance checks (e.g., KYC/AML, blacklists, etc.)
+    true // Always compliant for now
+  }
+  */
 };

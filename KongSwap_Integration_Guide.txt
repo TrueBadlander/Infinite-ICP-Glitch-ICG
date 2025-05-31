@@ -1,0 +1,120 @@
+KongSwap Integration Guide for ICG-Infinite-ICP-Glitch-
+========================================================
+
+Overview
+--------
+This document explains the current backend state of the ICG token canister, the new KongSwap integration endpoint, and provides a step-by-step guide for integrating KongSwap (or any DEX) with the ICG token. All relevant endpoints, flows, and requirements are covered.
+
+1. Current Backend State
+------------------------
+- The backend is ICRC-1 and ICRC-2 compliant, supporting standard token transfers, approvals, and transfer-from operations.
+- There is a DEX registry: only registered DEXes can trigger DEX-specific logic (like tax collection).
+- Tax logic is automatically applied to transfers involving registered DEXes (buy/sell detection is automatic).
+- All state changes are protected by access control and error handling.
+- Transaction logs and archives are implemented for full history and scalability.
+
+2. KongSwap Integration Preparation
+-----------------------------------
+- KongSwap (or any DEX) must be registered in the DEX registry before it can interact as a DEX.
+- Registration can be done by the token admin using one of these endpoints:
+  - `addDex(dexPrincipal : Principal)`
+  - `registerDexIntegration(integration : DexIntegration)`
+- Once registered, KongSwap can interact with the token using standard ICRC-2 transfer-from and the new swap notification endpoint.
+
+3. New Endpoint: notifySwap
+---------------------------
+A new endpoint has been added for KongSwap (or any DEX) to notify the canister of a swap event. This is for extensibility, analytics, and future custom logic.
+
+Signature:
+```
+public shared({ caller }) func notifySwap(
+  swapper : Account,
+  amount : Tokens,
+  direction : { #Buy; #Sell },
+  pool : Principal,
+  details : ?Text
+) : async Result<TxIndex, Text>
+```
+
+- Only callable by registered DEXes (checked by principal).
+- Records a tax transaction for the swapper, with direction and details.
+- Returns the transaction index of the tax event.
+
+4. Integration Flow: Step-by-Step
+---------------------------------
+A. **Register KongSwap as a DEX**
+   - The token admin must call one of:
+     - `addDex(KongSwapPrincipal)`
+     - or `registerDexIntegration({ dex_principal = KongSwapPrincipal; integration_type = #KongSwap; tax_collection_mode = #ICGOnly })`
+
+B. **KongSwap Executes a Swap**
+   - KongSwap uses `icrc2_transfer_from` to move tokens on behalf of users.
+   - The backend automatically detects if the transfer involves a registered DEX and applies tax logic.
+
+C. **KongSwap Notifies the Canister**
+   - After a swap, KongSwap calls `notifySwap` with:
+     - `swapper`: the user account involved
+     - `amount`: the amount swapped
+     - `direction`: `#Buy` or `#Sell`
+     - `pool`: the pool principal (for analytics)
+     - `details`: any extra info (optional)
+   - The backend logs a tax transaction and returns the transaction index.
+
+D. **Querying and Auditing**
+   - All transactions (including tax events) can be queried using:
+     - `icrc_get_transactions({ start, length })`
+     - `icrc_transaction_by_index(index)`
+   - Tax rate and treasury account can be queried with `getTaxRate()` and `getTreasury()`.
+
+5. Endpoint Reference
+---------------------
+
+| Endpoint                        | Purpose                                      |
+|---------------------------------|----------------------------------------------|
+| addDex                          | Register a DEX principal                     |
+| registerDexIntegration          | Register DEX with integration details        |
+| notifySwap                      | Notify canister of a swap event              |
+| icrc2_transfer_from             | Move tokens on behalf of user (for DEX)      |
+| icrc1_transfer                  | Standard token transfer                      |
+| isDex                           | Check if a principal is a registered DEX     |
+| getTaxRate                      | Query current tax rate                       |
+| getTreasury                     | Query treasury account                       |
+| icrc1_balance_of                | Query user balance                           |
+| icrc1_total_supply              | Query total supply                           |
+| icrc_get_transactions           | Query transaction history                    |
+| icrc_transaction_by_index       | Query a specific transaction                 |
+
+6. Security and Access Control
+------------------------------
+- Only the token admin can register or remove DEXes.
+- Only registered DEXes can call `notifySwap`.
+- All user input is validated (subaccounts, memos, fees, etc.).
+- All state changes are protected by error handling.
+
+7. Next Steps for KongSwap Integration
+--------------------------------------
+- Obtain KongSwap's principal and register it as a DEX.
+- Use `icrc2_transfer_from` for swaps.
+- Call `notifySwap` after each swap.
+- Optionally, expand `notifySwap` logic for analytics or compliance.
+- Document the integration for KongSwap devs.
+- Test the integration end-to-end.
+
+8. Example notifySwap Call
+--------------------------
+```
+notifySwap(
+  swapper = { owner = userPrincipal; subaccount = null },
+  amount = 1000,
+  direction = #Buy,
+  pool = kongSwapPoolPrincipal,
+  details = ?"User swapped 1000 ICG for ICP"
+)
+```
+
+9. Contact and Support
+----------------------
+- For questions or integration support, contact the ICG backend team.
+
+---
+This guide ensures a smooth and secure integration between the ICG token and KongSwap, with extensibility for future DEXes and features. 
