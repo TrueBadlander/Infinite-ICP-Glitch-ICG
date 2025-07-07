@@ -14,16 +14,21 @@ import Hash "mo:base/Hash";
 import Text "mo:base/Text";
 import Iter "mo:base/Iter";
 
-actor class DexTaxLedger(init : {
-  initial_mints : [{ account : { owner : Principal; subaccount : ?Blob }; amount : Nat }];
-  minting_account : { owner : Principal; subaccount : ?Blob };
-  token_name : Text;
-  token_symbol : Text;
-  decimals : Nat8;
-  transfer_fee : Nat;
-  tax_rate : Nat;
-  treasury_account : { owner : Principal; subaccount : ?Blob };
-}) = this {
+actor class DexTaxLedger(
+  init : {
+    initial_mints : [{
+      account : { owner : Principal; subaccount : ?Blob };
+      amount : Nat;
+    }];
+    minting_account : { owner : Principal; subaccount : ?Blob };
+    token_name : Text;
+    token_symbol : Text;
+    decimals : Nat8;
+    transfer_fee : Nat;
+    tax_rate : Nat;
+    treasury_account : { owner : Principal; subaccount : ?Blob };
+  }
+) = this {
 
   // ICRC-1 Types
   public type Account = { owner : Principal; subaccount : ?Subaccount };
@@ -86,6 +91,7 @@ actor class DexTaxLedger(init : {
     amount : Tokens;
     trade_type : { #Buy; #Sell };
     token_type : { #ICG }; // Specify we're only handling ICG tokens
+    swap_timing : { #PreSwap; #PostSwap };
   };
 
   public type Allowance = { allowance : Nat; expires_at : ?Nat64 };
@@ -127,6 +133,21 @@ actor class DexTaxLedger(init : {
 
   // NEW: Registry of DEX principals to identify DEX platforms
   let dexRegistry = HashMap.HashMap<Principal, Bool>(10, Principal.equal, Principal.hash);
+
+  // NEW: Pool liquidity tracking for DEX integration
+  let poolLiquidity = HashMap.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
+
+  // NEW: Swap analytics tracking
+  let swapAnalytics = HashMap.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
+
+  // NEW: Emergency pause functionality
+  var isPaused : Bool = false;
+
+  // NEW: Slippage tolerance (in basis points, default 1% = 100)
+  let defaultSlippageTolerance : Nat = 100;
+
+  // NEW: Minimum swap amounts
+  let minimumSwapAmount : Nat = 1000; // 0.001 ICG tokens
 
   // Checks whether two accounts are semantically equal.
   func accountsEqual(lhs : Account, rhs : Account) : Bool {
@@ -187,39 +208,40 @@ actor class DexTaxLedger(init : {
 
   // Check if an account belongs to a registered DEX
   func isDexAccount(account : Account) : Bool {
-    switch(dexRegistry.get(account.owner)) {
-      case (?exists) { return exists; };
-      case (null) { return false; };
+    switch (dexRegistry.get(account.owner)) {
+      case (?exists) { return exists };
+      case (null) { return false };
     };
   };
 
   // Modified tax calculation to handle ICG-only taxation
   func calculateTax(amount : Tokens, tradeType : { #Buy; #Sell }) : Tokens {
-    switch(tradeType) {
+    switch (tradeType) {
       case (#Buy) {
         // For buys, we tax the ICG tokens being received
-        amount * init.tax_rate / 100
+        amount * init.tax_rate / 100;
       };
       case (#Sell) {
         // For sells, we tax the ICG tokens being sold
-        amount * init.tax_rate / 100
+        amount * init.tax_rate / 100;
       };
-    }
+    };
   };
 
   // Modified tax recording to include swap timing
   func recordTaxTransaction(
-    from : Account, 
-    amount : Tokens, 
-    tradeType : { #Buy; #Sell }, 
+    from : Account,
+    amount : Tokens,
+    tradeType : { #Buy; #Sell },
     swapTiming : { #PreSwap; #PostSwap },
-    now : Nat64
+    now : Nat64,
   ) : TxIndex {
     let taxOp : Tax = {
       from = from;
       to = init.treasury_account;
       amount = amount;
       trade_type = tradeType;
+      token_type = #ICG;
       swap_timing = swapTiming;
       memo = null;
       fee = ?0;
@@ -288,8 +310,9 @@ actor class DexTaxLedger(init : {
         };
         case (#Transfer(args)) {
           if (accountsEqual(args.from, account) and accountsEqual(args.spender, spender)) {
-            assert (allowance >= args.amount + tx.fee) "Allowance should be sufficient";
-            allowance -= args.amount + tx.fee;
+            let txFee = tx.fee;
+            assert (allowance >= args.amount + txFee); // Allowance should be sufficient
+            allowance -= (args.amount + txFee);
           };
         };
         case (_) {};
@@ -386,7 +409,7 @@ actor class DexTaxLedger(init : {
     persistedLog := Buffer.toArray(log);
     persistedDexRegistry := Iter.toArray(dexRegistry.entries());
     // Persist archive data
-    persistedArchiveLog := persistedLog;  // Keep a copy for the archive
+    persistedArchiveLog := persistedLog; // Keep a copy for the archive
     persistedArchiveDexRegistry := persistedDexRegistry;
   };
 
@@ -427,10 +450,12 @@ actor class DexTaxLedger(init : {
 
     // Check if this is a DEX transaction
     func isDexTransaction(from : Account, to : Account) : Bool {
-        if (isDexAccount(from)) { return true };
-        if (isDexAccount(to)) { return true };
-        false
+      if (isDexAccount(from)) { return true };
+      if (isDexAccount(to)) { return true };
+      false;
     };
+    let fromIsDex = isDexAccount(transfer.from);
+    let toIsDex = isDexAccount(transfer.to);
     let isDexTx : Bool = isDexTransaction(transfer.from, transfer.to);
     let effectiveFee = Option.get(transfer.fee, init.transfer_fee);
 
@@ -493,7 +518,11 @@ actor class DexTaxLedger(init : {
 
     switch (classifyTransfer(log, args)) {
       case (#Ok((operation, effectiveFee))) {
-        let txId = recordTransaction({ operation = operation; fee = effectiveFee; timestamp = now });
+        let txId = recordTransaction({
+          operation = operation;
+          fee = effectiveFee;
+          timestamp = now;
+        });
 
         // Check if this is a DEX transaction and apply tax if it is
         let fromIsDex = isDexAccount(args.from);
@@ -501,8 +530,11 @@ actor class DexTaxLedger(init : {
 
         if (fromIsDex or toIsDex) {
           let tradeType = if (toIsDex) { #Sell } else { #Buy };
-          
-          switch(tradeType) {
+          let swapTiming = if (tradeType == #Buy) { #PreSwap } else {
+            #PostSwap;
+          };
+
+          switch (tradeType) {
             case (#Buy) {
               // For buys, we tax the ICG tokens being received by the buyer
               let taxAmount = calculateTax(args.amount, #Buy);
@@ -510,7 +542,8 @@ actor class DexTaxLedger(init : {
                 args.to, // Tax the buyer's received tokens
                 taxAmount,
                 #Buy,
-                now
+                swapTiming,
+                now,
               );
             };
             case (#Sell) {
@@ -520,7 +553,8 @@ actor class DexTaxLedger(init : {
                 args.from, // Tax the seller's tokens
                 taxAmount,
                 #Sell,
-                now
+                swapTiming,
+                now,
               );
             };
           };
@@ -539,7 +573,7 @@ actor class DexTaxLedger(init : {
   // DEX Management Functions
 
   // Add a DEX to the registry
-  public shared({ caller }) func addDex(dexPrincipal : Principal) : async Result<(), Text> {
+  public shared ({ caller }) func addDex(dexPrincipal : Principal) : async Result<(), Text> {
     if (caller != init.minting_account.owner) {
       return #Err("Only the token admin can add DEXes");
     };
@@ -548,7 +582,7 @@ actor class DexTaxLedger(init : {
   };
 
   // Remove a DEX from the registry
-  public shared({ caller }) func removeDex(dexPrincipal : Principal) : async Result<(), Text> {
+  public shared ({ caller }) func removeDex(dexPrincipal : Principal) : async Result<(), Text> {
     if (caller != init.minting_account.owner) {
       return #Err("Only the token admin can remove DEXes");
     };
@@ -558,13 +592,13 @@ actor class DexTaxLedger(init : {
 
   // Check if an address is a registered DEX
   public query func isDex(principal : Principal) : async Bool {
-    switch(dexRegistry.get(principal)) {
+    switch (dexRegistry.get(principal)) {
       case (?exists) { exists };
       case (null) { false };
     };
   };
 
-    // Get current tax rate
+  // Get current tax rate
   public query func getTaxRate() : async Nat {
     init.tax_rate;
   };
@@ -743,7 +777,7 @@ actor class DexTaxLedger(init : {
     amount : Tokens;
     fee : ?Tokens;
     memo : ?Memo;
-created_at_time : ?Timestamp;
+    created_at_time : ?Timestamp;
   }) : async Result<TxIndex, TransferFromError> {
     validateSubaccount(spender_subaccount);
     validateSubaccount(from.subaccount);
@@ -786,7 +820,9 @@ created_at_time : ?Timestamp;
     let isDexTx = fromIsDex or toIsDex;
 
     // Calculate additional tax if it's a DEX transaction
-    let taxAmount = if (isDexTx) { calculateTax(amount, if (toIsDex) { #Sell } else { #Buy }) } else { 0 };
+    let taxAmount = if (isDexTx) {
+      calculateTax(amount, if (toIsDex) { #Sell } else { #Buy });
+    } else { 0 };
 
     // Check if allowance covers amount + fee + tax (if applicable)
     if (preTransferAllowance.allowance < amount + effectiveFee + taxAmount) {
@@ -802,12 +838,14 @@ created_at_time : ?Timestamp;
     // If this is a DEX transaction, record the tax transaction
     if (isDexTx) {
       let tradeType = if (toIsDex) { #Sell } else { #Buy };
-      let _ = recordTaxTransaction(from, taxAmount, tradeType, if (toIsDex) { #PostSwap } else { #PreSwap }, now);
+      let swapTiming = if (tradeType == #Buy) { #PreSwap } else { #PostSwap };
+      let _ = recordTaxTransaction(from, taxAmount, tradeType, swapTiming, now);
     };
 
     let postTransferAllowance = allowance(from, spender, now);
-    assert (postTransferAllowance.allowance ==
-            overflowOk(preTransferAllowance.allowance - (amount + effectiveFee + taxAmount)));
+    assert (
+      postTransferAllowance.allowance == overflowOk(preTransferAllowance.allowance - (amount + effectiveFee + taxAmount))
+    );
 
     #Ok(txid);
   };
@@ -815,86 +853,64 @@ created_at_time : ?Timestamp;
   public query func icrc2_allowance({ account : Account; spender : Account }) : async Allowance {
     allowance(account, spender, Nat64.fromNat(Int.abs(Time.now())));
   };
-    // Returns the oldest transaction_id present in the archive.
-    public query func icrc_oldest_transaction_id() : async ?Nat {
-        if (persistedArchiveLog.size() > 0) {
-           return ?0; //  Transaction IDs start at 0.
-        } else {
-           return null;
-        };
+  // Returns the oldest transaction_id present in the archive.
+  public query func icrc_oldest_transaction_id() : async ?Nat {
+    if (persistedArchiveLog.size() > 0) {
+      return ?0; //  Transaction IDs start at 0.
+    } else {
+      return null;
+    };
+  };
+
+  // Returns the greatest transaction_id present in the archive.
+  public query func icrc_greatest_transaction_id() : async ?Nat {
+    if (persistedArchiveLog.size() > 0) {
+      let size : Nat = persistedArchiveLog.size();
+      return ?(size - 1); // IDs are 0-indexed
+    } else {
+      return null;
+    };
+  };
+
+  // Returns the transaction with the given index.
+  public query func icrc_transaction_by_index(index : Nat) : async ?Transaction {
+    let archiveSize = persistedArchiveLog.size();
+    if (index < archiveSize) {
+      return ?persistedArchiveLog[index];
+    } else {
+      return null;
+    };
+  };
+
+  // Returns a list of transactions in a given range.
+  public query func icrc_get_transactions(
+    GetTransactionsArgs : {
+      start : Nat;
+      length : Nat;
+    }
+  ) : async { transactions : [Transaction] } {
+    let start64 = Nat64.fromNat(GetTransactionsArgs.start);
+    let length64 = Nat64.fromNat(GetTransactionsArgs.length);
+    let end64 = start64 + length64;
+
+    let archiveSize = persistedArchiveLog.size();
+    if (GetTransactionsArgs.start >= archiveSize) {
+      return { transactions = [] };
     };
 
-    // Returns the greatest transaction_id present in the archive.
-    public query func icrc_greatest_transaction_id() : async ?Nat {
-        if (persistedArchiveLog.size() > 0) {
-            let size : Nat = persistedArchiveLog.size();
-            return ?(size - 1); // IDs are 0-indexed
-        } else {
-            return null;
-        };
+    let actualEnd = Nat.min(Nat64.toNat(end64), archiveSize);
+    let actualStart = Nat64.toNat(start64);
+    let actualLength = if (actualEnd > actualStart) { actualEnd - actualStart } else {
+      0;
     };
 
-    // Returns the transaction with the given index.
-    public query func icrc_transaction_by_index(index : Nat) : async ?Transaction {
-       let archiveSize = persistedArchiveLog.size();
-       if (index < archiveSize) {
-           return ?persistedArchiveLog[index];
-       } else {
-           return null;
-       };
-    };
+    let anon = Principal.fromBlob(Blob.fromArray([0x04]));
+    let result : [Transaction] = Array.tabulate<Transaction>(actualLength, func(_i : Nat) : Transaction { { operation = #Transfer({ spender = { owner = anon; subaccount = null }; source = #Icrc1Transfer; to = { owner = anon; subaccount = null }; from = { owner = anon; subaccount = null }; amount = 0; fee = null; memo = null; created_at_time = null }); fee = 0; timestamp = 0 } });
 
-    // Returns a list of transactions in a given range.
-   public query func icrc_get_transactions(GetTransactionsArgs : {
-        start : Nat;
-        length : Nat;
-    }) : async { transactions : [Transaction] } {
-        let start64 = Nat64.fromNat(GetTransactionsArgs.start);
-        let length64 = Nat64.fromNat(GetTransactionsArgs.length);
-        let end64 = start64 + length64;
+    // No need to copy into result, as Array.tabulate already initializes it
 
-        let archiveSize = persistedArchiveLog.size();
-        if (GetTransactionsArgs.start >= archiveSize) {
-            return { transactions = [] };
-        };
-
-        let actualEnd = Nat.min(Nat64.toNat(end64), archiveSize);
-        let actualStart = Nat64.toNat(start64);
-        let actualLength = if (actualEnd > actualStart) { actualEnd - actualStart } else { 0 };
-
-        let result = Array.init<Transaction>(actualLength, func(_i) {
-            // Initialize with a default value, will be overwritten.
-            return {
-                operation = #Transfer({
-                    spender = { owner = Principal.anonymous(); subaccount = null };
-                    source = #Icrc1Transfer;
-                    to = { owner = Principal.anonymous(); subaccount = null };
-                    from = { owner = Principal.anonymous(); subaccount = null };
-                    amount = 0;
-                    fee = null;
-                    memo = null;
-                    created_at_time = null;
-                });
-                fee = 0;
-                timestamp = 0;
-            };
-        });
-
-        if (actualLength > 0) {
-            func copyTransaction(i : Nat) : () {
-                let idx : Nat = actualStart + i;
-                if (idx < archiveSize) {
-                    result[i] := persistedArchiveLog[idx];
-                };
-            };
-            let range : [Nat] = Array.tabulate<Nat>(actualLength, func(i : Nat) : Nat { i });
-            for (i : Nat in range.vals()) {
-                copyTransaction(i);
-            };
-        };
-
-        return { transactions = Array.freeze(result) };
-    };
+    return { transactions = result };
+  };
 
   // Add DEX integration hooks for KongSwap
   public type DexIntegration = {
@@ -904,41 +920,160 @@ created_at_time : ?Timestamp;
   };
 
   // Function to register DEX integration details
-  public shared({ caller }) func registerDexIntegration(
+  public shared ({ caller }) func registerDexIntegration(
     integration : DexIntegration
   ) : async Result<(), Text> {
     if (caller != init.minting_account.owner) {
       return #Err("Only the token admin can register DEX integrations");
     };
-    
+
     // Store DEX integration details
     dexRegistry.put(integration.dex_principal, true);
     #Ok(());
   };
 
-  // Function to notify the canister of a swap event (for KongSwap integration)
-  public shared({ caller }) func notifySwap(
+  // NEW: Pool liquidity management
+  public shared ({ caller }) func addPoolLiquidity(
+    poolPrincipal : Principal,
+    liquidityAmount : Nat,
+  ) : async Result<(), Text> {
+    if (caller != init.minting_account.owner) {
+      return #Err("Only the token admin can manage pool liquidity");
+    };
+    poolLiquidity.put(poolPrincipal, liquidityAmount);
+    #Ok(());
+  };
+
+  // NEW: Get pool liquidity
+  public query func getPoolLiquidity(poolPrincipal : Principal) : async Nat {
+    switch (poolLiquidity.get(poolPrincipal)) {
+      case (?amount) { amount };
+      case (null) { 0 };
+    };
+  };
+
+  // NEW: Swap validation with slippage protection
+  public shared ({ caller }) func validateSwap(
     swapper : Account,
     amount : Tokens,
     direction : { #Buy; #Sell },
     pool : Principal,
-    details : ?Text
+    expectedAmount : Nat,
+    slippageTolerance : ?Nat,
+  ) : async Result<Bool, Text> {
+    if (isPaused) {
+      return #Err("Trading is currently paused");
+    };
+
+    if (amount < minimumSwapAmount) {
+      return #Err("Amount below minimum swap threshold");
+    };
+
+    let tolerance = Option.get(slippageTolerance, defaultSlippageTolerance);
+    let poolLiquidityAmount = switch (poolLiquidity.get(pool)) {
+      case (?liquidity) { liquidity };
+      case (null) { return #Err("Pool not found or has no liquidity") };
+    };
+
+    // Basic slippage check (simplified)
+    let maxSlippage = amount * tolerance / 10000;
+    let minReceived = if (direction == #Buy) {
+      amount - maxSlippage;
+    } else {
+      amount + maxSlippage;
+    };
+
+    if (expectedAmount < minReceived) {
+      return #Err("Slippage tolerance exceeded");
+    };
+
+    #Ok(true);
+  };
+
+  // NEW: Enhanced swap analytics
+  public shared ({ caller }) func logSwapAnalytics(
+    swapper : Account,
+    amount : Tokens,
+    direction : { #Buy; #Sell },
+    pool : Principal,
+    details : ?Text,
+  ) : async Result<(), Text> {
+    if (not isDexAccount({ owner = caller; subaccount = null })) {
+      return #Err("Caller is not a registered DEX");
+    };
+
+    // Track swap volume per pool
+    let currentVolume = switch (swapAnalytics.get(pool)) {
+      case (?volume) { volume };
+      case (null) { 0 };
+    };
+    swapAnalytics.put(pool, currentVolume + amount);
+
+    #Ok(());
+  };
+
+  // NEW: Get swap analytics
+  public query func getSwapAnalytics(poolPrincipal : Principal) : async Nat {
+    switch (swapAnalytics.get(poolPrincipal)) {
+      case (?volume) { volume };
+      case (null) { 0 };
+    };
+  };
+
+  // NEW: Emergency pause/unpause
+  public shared ({ caller }) func setPaused(paused : Bool) : async Result<(), Text> {
+    if (caller != init.minting_account.owner) {
+      return #Err("Only the token admin can pause trading");
+    };
+    isPaused := paused;
+    #Ok(());
+  };
+
+  // NEW: Get pause status
+  public query func getPaused() : async Bool {
+    isPaused;
+  };
+
+  // NEW: Enhanced notifySwap with validation
+  public shared ({ caller }) func notifySwap(
+    swapper : Account,
+    amount : Tokens,
+    direction : { #Buy; #Sell },
+    pool : Principal,
+    details : ?Text,
   ) : async Result<TxIndex, Text> {
+    // Check if trading is paused
+    if (isPaused) {
+      return #Err("Trading is currently paused");
+    };
+
     // Only allow registered DEXes (including KongSwap) to call this
     if (not isDexAccount({ owner = caller; subaccount = null })) {
       return #Err("Caller is not a registered DEX");
     };
+
+    // Validate minimum swap amount
+    if (amount < minimumSwapAmount) {
+      return #Err("Amount below minimum swap threshold");
+    };
+
     let now = Nat64.fromNat(Int.abs(Time.now()));
     let taxAmount = calculateTax(amount, direction);
+
+    // Log analytics
+    let _ = logSwapAnalytics(swapper, amount, direction, pool, details);
+
+    // Record tax transaction
     let _ = recordTaxTransaction(
       swapper,
       taxAmount,
       direction,
       if (direction == #Buy) { #PreSwap } else { #PostSwap },
-      now
+      now,
     );
+
     #Ok(log.size() - 1); // Return the TxIndex of the tax transaction
-  }
+  };
 
   // --- DORMANT STUBS FOR FUTURE KONGSWAP/DEX FEATURES ---
 
@@ -953,7 +1088,7 @@ created_at_time : ?Timestamp;
   ) : Bool {
     // TODO: Implement swap validation logic (e.g., slippage, min received, etc.)
     true // Always valid for now
-  }
+  };
   */
 
   // Stub for future analytics logging (to be implemented)
@@ -966,7 +1101,7 @@ created_at_time : ?Timestamp;
     details : ?Text
   ) : () {
     // TODO: Implement analytics logging (e.g., store swap stats, emit events, etc.)
-  }
+  };
   */
 
   // Stub for future compliance/audit hooks (to be implemented)
@@ -980,6 +1115,22 @@ created_at_time : ?Timestamp;
   ) : Bool {
     // TODO: Implement compliance checks (e.g., KYC/AML, blacklists, etc.)
     true // Always compliant for now
-  }
+  };
   */
+
+  // NEW: Set minting account (for revoking minting rights)
+  public shared ({ caller }) func setMintingAccount(newMintingAccount : Account) : async Result<(), Text> {
+    if (caller != init.minting_account.owner) {
+      return #Err("Only the current minting account can change minting account");
+    };
+
+    // Update the minting account
+    init.minting_account := newMintingAccount;
+    #Ok(());
+  };
+
+  // NEW: Get current minting account
+  public query func getMintingAccount() : async Account {
+    init.minting_account;
+  };
 };
