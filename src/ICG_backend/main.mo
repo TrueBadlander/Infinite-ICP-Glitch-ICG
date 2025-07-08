@@ -14,7 +14,7 @@ import Hash "mo:base/Hash";
 import Text "mo:base/Text";
 import Iter "mo:base/Iter";
 
-actor class DexTaxLedger(
+actor class ICGToken(
   init : {
     initial_mints : [{
       account : { owner : Principal; subaccount : ?Blob };
@@ -142,6 +142,9 @@ actor class DexTaxLedger(
 
   // NEW: Emergency pause functionality
   var isPaused : Bool = false;
+
+  // NEW: Mutable minting account (for revoking minting rights)
+  var currentMintingAccount : Account = init.minting_account;
 
   // NEW: Slippage tolerance (in basis points, default 1% = 100)
   let defaultSlippageTolerance : Nat = 100;
@@ -1120,17 +1123,17 @@ actor class DexTaxLedger(
 
   // NEW: Set minting account (for revoking minting rights)
   public shared ({ caller }) func setMintingAccount(newMintingAccount : Account) : async Result<(), Text> {
-    if (caller != init.minting_account.owner) {
+    if (caller != currentMintingAccount.owner) {
       return #Err("Only the current minting account can change minting account");
     };
 
     // Update the minting account
-    init.minting_account := newMintingAccount;
+    currentMintingAccount := newMintingAccount;
     #Ok(());
   };
 
   // NEW: Get current minting account
   public query func getMintingAccount() : async Account {
-    init.minting_account;
+    currentMintingAccount;
   };
 };

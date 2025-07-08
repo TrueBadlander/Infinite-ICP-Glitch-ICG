@@ -1,7 +1,7 @@
 # ICG (Infinite ICP Glitch) - Custom ICRC Standard Implementation
 
 ## Overview
-ICG is a custom ICRC token standard implementation that extends the base ICRC-1 and ICRC-2 standards with additional features for DEX integration and automated tax collection. This document outlines our development roadmap and integration strategy.
+ICG is a custom ICRC token standard implementation that extends the base ICRC-1 and ICRC-2 standards with additional features for DEX integration and automated tax collection. The token implements a 5% tax rate on all DEX transactions, with tax proceeds automatically sent to a designated treasury account. This document outlines our development roadmap and integration strategy.
 
 ## Current Implementation Status
 - ✅ Basic ICRC-1 compliance
@@ -222,9 +222,10 @@ func recordTaxTransaction(from : Account, amount : Tokens, tradeType : { #Buy; #
 public query func getTaxRate() : async Nat
 ```
 The tax system provides:
-- Automated tax calculation for DEX transactions
+- Automated 5% tax calculation for DEX transactions
 - Tax transaction recording and tracking
-- Configurable tax rates for different transaction types
+- Tax proceeds automatically sent to treasury account
+- Support for both buy and sell transaction types
 
 #### Treasury Management
 ```motoko
