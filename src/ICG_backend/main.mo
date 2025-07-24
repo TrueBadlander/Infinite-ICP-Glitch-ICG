@@ -158,26 +158,14 @@ actor class ICGToken(
 
   public type Result<T, E> = { #Ok : T; #Err : E };
 
-  // NEW: Registry of DEX principals to identify DEX platforms
+  // Registry of DEX principals to identify DEX platforms
   let dexRegistry = HashMap.HashMap<Principal, Bool>(10, Principal.equal, Principal.hash);
-
-  // NEW: Pool liquidity tracking for DEX integration
-  let poolLiquidity = HashMap.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
-
-  // NEW: Swap analytics tracking
-  let swapAnalytics = HashMap.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
 
   // NEW: Emergency pause functionality
   var isPaused : Bool = false;
 
   // NEW: Mutable minting account (for revoking minting rights)
   var currentMintingAccount : Account = init.minting_account;
-
-  // NEW: Slippage tolerance (in basis points, default 1% = 100)
-  let defaultSlippageTolerance : Nat = 100;
-
-  // NEW: Minimum swap amounts
-  let minimumSwapAmount : Nat = 1000; // 0.001 ICG tokens
 
   // Balances map
   let balances = HashMap.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
@@ -228,11 +216,6 @@ actor class ICGToken(
     };
     sum;
   };
-
-  // Computes the total token supply (now just returns totalSupply constant)
-  // func totalSupply(log : TxLog) : Tokens {
-  //   totalSupply;
-  // };
 
   // Additional functions for our DEX tax functionality
 
@@ -969,94 +952,6 @@ actor class ICGToken(
     #Ok(());
   };
 
-  // NEW: Pool liquidity management
-  public shared ({ caller }) func addPoolLiquidity(
-    poolPrincipal : Principal,
-    liquidityAmount : Nat,
-  ) : async Result<(), Text> {
-    if (caller != init.minting_account.owner) {
-      return #Err("Only the token admin can manage pool liquidity");
-    };
-    poolLiquidity.put(poolPrincipal, liquidityAmount);
-    #Ok(());
-  };
-
-  // NEW: Get pool liquidity
-  public query func getPoolLiquidity(poolPrincipal : Principal) : async Nat {
-    switch (poolLiquidity.get(poolPrincipal)) {
-      case (?amount) { amount };
-      case (null) { 0 };
-    };
-  };
-
-  // NEW: Swap validation with slippage protection
-  public shared ({ caller }) func validateSwap(
-    swapper : Account,
-    amount : Tokens,
-    direction : { #Buy; #Sell },
-    pool : Principal,
-    expectedAmount : Nat,
-    slippageTolerance : ?Nat,
-  ) : async Result<Bool, Text> {
-    if (isPaused) {
-      return #Err("Trading is currently paused");
-    };
-
-    if (amount < minimumSwapAmount) {
-      return #Err("Amount below minimum swap threshold");
-    };
-
-    let tolerance = Option.get(slippageTolerance, defaultSlippageTolerance);
-    let poolLiquidityAmount = switch (poolLiquidity.get(pool)) {
-      case (?liquidity) { liquidity };
-      case (null) { return #Err("Pool not found or has no liquidity") };
-    };
-
-    // Basic slippage check (simplified)
-    let maxSlippage = amount * tolerance / 10000;
-    let minReceived = if (direction == #Buy) {
-      amount - maxSlippage;
-    } else {
-      amount + maxSlippage;
-    };
-
-    if (expectedAmount < minReceived) {
-      return #Err("Slippage tolerance exceeded");
-    };
-
-    #Ok(true);
-  };
-
-  // NEW: Enhanced swap analytics
-  public shared ({ caller }) func logSwapAnalytics(
-    swapper : Account,
-    amount : Tokens,
-    direction : { #Buy; #Sell },
-    pool : Principal,
-    details : ?Text,
-  ) : async Result<(), Text> {
-    if (not isDexAccount({ owner = caller; subaccount = null })) {
-      return #Err("Caller is not a registered DEX");
-    };
-
-    // Track swap volume per pool
-    let currentVolume = switch (swapAnalytics.get(pool)) {
-      case (?volume) { volume };
-      case (null) { 0 };
-    };
-    swapAnalytics.put(pool, currentVolume + amount);
-
-    #Ok(());
-  };
-
-  // NEW: Get swap analytics
-  public query func getSwapAnalytics(poolPrincipal : Principal) : async Nat {
-    switch (swapAnalytics.get(poolPrincipal)) {
-      case (?volume) { volume };
-      case (null) { 0 };
-    };
-  };
-
   // NEW: Emergency pause/unpause
   public shared ({ caller }) func setPaused(paused : Bool) : async Result<(), Text> {
     if (caller != init.minting_account.owner) {
@@ -1089,16 +984,8 @@ actor class ICGToken(
       return #Err("Caller is not a registered DEX");
     };
 
-    // Validate minimum swap amount
-    if (amount < minimumSwapAmount) {
-      return #Err("Amount below minimum swap threshold");
-    };
-
     let now = Nat64.fromNat(Int.abs(Time.now()));
     let taxAmount = calculateTax(amount, direction);
-
-    // Log analytics
-    let _ = logSwapAnalytics(swapper, amount, direction, pool, details);
 
     // Record tax transaction
     let _ = recordTaxTransaction(
@@ -1111,49 +998,6 @@ actor class ICGToken(
 
     #Ok(log.size() - 1); // Return the TxIndex of the tax transaction
   };
-
-  // --- DORMANT STUBS FOR FUTURE KONGSWAP/DEX FEATURES ---
-
-  // Stub for future swap validation logic (to be implemented)
-  /*
-  public func validateSwap(
-    swapper : Account,
-    amount : Tokens,
-    direction : { #Buy; #Sell },
-    pool : Principal,
-    details : ?Text
-  ) : Bool {
-    // TODO: Implement swap validation logic (e.g., slippage, min received, etc.)
-    true // Always valid for now
-  };
-  */
-
-  // Stub for future analytics logging (to be implemented)
-  /*
-  public func logSwapAnalytics(
-    swapper : Account,
-    amount : Tokens,
-    direction : { #Buy; #Sell },
-    pool : Principal,
-    details : ?Text
-  ) : () {
-    // TODO: Implement analytics logging (e.g., store swap stats, emit events, etc.)
-  };
-  */
-
-  // Stub for future compliance/audit hooks (to be implemented)
-  /*
-  public func complianceCheck(
-    swapper : Account,
-    amount : Tokens,
-    direction : { #Buy; #Sell },
-    pool : Principal,
-    details : ?Text
-  ) : Bool {
-    // TODO: Implement compliance checks (e.g., KYC/AML, blacklists, etc.)
-    true // Always compliant for now
-  };
-  */
 
   // NEW: Set minting account (for revoking minting rights)
   public shared ({ caller }) func setMintingAccount(newMintingAccount : Account) : async Result<(), Text> {
