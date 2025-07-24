@@ -14,6 +14,11 @@ import Hash "mo:base/Hash";
 import Text "mo:base/Text";
 import Iter "mo:base/Iter";
 
+/// 1) Only one mint: 100% into your deployer - initial_mints
+/// 2) One-time minter, blackholed in `init()` - minting_account
+/// 3) Standard metadata - token_name, token_symbol, decimals
+/// 4) Any per‐transfer fee (you can leave this 0 if you want) - transfer_fee
+/// 5) Your swap tax rate (5%) - tax_rate
 actor class ICGToken(
   init : {
     initial_mints : [{
@@ -24,11 +29,33 @@ actor class ICGToken(
     token_name : Text;
     token_symbol : Text;
     decimals : Nat8;
+    total_supply : Nat;
     transfer_fee : Nat;
     tax_rate : Nat;
-    treasury_account : { owner : Principal; subaccount : ?Blob };
   }
 ) = this {
+
+  /// Admin/controller (for governance only)
+  let owner : Principal = Principal.fromActor(this);
+
+  /// Treasury = the canister itself (all taxes accrue here)
+  let treasuryAccount : Account = {
+    owner = Principal.fromActor(this);
+    subaccount = null;
+  };
+
+  /// Total token supply
+  let totalSupply : Nat = init.total_supply;
+  /// Transfer fee
+  let transferFee : Nat = init.transfer_fee;
+  /// Tax rate (percent, e.g. 5 for 5%)
+  let taxRate : Nat = init.tax_rate;
+  /// Token name
+  let tokenName : Text = init.token_name;
+  /// Token symbol
+  let tokenSymbol : Text = init.token_symbol;
+  /// Token decimals
+  let tokenDecimals : Nat8 = init.decimals;
 
   // ICRC-1 Types
   public type Account = { owner : Principal; subaccount : ?Subaccount };
@@ -152,6 +179,16 @@ actor class ICGToken(
   // NEW: Minimum swap amounts
   let minimumSwapAmount : Nat = 1000; // 0.001 ICG tokens
 
+  // Balances map
+  let balances = HashMap.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
+
+  // allowance map
+  let allowances = HashMap.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
+
+  // tax rate
+  // Minting account (blackholed after init)
+  var mintingAccount : Principal = owner;
+
   // Checks whether two accounts are semantically equal.
   func accountsEqual(lhs : Account, rhs : Account) : Bool {
     let lhsSubaccount = Option.get(lhs.subaccount, defaultSubaccount);
@@ -192,20 +229,10 @@ actor class ICGToken(
     sum;
   };
 
-  // Computes the total token supply.
-  func totalSupply(log : TxLog) : Tokens {
-    var total = 0;
-    for (tx in log.vals()) {
-      switch (tx.operation) {
-        case (#Burn(args)) { total -= args.amount };
-        case (#Mint(args)) { total += args.amount };
-        case (#Transfer(_)) { total -= tx.fee };
-        case (#Approve(_)) { total -= tx.fee };
-        case (#Tax(_)) { /* Tax doesn't change total supply */ };
-      };
-    };
-    total;
-  };
+  // Computes the total token supply (now just returns totalSupply constant)
+  // func totalSupply(log : TxLog) : Tokens {
+  //   totalSupply;
+  // };
 
   // Additional functions for our DEX tax functionality
 
@@ -222,11 +249,11 @@ actor class ICGToken(
     switch (tradeType) {
       case (#Buy) {
         // For buys, we tax the ICG tokens being received
-        amount * init.tax_rate / 100;
+        amount * taxRate / 100;
       };
       case (#Sell) {
         // For sells, we tax the ICG tokens being sold
-        amount * init.tax_rate / 100;
+        amount * taxRate / 100;
       };
     };
   };
@@ -241,7 +268,7 @@ actor class ICGToken(
   ) : TxIndex {
     let taxOp : Tax = {
       from = from;
-      to = init.treasury_account;
+      to = treasuryAccount; // Use canister as treasury (Account type)
       amount = amount;
       trade_type = tradeType;
       token_type = #ICG;
@@ -343,7 +370,7 @@ actor class ICGToken(
   // Constructs the transaction log corresponding to the init argument.
   func makeGenesisChain() : TxLog {
     validateSubaccount(init.minting_account.subaccount);
-    validateSubaccount(init.treasury_account.subaccount);
+    validateSubaccount(treasuryAccount.subaccount);
 
     let now = Nat64.fromNat(Int.abs(Time.now()));
     let log = Buffer.Buffer<Transaction>(100);
@@ -393,6 +420,12 @@ actor class ICGToken(
     };
 
     #Ok(());
+  };
+
+  // Initialization logic: Mint supply to owner and blackhole minter
+  do {
+    balances.put(owner, totalSupply);
+    mintingAccount := Principal.fromBlob(Blob.fromArray([0x04]));
   };
 
   // The list of all transactions.
@@ -460,7 +493,7 @@ actor class ICGToken(
     let fromIsDex = isDexAccount(transfer.from);
     let toIsDex = isDexAccount(transfer.to);
     let isDexTx : Bool = isDexTransaction(transfer.from, transfer.to);
-    let effectiveFee = Option.get(transfer.fee, init.transfer_fee);
+    let effectiveFee = Option.get(transfer.fee, transferFee);
 
     // Handle based on transaction type
     let result = if (accountsEqual(transfer.from, minter)) {
@@ -473,8 +506,8 @@ actor class ICGToken(
         return #Err(#BadFee { expected_fee = 0 });
       };
 
-      if (transfer.amount < init.transfer_fee) {
-        return #Err(#BadBurn { min_burn_amount = init.transfer_fee });
+      if (transfer.amount < transferFee) {
+        return #Err(#BadBurn { min_burn_amount = transferFee });
       };
 
       let debitBalance = balance(transfer.from, log);
@@ -484,8 +517,8 @@ actor class ICGToken(
 
       (#Burn(transfer), 0);
     } else {
-      if (effectiveFee != init.transfer_fee) {
-        return #Err(#BadFee { expected_fee = init.transfer_fee });
+      if (effectiveFee != transferFee) {
+        return #Err(#BadFee { expected_fee = transferFee });
       };
 
       // Calculate tax if this is a DEX transaction
@@ -577,7 +610,7 @@ actor class ICGToken(
 
   // Add a DEX to the registry
   public shared ({ caller }) func addDex(dexPrincipal : Principal) : async Result<(), Text> {
-    if (caller != init.minting_account.owner) {
+    if (caller != owner) {
       return #Err("Only the token admin can add DEXes");
     };
     dexRegistry.put(dexPrincipal, true);
@@ -586,7 +619,7 @@ actor class ICGToken(
 
   // Remove a DEX from the registry
   public shared ({ caller }) func removeDex(dexPrincipal : Principal) : async Result<(), Text> {
-    if (caller != init.minting_account.owner) {
+    if (caller != owner) {
       return #Err("Only the token admin can remove DEXes");
     };
     dexRegistry.delete(dexPrincipal);
@@ -603,12 +636,12 @@ actor class ICGToken(
 
   // Get current tax rate
   public query func getTaxRate() : async Nat {
-    init.tax_rate;
+    taxRate;
   };
 
   // Get treasury account
   public query func getTreasury() : async Account {
-    init.treasury_account;
+    treasuryAccount;
   };
 
   // Original ICRC-1 interface functions
@@ -642,7 +675,7 @@ actor class ICGToken(
   };
 
   public query func icrc1_total_supply() : async Tokens {
-    totalSupply(log);
+    totalSupply;
   };
 
   public query func icrc1_minting_account() : async ?Account {
@@ -650,29 +683,30 @@ actor class ICGToken(
   };
 
   public query func icrc1_name() : async Text {
-    init.token_name;
+    tokenName;
   };
 
   public query func icrc1_symbol() : async Text {
-    init.token_symbol;
+    tokenSymbol;
   };
 
   public query func icrc1_decimals() : async Nat8 {
-    init.decimals;
+    tokenDecimals;
   };
 
   public query func icrc1_fee() : async Nat {
-    init.transfer_fee;
+    transferFee;
   };
 
   public query func icrc1_metadata() : async [(Text, Value)] {
     [
-      ("icrc1:name", #Text(init.token_name)),
-      ("icrc1:symbol", #Text(init.token_symbol)),
-      ("icrc1:decimals", #Nat(Nat8.toNat(init.decimals))),
-      ("icrc1:fee", #Nat(init.transfer_fee)),
+      ("icrc1:name", #Text(tokenName)),
+      ("icrc1:symbol", #Text(tokenSymbol)),
+      ("icrc1:decimals", #Nat(Nat8.toNat(tokenDecimals))),
+      ("icrc1:fee", #Nat(transferFee)),
+      ("icrc1:total_supply", #Nat(totalSupply)),
       // Additional metadata for our custom standard
-      ("dex:tax_rate", #Nat(init.tax_rate)),
+      ("dex:tax_rate", #Nat(taxRate)),
     ];
   };
 
@@ -741,7 +775,7 @@ actor class ICGToken(
       case (null) {};
     };
 
-    let effectiveFee = init.transfer_fee;
+    let effectiveFee = transferFee;
 
     if (Option.get(fee, effectiveFee) != effectiveFee) {
       return #Err(#BadFee({ expected_fee = effectiveFee }));
@@ -758,7 +792,7 @@ actor class ICGToken(
     };
 
     let approverBalance = balance(approverAccount, log);
-    if (approverBalance < init.transfer_fee) {
+    if (approverBalance < transferFee) {
       return #Err(#InsufficientFunds { balance = approverBalance });
     };
 
@@ -926,7 +960,7 @@ actor class ICGToken(
   public shared ({ caller }) func registerDexIntegration(
     integration : DexIntegration
   ) : async Result<(), Text> {
-    if (caller != init.minting_account.owner) {
+    if (caller != owner) {
       return #Err("Only the token admin can register DEX integrations");
     };
 
