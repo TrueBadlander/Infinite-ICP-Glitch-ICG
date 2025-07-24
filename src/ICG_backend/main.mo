@@ -13,12 +13,17 @@ import HashMap "mo:base/HashMap";
 import Hash "mo:base/Hash";
 import Text "mo:base/Text";
 import Iter "mo:base/Iter";
+import Timer "mo:base/Timer";
 
 /// 1) Only one mint: 100% into your deployer - initial_mints
 /// 2) One-time minter, blackholed in `init()` - minting_account
-/// 3) Standard metadata - token_name, token_symbol, decimals
+/// 3) Standard metadata - token_name, token_symbol, decimals, total_supply
 /// 4) Any per‐transfer fee (you can leave this 0 if you want) - transfer_fee
 /// 5) Your swap tax rate (5%) - tax_rate
+/// 6) Sell ICG for ICP frequency (in minutes) - sell_icg_for_icp_frequency
+/// 7) Distribution frequency (in minutes) - distribution_frequency
+/// 8) DEX canister ID - dex_canister_id
+/// 9) ICP ledger canister ID - icp_canister_id
 actor class ICGToken(
   init : {
     initial_mints : [{
@@ -32,6 +37,10 @@ actor class ICGToken(
     total_supply : Nat;
     transfer_fee : Nat;
     tax_rate : Nat;
+    sell_icg_for_icp_frequency : Nat; // in minutes
+    distribution_frequency : Nat; // in minutes
+    dex_canister_id : Principal; // DEX canister for swaps
+    icp_canister_id : Principal; // ICP ledger canister
   }
 ) = this {
 
@@ -158,6 +167,27 @@ actor class ICGToken(
 
   public type Result<T, E> = { #Ok : T; #Err : E };
 
+  // DEX Interface for swaps
+  public type Dex = actor {
+    getQuote : query (
+      path : [Principal],
+      amountIn : Nat,
+    ) -> async Result<[Nat], Text>;
+
+    swapExactTokensForTokens : shared (
+      path : [Principal],
+      amountIn : Nat,
+      minAmountOut : Nat,
+      recipient : Account,
+      deadline : ?Timestamp,
+    ) -> async Result<[Nat], Text>;
+  };
+
+  // ICP Ledger Interface
+  public type ICPLedger = actor {
+    icrc1_balance_of : query (account : Account) -> async Nat;
+  };
+
   // Registry of DEX principals to identify DEX platforms
   let dexRegistry = HashMap.HashMap<Principal, Bool>(10, Principal.equal, Principal.hash);
 
@@ -167,11 +197,22 @@ actor class ICGToken(
   // NEW: Mutable minting account (for revoking minting rights)
   var currentMintingAccount : Account = init.minting_account;
 
-  // Balances map
-  let balances = HashMap.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
+  // Scheduler configuration
+  let sellInterval : Nat64 = Nat64.fromNat(init.sell_icg_for_icp_frequency) * 60_000_000_000;
+  var lastSellTs : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
+  let buybackInterval : Nat64 = Nat64.fromNat(init.distribution_frequency) * 60_000_000_000;
+  var lastBuybackTs : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
+  let swapThreshold : Nat = 10_00000000; // 10 ICG per run
 
-  // allowance map
-  let allowances = HashMap.HashMap<Principal, Nat>(10, Principal.equal, Principal.hash);
+  // DEX interface
+  let dexCanister : Principal = init.dex_canister_id;
+  let icpCanister : Principal = init.icp_canister_id;
+
+  // Balances map - simplified to use Principal as key
+  private var balances = HashMap.HashMap<Principal, Nat>(100, Principal.equal, Principal.hash);
+
+  // Allowances map - using composite key (owner, spender)
+  private var allowances = HashMap.HashMap<(Principal, Principal), Nat>(100, func(a, b) = Principal.equal(a.0, b.0) and Principal.equal(a.1, b.1), func(p) = Principal.hash(p.0));
 
   // tax rate
   // Minting account (blackholed after init)
@@ -188,33 +229,34 @@ actor class ICGToken(
     );
   };
 
-  // Computes the balance of the specified account.
-  func balance(account : Account, log : TxLog) : Nat {
-    var sum = 0;
-    for (tx in log.vals()) {
-      switch (tx.operation) {
-        case (#Burn(args)) {
-          if (accountsEqual(args.from, account)) { sum -= args.amount };
-        };
-        case (#Mint(args)) {
-          if (accountsEqual(args.to, account)) { sum += args.amount };
-        };
-        case (#Transfer(args)) {
-          if (accountsEqual(args.from, account)) {
-            sum -= args.amount + tx.fee;
-          };
-          if (accountsEqual(args.to, account)) { sum += args.amount };
-        };
-        case (#Approve(args)) {
-          if (accountsEqual(args.from, account)) { sum -= tx.fee };
-        };
-        case (#Tax(args)) {
-          if (accountsEqual(args.from, account)) { sum -= args.amount };
-          if (accountsEqual(args.to, account)) { sum += args.amount };
-        };
-      };
+  // Get balance from the balances map
+  func getBalance(account : Account) : Nat {
+    switch (balances.get(account.owner)) {
+      case (?balance) { balance };
+      case (null) { 0 };
     };
-    sum;
+  };
+
+  // Set balance in the balances map
+  func setBalance(account : Account, amount : Nat) {
+    balances.put(account.owner, amount);
+  };
+
+  // Add to balance
+  func addBalance(account : Account, amount : Nat) {
+    let current = getBalance(account);
+    setBalance(account, current + amount);
+  };
+
+  // Subtract from balance (with underflow check)
+  func subBalance(account : Account, amount : Nat) : Bool {
+    let current = getBalance(account);
+    if (current >= amount) {
+      setBalance(account, current - amount);
+      true;
+    } else {
+      false;
+    };
   };
 
   // Additional functions for our DEX tax functionality
@@ -296,52 +338,27 @@ actor class ICGToken(
     null;
   };
 
-  // Computes allowance of the spender for the specified account.
-  func allowance(account : Account, spender : Account, now : Nat64) : Allowance {
-    var i = 0;
-    var allowance : Nat = 0;
-    var lastApprovalTs : ?Nat64 = null;
-
-    for (tx in log.vals()) {
-      // Reset expired approvals, if any.
-      switch (lastApprovalTs) {
-        case (?expires_at) {
-          if (expires_at < tx.timestamp) {
-            allowance := 0;
-            lastApprovalTs := null;
-          };
-        };
-        case (null) {};
-      };
-      // Add pending approvals.
-      switch (tx.operation) {
-        case (#Approve(args)) {
-          if (accountsEqual(args.from, account) and accountsEqual(args.spender, spender)) {
-            allowance := args.amount;
-            lastApprovalTs := args.expires_at;
-          };
-        };
-        case (#Transfer(args)) {
-          if (accountsEqual(args.from, account) and accountsEqual(args.spender, spender)) {
-            let txFee = tx.fee;
-            assert (allowance >= args.amount + txFee); // Allowance should be sufficient
-            allowance -= (args.amount + txFee);
-          };
-        };
-        case (_) {};
-      };
+  // Get allowance from the allowances map
+  func getAllowance(account : Account, spender : Account) : Nat {
+    switch (allowances.get(account.owner, spender.owner)) {
+      case (?amount) { amount };
+      case (null) { 0 };
     };
+  };
 
-    switch (lastApprovalTs) {
-      case (?expires_at) {
-        if (expires_at < now) { { allowance = 0; expires_at = null } } else {
-          {
-            allowance = Int.abs(allowance);
-            expires_at = ?expires_at;
-          };
-        };
-      };
-      case (null) { { allowance = allowance; expires_at = null } };
+  // Set allowance in the allowances map
+  func setAllowance(account : Account, spender : Account, amount : Nat) {
+    allowances.put((account.owner, spender.owner), amount);
+  };
+
+  // Reduce allowance by amount
+  func reduceAllowance(account : Account, spender : Account, amount : Nat) : Bool {
+    let current = getAllowance(account, spender);
+    if (current >= amount) {
+      setAllowance(account, spender, current - amount);
+      true;
+    } else {
+      false;
     };
   };
 
@@ -407,7 +424,10 @@ actor class ICGToken(
 
   // Initialization logic: Mint supply to owner and blackhole minter
   do {
-    balances.put(owner, totalSupply);
+    // Initialize balances for initial mints
+    for ({ account; amount } in Array.vals(init.initial_mints)) {
+      balances.put(account.owner, amount);
+    };
     mintingAccount := Principal.fromBlob(Blob.fromArray([0x04]));
   };
 
@@ -493,7 +513,7 @@ actor class ICGToken(
         return #Err(#BadBurn { min_burn_amount = transferFee });
       };
 
-      let debitBalance = balance(transfer.from, log);
+      let debitBalance = getBalance(transfer.from);
       if (debitBalance < transfer.amount) {
         return #Err(#InsufficientFunds { balance = debitBalance });
       };
@@ -512,7 +532,7 @@ actor class ICGToken(
         totalDeduction += taxAmount;
       };
 
-      let debitBalance = balance(transfer.from, log);
+      let debitBalance = getBalance(transfer.from);
       if (debitBalance < totalDeduction) {
         return #Err(#InsufficientFunds { balance = debitBalance });
       };
@@ -641,20 +661,58 @@ actor class ICGToken(
       owner = caller;
       subaccount = from_subaccount;
     };
-    applyTransfer({
-      spender = from;
-      source = #Icrc1Transfer;
-      from = from;
-      to = to;
-      amount = amount;
-      fee = fee;
-      memo = memo;
-      created_at_time = created_at_time;
+
+    // Validate inputs
+    validateSubaccount(from_subaccount);
+    validateSubaccount(to.subaccount);
+    validateMemo(memo);
+
+    let now = Nat64.fromNat(Int.abs(Time.now()));
+    switch (checkTxTime(created_at_time, now)) {
+      case (#Ok(_)) {};
+      case (#Err(e)) { return #Err(e) };
+    };
+
+    let effectiveFee = Option.get(fee, transferFee);
+    if (effectiveFee != transferFee) {
+      return #Err(#BadFee { expected_fee = transferFee });
+    };
+
+    // Check balance
+    let fromBalance = getBalance(from);
+    let totalDeduction = amount + effectiveFee;
+    if (fromBalance < totalDeduction) {
+      return #Err(#InsufficientFunds { balance = fromBalance });
+    };
+
+    // Apply the transfer
+    if (not subBalance(from, totalDeduction)) {
+      return #Err(#InsufficientFunds { balance = fromBalance });
+    };
+    addBalance(to, amount);
+    addBalance(treasuryAccount, effectiveFee);
+
+    // Record transaction
+    let txid = recordTransaction({
+      operation = #Transfer({
+        spender = from;
+        source = #Icrc1Transfer;
+        from = from;
+        to = to;
+        amount = amount;
+        fee = fee;
+        memo = memo;
+        created_at_time = created_at_time;
+      });
+      fee = effectiveFee;
+      timestamp = now;
     });
+
+    #Ok(txid);
   };
 
   public query func icrc1_balance_of(account : Account) : async Tokens {
-    balance(account, log);
+    getBalance(account);
   };
 
   public query func icrc1_total_supply() : async Tokens {
@@ -766,26 +824,32 @@ actor class ICGToken(
 
     switch (expected_allowance) {
       case (?expected_allowance) {
-        let currentAllowance = allowance(approverAccount, spender, now);
-        if (currentAllowance.allowance != expected_allowance) {
-          return #Err(#AllowanceChanged({ current_allowance = currentAllowance.allowance }));
+        let currentAllowance = getAllowance(approverAccount, spender);
+        if (currentAllowance != expected_allowance) {
+          return #Err(#AllowanceChanged({ current_allowance = currentAllowance }));
         };
       };
       case (null) {};
     };
 
-    let approverBalance = balance(approverAccount, log);
+    let approverBalance = getBalance(approverAccount);
     if (approverBalance < transferFee) {
       return #Err(#InsufficientFunds { balance = approverBalance });
     };
+
+    // Deduct approval fee from approver
+    if (not subBalance(approverAccount, effectiveFee)) {
+      return #Err(#InsufficientFunds { balance = approverBalance });
+    };
+
+    // Set the allowance
+    setAllowance(approverAccount, spender, amount);
 
     let txid = recordTransaction({
       operation = #Approve(approval);
       fee = effectiveFee;
       timestamp = now;
     });
-
-    assert (balance(approverAccount, log) == overflowOk(approverBalance - effectiveFee));
 
     #Ok(txid);
   };
@@ -805,19 +869,18 @@ actor class ICGToken(
     validateMemo(memo);
 
     let spender = { owner = caller; subaccount = spender_subaccount };
-    let transfer : Transfer = {
-      spender = spender;
-      source = #Icrc2TransferFrom;
-      from = from;
-      to = to;
-      amount = amount;
-      fee = fee;
-      memo = memo;
-      created_at_time = created_at_time;
-    };
 
+    // If caller is the same as the from account owner, treat as regular transfer
     if (caller == from.owner) {
-      return applyTransfer(transfer);
+      // Convert to icrc1_transfer call
+      return await icrc1_transfer({
+        from_subaccount = from.subaccount;
+        to = to;
+        amount = amount;
+        fee = fee;
+        memo = memo;
+        created_at_time = created_at_time;
+      });
     };
 
     let now = Nat64.fromNat(Int.abs(Time.now()));
@@ -827,51 +890,101 @@ actor class ICGToken(
       case (#Err(e)) { return #Err(e) };
     };
 
-    let (operation, effectiveFee) = switch (classifyTransfer(log, transfer)) {
-      case (#Ok(result)) { result };
-      case (#Err(err)) { return #Err(err) };
+    let effectiveFee = Option.get(fee, transferFee);
+    if (effectiveFee != transferFee) {
+      return #Err(#BadFee { expected_fee = transferFee });
     };
-
-    let preTransferAllowance = allowance(from, spender, now);
 
     // Check if this is a DEX transaction
-    let fromIsDex = isDexAccount(from);
-    let toIsDex = isDexAccount(to);
-    let isDexTx = fromIsDex or toIsDex;
+    let isDexTx = isDexAccount(spender);
 
-    // Calculate additional tax if it's a DEX transaction
-    let taxAmount = if (isDexTx) {
-      calculateTax(amount, if (toIsDex) { #Sell } else { #Buy });
-    } else { 0 };
+    if (not isDexTx) {
+      // Regular delegated transfer
+      let preTransferAllowance = getAllowance(from, spender);
+      let totalDeduction = amount + effectiveFee;
 
-    // Check if allowance covers amount + fee + tax (if applicable)
-    if (preTransferAllowance.allowance < amount + effectiveFee + taxAmount) {
-      return #Err(#InsufficientAllowance { allowance = preTransferAllowance.allowance });
+      if (preTransferAllowance < totalDeduction) {
+        return #Err(#InsufficientAllowance { allowance = preTransferAllowance });
+      };
+
+      let fromBalance = getBalance(from);
+      if (fromBalance < totalDeduction) {
+        return #Err(#InsufficientFunds { balance = fromBalance });
+      };
+
+      // Apply regular transfer
+      if (not subBalance(from, totalDeduction)) {
+        return #Err(#InsufficientFunds { balance = fromBalance });
+      };
+      if (not reduceAllowance(from, spender, totalDeduction)) {
+        return #Err(#InsufficientAllowance { allowance = preTransferAllowance });
+      };
+
+      addBalance(to, amount);
+      addBalance(treasuryAccount, effectiveFee);
+
+    } else {
+      // DEX swap with tax
+      let taxAmt = amount * taxRate / 100;
+      let treasuryIcg = taxAmt * 4 / 5;
+      let buybackIcg = taxAmt - treasuryIcg;
+      let net = amount - taxAmt;
+      let totalDeduction = amount + effectiveFee;
+
+      let preTransferAllowance = getAllowance(from, spender);
+      if (preTransferAllowance < totalDeduction) {
+        return #Err(#InsufficientAllowance { allowance = preTransferAllowance });
+      };
+
+      let fromBalance = getBalance(from);
+      if (fromBalance < totalDeduction) {
+        return #Err(#InsufficientFunds { balance = fromBalance });
+      };
+
+      // Apply DEX swap with tax split
+      if (not subBalance(from, totalDeduction)) {
+        return #Err(#InsufficientFunds { balance = fromBalance });
+      };
+      if (not reduceAllowance(from, spender, totalDeduction)) {
+        return #Err(#InsufficientAllowance { allowance = preTransferAllowance });
+      };
+
+      // Three-way split: net to recipient, treasury portion to treasury, buyback portion to anonymous (burn)
+      addBalance(to, net);
+      addBalance(treasuryAccount, treasuryIcg + effectiveFee);
+      // buybackIcg goes to anonymous (effectively burned)
+
+      // Record tax transaction
+      let _ = recordTaxTransaction(
+        from,
+        taxAmt,
+        if (isDexAccount(to)) { #Sell } else { #Buy },
+        #PostSwap,
+        now,
+      );
     };
 
+    // Record main transaction
     let txid = recordTransaction({
-      operation = operation;
+      operation = #Transfer({
+        spender = spender;
+        source = #Icrc2TransferFrom;
+        from = from;
+        to = to;
+        amount = amount;
+        fee = fee;
+        memo = memo;
+        created_at_time = created_at_time;
+      });
       fee = effectiveFee;
       timestamp = now;
     });
-
-    // If this is a DEX transaction, record the tax transaction
-    if (isDexTx) {
-      let tradeType = if (toIsDex) { #Sell } else { #Buy };
-      let swapTiming = if (tradeType == #Buy) { #PreSwap } else { #PostSwap };
-      let _ = recordTaxTransaction(from, taxAmount, tradeType, swapTiming, now);
-    };
-
-    let postTransferAllowance = allowance(from, spender, now);
-    assert (
-      postTransferAllowance.allowance == overflowOk(preTransferAllowance.allowance - (amount + effectiveFee + taxAmount))
-    );
 
     #Ok(txid);
   };
 
   public query func icrc2_allowance({ account : Account; spender : Account }) : async Allowance {
-    allowance(account, spender, Nat64.fromNat(Int.abs(Time.now())));
+    { allowance = getAllowance(account, spender); expires_at = null };
   };
   // Returns the oldest transaction_id present in the archive.
   public query func icrc_oldest_transaction_id() : async ?Nat {
@@ -1013,5 +1126,90 @@ actor class ICGToken(
   // NEW: Get current minting account
   public query func getMintingAccount() : async Account {
     currentMintingAccount;
+  };
+
+  // Automated tick function for scheduled operations
+  public func tick() : async () {
+    let now = Nat64.fromNat(Int.abs(Time.now()));
+
+    // 1. ICG → ICP swap (sell accumulated tax ICG for ICP)
+    if (now - lastSellTs >= sellInterval) {
+      let treasuryBalance = getBalance(treasuryAccount);
+      if (treasuryBalance >= swapThreshold) {
+        try {
+          let dex : Dex = actor (Principal.toText(dexCanister));
+          let res = await dex.swapExactTokensForTokens(
+            [Principal.fromActor(this), icpCanister],
+            swapThreshold,
+            0, // Accept any amount of ICP (could add slippage protection later)
+            treasuryAccount,
+            null,
+          );
+          switch (res) {
+            case (#Ok(_)) {
+              // Deduct the swapped ICG from treasury
+              let _ = subBalance(treasuryAccount, swapThreshold);
+              lastSellTs := now;
+            };
+            case (#Err(_)) {
+              // Retry next tick
+            };
+          };
+        } catch (e) {
+          // Retry next tick
+        };
+      };
+    };
+
+    // 2. ICP → ICG buyback & burn
+    if (now - lastBuybackTs >= buybackInterval) {
+      try {
+        let icpLedger : ICPLedger = actor (Principal.toText(icpCanister));
+        let icpBalance = await icpLedger.icrc1_balance_of(treasuryAccount);
+
+        if (icpBalance > 0) {
+          // Use 20% of ICP for buyback
+          let buybackAmount = icpBalance * 1 / 5;
+
+          let dex : Dex = actor (Principal.toText(dexCanister));
+          let res = await dex.swapExactTokensForTokens(
+            [icpCanister, Principal.fromActor(this)],
+            buybackAmount,
+            0, // Accept any amount of ICG
+            {
+              owner = Principal.fromBlob(Blob.fromArray([0x04]));
+              subaccount = null;
+            }, // Send to anonymous (burn)
+            null,
+          );
+
+          switch (res) {
+            case (#Ok(amounts)) {
+              // The ICG was sent to anonymous address, effectively burned
+              // We don't need to track this in our balances since anonymous isn't tracked
+              lastBuybackTs := now;
+            };
+            case (#Err(_)) {
+              // Retry next tick
+            };
+          };
+        };
+      } catch (e) {
+        // Retry next tick
+      };
+    };
+  };
+
+  // Timer setup for automated operations
+  private var timerId : ?Timer.TimerId = null;
+
+  // Manual function to start the timer (can be called after deployment)
+  public func startTimer() : async () {
+    timerId := ?Timer.setTimer(#seconds(60), func() : async () { await tick() });
+  };
+
+  // System heartbeat method that runs periodically
+  system func heartbeat() : async () {
+    await tick();
   };
 };
