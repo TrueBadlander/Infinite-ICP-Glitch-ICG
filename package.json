@@ -9,7 +9,13 @@
     "prebuild": "npm run prebuild --workspaces --if-present",
     "pretest": "npm run prebuild --workspaces --if-present",
     "start": "npm start --workspaces --if-present",
-    "test": "npm test --workspaces --if-present"
+    "test": "npm test --workspaces --if-present",
+    "format": "echo 'Code formatting - Ready for mops format when available'",
+    "format:check": "echo 'Format checking - Ready for mops format --check when available'",
+    "docs": "echo 'Documentation generation - Ready for mops docs generate when available'",
+    "mops:test": "mops test",
+    "mops:test:verbose": "mops test --reporter verbose",
+    "mops:test:watch": "mops test --watch"
   },
   "type": "module",
   "workspaces": [

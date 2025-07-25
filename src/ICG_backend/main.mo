@@ -14,6 +14,7 @@ import Hash "mo:base/Hash";
 import Text "mo:base/Text";
 import Iter "mo:base/Iter";
 import Timer "mo:base/Timer";
+import Debug "mo:base/Debug";
 
 /// 1) Only one mint: 100% into your deployer - initial_mints
 /// 2) One-time minter, blackholed in `init()` - minting_account
@@ -186,6 +187,16 @@ actor class ICGToken(
   // ICP Ledger Interface
   public type ICPLedger = actor {
     icrc1_balance_of : query (account : Account) -> async Nat;
+    icrc1_transfer : (
+      args : {
+        from_subaccount : ?Subaccount;
+        to : Account;
+        amount : Nat;
+        fee : ?Nat;
+        memo : ?Memo;
+        created_at_time : ?Timestamp;
+      }
+    ) -> async Result<Nat, Text>;
   };
 
   // Registry of DEX principals to identify DEX platforms
@@ -213,6 +224,9 @@ actor class ICGToken(
 
   // Allowances map - using composite key (owner, spender)
   private var allowances = HashMap.HashMap<(Principal, Principal), Nat>(100, func(a, b) = Principal.equal(a.0, b.0) and Principal.equal(a.1, b.1), func(p) = Principal.hash(p.0));
+
+  // Tracks how much ICP each user can still claim
+  private var claimableICP = HashMap.HashMap<Principal, Nat>(100, Principal.equal, Principal.hash);
 
   // tax rate
   // Minting account (blackholed after init)
@@ -443,10 +457,13 @@ actor class ICGToken(
   stable var persistedArchiveLog : [Transaction] = [];
   // The stable representation of the dex registry for archive.
   stable var persistedArchiveDexRegistry : [(Principal, Bool)] = [];
+  // The stable representation of claimable ICP
+  stable var persistedClaimableICP : [(Principal, Nat)] = [];
 
   system func preupgrade() {
     persistedLog := Buffer.toArray(log);
     persistedDexRegistry := Iter.toArray(dexRegistry.entries());
+    persistedClaimableICP := Iter.toArray(claimableICP.entries());
     // Persist archive data
     persistedArchiveLog := persistedLog; // Keep a copy for the archive
     persistedArchiveDexRegistry := persistedDexRegistry;
@@ -461,6 +478,11 @@ actor class ICGToken(
     for ((principal, value) in Array.vals(persistedDexRegistry)) {
       dexRegistry.put(principal, value);
     };
+
+    for ((principal, amount) in Array.vals(persistedClaimableICP)) {
+      claimableICP.put(principal, amount);
+    };
+
     // Restore archive data (if needed, or initialize it)
     if (persistedArchiveLog.size() > 0) {
       persistedLog := persistedArchiveLog;
@@ -607,6 +629,138 @@ actor class ICGToken(
 
   func overflowOk(x : Nat) : Nat {
     x;
+  };
+
+  // ICP Distribution Functions
+
+  // Distribute all ICP held by this canister pro-rata to ICG holders
+  public shared ({ caller }) func distributeICP() : async Result<Text, Text> {
+    // Only allow admin or automated system (canister itself) to trigger distribution
+    if (caller != owner and caller != Principal.fromActor(this)) {
+      return #Err("Only admin or automated system can trigger ICP distribution");
+    };
+
+    // 1) Fetch total ICP in treasury (canister's main subaccount)
+    try {
+      let icpLedger : ICPLedger = actor (Principal.toText(icpCanister));
+      let totalIcpBal = await icpLedger.icrc1_balance_of(treasuryAccount);
+
+      if (totalIcpBal == 0) {
+        return #Ok("No ICP to distribute");
+      };
+
+      // Only distribute 80% of ICP, leave 20% for buyback
+      let icpBal = totalIcpBal * 4 / 5;
+
+      // 2) Compute total circulating supply (exclude treasury, minting account, anonymous)
+      var circulatingSupply : Nat = 0;
+      for ((holder, bal) in balances.entries()) {
+        // Skip treasury, minting account, and anonymous
+        if (
+          holder != treasuryAccount.owner and holder != mintingAccount and holder != Principal.fromBlob(Blob.fromArray([0x04]))
+        ) {
+          circulatingSupply += bal;
+        };
+      };
+
+      if (circulatingSupply == 0) {
+        return #Ok("No circulating supply to distribute to");
+      };
+
+      // 3) Iterate through all balances and calculate pro-rata shares
+      var distributedSoFar : Nat = 0;
+
+      for ((holder, bal) in balances.entries()) {
+        // Skip zero-balance, treasury, minting account, and anonymous
+        if (
+          bal == 0 or holder == treasuryAccount.owner or holder == mintingAccount or holder == Principal.fromBlob(Blob.fromArray([0x04]))
+        ) {
+          // continue to next iteration
+        } else {
+          // Calculate share = floor(bal * icpBal / circulatingSupply)
+          let share = bal * icpBal / circulatingSupply;
+          if (share > 0) {
+            // Credit into claimableICP
+            let prev = switch (claimableICP.get(holder)) {
+              case (?p) { p };
+              case null { 0 };
+            };
+            claimableICP.put(holder, prev + share);
+            distributedSoFar += share;
+          };
+        };
+      };
+
+      // 4) Any rounding remainder stays in the canister for the next round
+      let remainder = icpBal - distributedSoFar;
+
+      // 5) Return success
+      let totalRemainder = (totalIcpBal - distributedSoFar);
+      #Ok("Distributed " # Nat.toText(distributedSoFar) # " ICP (80%) to holders; remaining: " # Nat.toText(totalRemainder) # " ICP (20% for buyback + rounding)");
+
+    } catch (e) {
+      #Err("Failed to distribute ICP");
+    };
+  };
+
+  // Let any holder claim their pending ICP rewards
+  public shared ({ caller }) func claimICP() : async Result<Nat, Text> {
+    let who = caller;
+    let owed = switch (claimableICP.get(who)) {
+      case (?amt) { amt };
+      case null { 0 };
+    };
+
+    if (owed == 0) {
+      return #Err("Nothing to claim");
+    };
+
+    // Reset before sending to prevent reentrancy issues
+    claimableICP.put(who, 0);
+
+    // Perform the actual ICP transfer
+    try {
+      let icpLedger : ICPLedger = actor (Principal.toText(icpCanister));
+      let transferRes = await icpLedger.icrc1_transfer({
+        from_subaccount = treasuryAccount.subaccount;
+        to = { owner = who; subaccount = null };
+        amount = owed;
+        fee = null; // Use default ICP fee
+        memo = null;
+        created_at_time = null;
+      });
+
+      switch (transferRes) {
+        case (#Ok(_txId)) {
+          #Ok(owed);
+        };
+        case (#Err(err)) {
+          // Restore on failure
+          let prev = switch (claimableICP.get(who)) {
+            case (?p) { p };
+            case null { 0 };
+          };
+          claimableICP.put(who, prev + owed);
+          #Err("ICP transfer failed: " # debug_show (err));
+        };
+      };
+    } catch (e) {
+      // Restore on failure
+      let prev = switch (claimableICP.get(who)) {
+        case (?p) { p };
+        case null { 0 };
+      };
+      claimableICP.put(who, prev + owed);
+      #Err("Failed to claim ICP");
+    };
+  };
+
+  // Query function to check claimable ICP for a user
+  public query func getClaimableICP(user : Principal) : async Nat {
+    switch (claimableICP.get(user)) {
+      case (?amt) { amt };
+      case null { 0 };
+    };
   };
 
   // DEX Management Functions
@@ -926,8 +1080,6 @@ actor class ICGToken(
     } else {
       // DEX swap with tax
       let taxAmt = amount * taxRate / 100;
-      let treasuryIcg = taxAmt * 4 / 5;
-      let buybackIcg = taxAmt - treasuryIcg;
       let net = amount - taxAmt;
       let totalDeduction = amount + effectiveFee;
 
@@ -941,7 +1093,7 @@ actor class ICGToken(
         return #Err(#InsufficientFunds { balance = fromBalance });
       };
 
-      // Apply DEX swap with tax split
+      // Apply DEX swap with tax
       if (not subBalance(from, totalDeduction)) {
         return #Err(#InsufficientFunds { balance = fromBalance });
       };
@@ -949,10 +1101,9 @@ actor class ICGToken(
         return #Err(#InsufficientAllowance { allowance = preTransferAllowance });
       };
 
-      // Three-way split: net to recipient, treasury portion to treasury, buyback portion to anonymous (burn)
+      // Two-way split: net to recipient, all tax (100%) to treasury
       addBalance(to, net);
-      addBalance(treasuryAccount, treasuryIcg + effectiveFee);
-      // buybackIcg goes to anonymous (effectively burned)
+      addBalance(treasuryAccount, taxAmt + effectiveFee);
 
       // Record tax transaction
       let _ = recordTaxTransaction(
@@ -1161,38 +1312,48 @@ actor class ICGToken(
       };
     };
 
-    // 2. ICP → ICG buyback & burn
+    // 2. ICP Distribution to holders & buyback & burn
     if (now - lastBuybackTs >= buybackInterval) {
       try {
         let icpLedger : ICPLedger = actor (Principal.toText(icpCanister));
         let icpBalance = await icpLedger.icrc1_balance_of(treasuryAccount);
 
         if (icpBalance > 0) {
-          // Use 20% of ICP for buyback
+          // Split ICP: 80% for distribution, 20% for buyback
+          let distributionAmount = icpBalance * 4 / 5;
           let buybackAmount = icpBalance * 1 / 5;
 
-          let dex : Dex = actor (Principal.toText(dexCanister));
-          let res = await dex.swapExactTokensForTokens(
-            [icpCanister, Principal.fromActor(this)],
-            buybackAmount,
-            0, // Accept any amount of ICG
-            {
-              owner = Principal.fromBlob(Blob.fromArray([0x04]));
-              subaccount = null;
-            }, // Send to anonymous (burn)
-            null,
-          );
+          // First: Distribute 80% of ICP to holders
+          if (distributionAmount > 0) {
+            let _ = await distributeICP();
+          };
 
-          switch (res) {
-            case (#Ok(amounts)) {
-              // The ICG was sent to anonymous address, effectively burned
-              // We don't need to track this in our balances since anonymous isn't tracked
-              lastBuybackTs := now;
-            };
-            case (#Err(_)) {
-              // Retry next tick
+          // Second: Use 20% of ICP for buyback & burn
+          if (buybackAmount > 0) {
+            let dex : Dex = actor (Principal.toText(dexCanister));
+            let res = await dex.swapExactTokensForTokens(
+              [icpCanister, Principal.fromActor(this)],
+              buybackAmount,
+              0, // Accept any amount of ICG
+              {
+                owner = Principal.fromBlob(Blob.fromArray([0x04]));
+                subaccount = null;
+              }, // Send to anonymous (burn)
+              null,
+            );
+
+            switch (res) {
+              case (#Ok(amounts)) {
+                // The ICG was sent to anonymous address, effectively burned
+                // We don't need to track this in our balances since anonymous isn't tracked
+              };
+              case (#Err(_)) {
+                // Retry next tick
+              };
             };
           };
+
+          lastBuybackTs := now;
         };
       } catch (e) {
         // Retry next tick

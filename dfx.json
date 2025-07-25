@@ -1,24 +1,20 @@
 {
   "canisters": {
-    "ICG_backend": {
-      "main": "src/ICG_backend/main.mo",
+    "icg_backend": {
+      "main": "src/icg_backend/main.mo",
       "type": "motoko"
     },
-    "ICG_frontend": {
-      "dependencies": [
-        "ICG_backend"
-      ],
-      "source": [
-        "src/ICG_frontend/dist"
-      ],
+    "icg_frontend": {
+      "dependencies": ["icg_backend"],
+      "source": ["src/icg_frontend/dist"],
       "type": "assets",
-      "workspace": "ICG_frontend"
+      "workspace": "icg_frontend"
     }
   },
   "defaults": {
     "build": {
       "args": "",
-      "packtool": ""
+      "packtool": "mops sources"
     }
   },
   "output_env_file": ".env",

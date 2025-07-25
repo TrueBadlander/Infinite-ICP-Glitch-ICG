@@ -1,0 +1,15 @@
+{
+  "overrides": [
+    {
+      "files": "*.mo",
+      "options": {
+        "useTabs": false,
+        "tabWidth": 2,
+        "printWidth": 100,
+        "semi": true,
+        "bracketSpacing": true,
+        "trailingComma": "all"
+      }
+    }
+  ]
+}
