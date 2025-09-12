@@ -3,14 +3,12 @@ import Blob "mo:base/Blob";
 import Buffer "mo:base/Buffer";
 import Principal "mo:base/Principal";
 import Option "mo:base/Option";
-import Error "mo:base/Error";
 import Time "mo:base/Time";
 import Int "mo:base/Int";
 import Nat "mo:base/Nat";
 import Nat8 "mo:base/Nat8";
 import Nat64 "mo:base/Nat64";
 import HashMap "mo:base/HashMap";
-import Hash "mo:base/Hash";
 import Text "mo:base/Text";
 import Iter "mo:base/Iter";
 import Timer "mo:base/Timer";
@@ -25,7 +23,7 @@ import Debug "mo:base/Debug";
 /// 7) Distribution frequency (in minutes) - distribution_frequency
 /// 8) DEX canister ID - dex_canister_id
 /// 9) ICP ledger canister ID - icp_canister_id
-actor class ICGToken(
+persistent actor class ICGToken(
   init : {
     initial_mints : [{
       account : { owner : Principal; subaccount : ?Blob };
@@ -199,8 +197,11 @@ actor class ICGToken(
     ) -> async Result<Nat, Text>;
   };
 
-  // Registry of DEX principals to identify DEX platforms
-  let dexRegistry = HashMap.HashMap<Principal, Bool>(10, Principal.equal, Principal.hash);
+  // STABLE DEX REGISTRY: Persist DEX registrations across upgrades
+  var dexRegistryEntries : [(Principal, Bool)] = [];
+  
+  // TRANSIENT DEX REGISTRY: Fast lookup during runtime
+  transient let dexRegistry = HashMap.HashMap<Principal, Bool>(10, Principal.equal, Principal.hash);
 
   // NEW: Emergency pause functionality
   var isPaused : Bool = false;
@@ -219,18 +220,52 @@ actor class ICGToken(
   let dexCanister : Principal = init.dex_canister_id;
   let icpCanister : Principal = init.icp_canister_id;
 
-  // Balances map - simplified to use Principal as key
-  private var balances = HashMap.HashMap<Principal, Nat>(100, Principal.equal, Principal.hash);
+  // STABLE STORAGE: Core financial data that must persist across upgrades
+  var balanceEntries : [(Principal, Nat)] = [];
+  var allowanceEntries : [(Text, Nat)] = []; // "owner:spender" format for efficiency
+  var claimableICPEntries : [(Principal, Nat)] = [];
 
-  // Allowances map - using composite key (owner, spender)
-  private var allowances = HashMap.HashMap<(Principal, Principal), Nat>(100, func(a, b) = Principal.equal(a.0, b.0) and Principal.equal(a.1, b.1), func(p) = Principal.hash(p.0));
-
-  // Tracks how much ICP each user can still claim
-  private var claimableICP = HashMap.HashMap<Principal, Nat>(100, Principal.equal, Principal.hash);
+  // TRANSIENT MAPS: Rebuilt from stable data for performance
+  private transient var balances = HashMap.HashMap<Principal, Nat>(100, Principal.equal, Principal.hash);
+  private transient var allowances = HashMap.HashMap<Text, Nat>(100, Text.equal, Text.hash);
+  private transient var claimableICP = HashMap.HashMap<Principal, Nat>(100, Principal.equal, Principal.hash);
 
   // tax rate
   // Minting account (blackholed after init)
   var mintingAccount : Principal = owner;
+
+  // HELPER FUNCTIONS: Efficient data management
+  private func initializeTransientMaps() {
+    // Rebuild balances map
+    for ((principal, balance) in balanceEntries.vals()) {
+      balances.put(principal, balance);
+    };
+    
+    // Rebuild allowances map (using Text keys for efficiency)
+    for ((key, amount) in allowanceEntries.vals()) {
+      allowances.put(key, amount);
+    };
+    
+    // Rebuild DEX registry
+    for ((principal, value) in dexRegistryEntries.vals()) {
+      dexRegistry.put(principal, value);
+    };
+    
+    // Rebuild claimable ICP map
+    for ((principal, amount) in claimableICPEntries.vals()) {
+      claimableICP.put(principal, amount);
+    };
+    
+    // Rebuild transaction log
+    log := Buffer.Buffer<Transaction>(transactionLog.size());
+    for (tx in transactionLog.vals()) {
+      log.add(tx);
+    };
+  };
+
+  private func getAllowanceKey(owner : Principal, spender : Principal) : Text {
+    Principal.toText(owner) # ":" # Principal.toText(spender);
+  };
 
   // Checks whether two accounts are semantically equal.
   func accountsEqual(lhs : Account, rhs : Account) : Bool {
@@ -354,7 +389,8 @@ actor class ICGToken(
 
   // Get allowance from the allowances map
   func getAllowance(account : Account, spender : Account) : Nat {
-    switch (allowances.get(account.owner, spender.owner)) {
+    let key = getAllowanceKey(account.owner, spender.owner);
+    switch (allowances.get(key)) {
       case (?amount) { amount };
       case (null) { 0 };
     };
@@ -362,7 +398,12 @@ actor class ICGToken(
 
   // Set allowance in the allowances map
   func setAllowance(account : Account, spender : Account, amount : Nat) {
-    allowances.put((account.owner, spender.owner), amount);
+    let key = getAllowanceKey(account.owner, spender.owner);
+    if (amount == 0) {
+      allowances.delete(key);
+    } else {
+      allowances.put(key, amount);
+    };
   };
 
   // Reduce allowance by amount
@@ -381,13 +422,12 @@ actor class ICGToken(
     Blob.equal(Principal.toBlob(p), Blob.fromArray([0x04]));
   };
 
-  // Constructs the transaction log corresponding to the init argument.
-  func makeGenesisChain() : TxLog {
+  // Initialize genesis transactions for initial mints
+  private func initializeGenesisTransactions() {
     validateSubaccount(init.minting_account.subaccount);
     validateSubaccount(treasuryAccount.subaccount);
 
     let now = Nat64.fromNat(Int.abs(Time.now()));
-    let log = Buffer.Buffer<Transaction>(100);
     for ({ account; amount } in Array.vals(init.initial_mints)) {
       validateSubaccount(account.subaccount);
       let tx : Transaction = {
@@ -406,7 +446,6 @@ actor class ICGToken(
       };
       log.add(tx);
     };
-    log;
   };
 
   // Traps if the specified blob is not a valid subaccount.
@@ -436,6 +475,12 @@ actor class ICGToken(
     #Ok(());
   };
 
+  // TRANSACTION LOG: Stable storage for audit trail
+  var transactionLog : [Transaction] = [];
+  
+  // TRANSIENT LOG: Fast access during runtime
+  transient var log : TxLog = Buffer.Buffer<Transaction>(100);
+
   // Initialization logic: Mint supply to owner and blackhole minter
   do {
     // Initialize balances for initial mints
@@ -443,53 +488,29 @@ actor class ICGToken(
       balances.put(account.owner, amount);
     };
     mintingAccount := Principal.fromBlob(Blob.fromArray([0x04]));
+    
+    // Initialize transient maps from stable storage (for upgrades)
+    initializeTransientMaps();
+    
+    // Create genesis transactions if this is a fresh deployment
+    if (transactionLog.size() == 0) {
+      initializeGenesisTransactions();
+    };
   };
 
-  // The list of all transactions.
-  var log : TxLog = makeGenesisChain();
-
-  // The stable representation of the transaction log.
-  // Used only during upgrades.
-  stable var persistedLog : [Transaction] = [];
-  stable var persistedDexRegistry : [(Principal, Bool)] = [];
-
-  // The stable representation of the transaction log for archive.
-  stable var persistedArchiveLog : [Transaction] = [];
-  // The stable representation of the dex registry for archive.
-  stable var persistedArchiveDexRegistry : [(Principal, Bool)] = [];
-  // The stable representation of claimable ICP
-  stable var persistedClaimableICP : [(Principal, Nat)] = [];
-
+  // OPTIMIZED UPGRADE HOOKS: Minimal and safe
   system func preupgrade() {
-    persistedLog := Buffer.toArray(log);
-    persistedDexRegistry := Iter.toArray(dexRegistry.entries());
-    persistedClaimableICP := Iter.toArray(claimableICP.entries());
-    // Persist archive data
-    persistedArchiveLog := persistedLog; // Keep a copy for the archive
-    persistedArchiveDexRegistry := persistedDexRegistry;
+    // Serialize transient maps to stable storage
+    balanceEntries := Iter.toArray(balances.entries());
+    allowanceEntries := Iter.toArray(allowances.entries());
+    dexRegistryEntries := Iter.toArray(dexRegistry.entries());
+    claimableICPEntries := Iter.toArray(claimableICP.entries());
+    transactionLog := Buffer.toArray(log);
   };
 
   system func postupgrade() {
-    log := Buffer.Buffer(persistedLog.size());
-    for (tx in Array.vals(persistedLog)) {
-      log.add(tx);
-    };
-
-    for ((principal, value) in Array.vals(persistedDexRegistry)) {
-      dexRegistry.put(principal, value);
-    };
-
-    for ((principal, amount) in Array.vals(persistedClaimableICP)) {
-      claimableICP.put(principal, amount);
-    };
-
-    // Restore archive data (if needed, or initialize it)
-    if (persistedArchiveLog.size() > 0) {
-      persistedLog := persistedArchiveLog;
-    } else {
-      persistedArchiveLog := [];
-    };
-    persistedDexRegistry := persistedArchiveDexRegistry;
+    // Rebuild transient maps from stable storage
+    initializeTransientMaps();
   };
 
   func recordTransaction(tx : Transaction) : TxIndex {
@@ -649,8 +670,8 @@ actor class ICGToken(
         return #Ok("No ICP to distribute");
       };
 
-      // Only distribute 80% of ICP, leave 20% for buyback
-      let icpBal = totalIcpBal * 4 / 5;
+       // Only distribute 80% of ICP, leave 20% for buyback
+       let icpBal = if (totalIcpBal >= 5) { totalIcpBal * 4 / 5 } else { 0 };
 
       // 2) Compute total circulating supply (exclude treasury, minting account, anonymous)
       var circulatingSupply : Nat = 0;
@@ -677,8 +698,8 @@ actor class ICGToken(
         ) {
           // continue to next iteration
         } else {
-          // Calculate share = floor(bal * icpBal / circulatingSupply)
-          let share = bal * icpBal / circulatingSupply;
+           // Calculate share = floor(bal * icpBal / circulatingSupply)
+           let share = if (circulatingSupply > 0) { bal * icpBal / circulatingSupply } else { 0 };
           if (share > 0) {
             // Credit into claimableICP
             let prev = switch (claimableICP.get(holder)) {
@@ -692,10 +713,10 @@ actor class ICGToken(
       };
 
       // 4) Any rounding remainder stays in the canister for the next round
-      let remainder = icpBal - distributedSoFar;
+      let _remainder = if (icpBal >= distributedSoFar) { icpBal - distributedSoFar } else { 0 };
 
       // 5) Return success
-      let totalRemainder = (totalIcpBal - distributedSoFar);
+      let totalRemainder = if (totalIcpBal >= distributedSoFar) { totalIcpBal - distributedSoFar } else { totalIcpBal };
       #Ok("Distributed " # Nat.toText(distributedSoFar) # " ICP (80%) to holders; remaining: " # Nat.toText(totalRemainder) # " ICP (20% for buyback + rounding)");
 
     } catch (e) {
@@ -1079,8 +1100,8 @@ actor class ICGToken(
 
     } else {
       // DEX swap with tax
-      let taxAmt = amount * taxRate / 100;
-      let net = amount - taxAmt;
+       let taxAmt = if (taxRate > 0) { amount * taxRate / 100 } else { 0 };
+      let net = if (amount >= taxAmt) { amount - taxAmt } else { amount };
       let totalDeduction = amount + effectiveFee;
 
       let preTransferAllowance = getAllowance(from, spender);
@@ -1139,7 +1160,7 @@ actor class ICGToken(
   };
   // Returns the oldest transaction_id present in the archive.
   public query func icrc_oldest_transaction_id() : async ?Nat {
-    if (persistedArchiveLog.size() > 0) {
+    if (transactionLog.size() > 0) {
       return ?0; //  Transaction IDs start at 0.
     } else {
       return null;
@@ -1148,8 +1169,8 @@ actor class ICGToken(
 
   // Returns the greatest transaction_id present in the archive.
   public query func icrc_greatest_transaction_id() : async ?Nat {
-    if (persistedArchiveLog.size() > 0) {
-      let size : Nat = persistedArchiveLog.size();
+    if (transactionLog.size() > 0) {
+      let size : Nat = transactionLog.size();
       return ?(size - 1); // IDs are 0-indexed
     } else {
       return null;
@@ -1158,9 +1179,9 @@ actor class ICGToken(
 
   // Returns the transaction with the given index.
   public query func icrc_transaction_by_index(index : Nat) : async ?Transaction {
-    let archiveSize = persistedArchiveLog.size();
+    let archiveSize = transactionLog.size();
     if (index < archiveSize) {
-      return ?persistedArchiveLog[index];
+      return ?transactionLog[index];
     } else {
       return null;
     };
@@ -1177,21 +1198,23 @@ actor class ICGToken(
     let length64 = Nat64.fromNat(GetTransactionsArgs.length);
     let end64 = start64 + length64;
 
-    let archiveSize = persistedArchiveLog.size();
+    let archiveSize = transactionLog.size();
     if (GetTransactionsArgs.start >= archiveSize) {
       return { transactions = [] };
     };
 
     let actualEnd = Nat.min(Nat64.toNat(end64), archiveSize);
     let actualStart = Nat64.toNat(start64);
-    let actualLength = if (actualEnd > actualStart) { actualEnd - actualStart } else {
-      0;
-    };
+     let actualLength = if (actualEnd > actualStart) { 
+       actualEnd - actualStart
+     } else {
+       0;
+     };
 
-    let anon = Principal.fromBlob(Blob.fromArray([0x04]));
-    let result : [Transaction] = Array.tabulate<Transaction>(actualLength, func(_i : Nat) : Transaction { { operation = #Transfer({ spender = { owner = anon; subaccount = null }; source = #Icrc1Transfer; to = { owner = anon; subaccount = null }; from = { owner = anon; subaccount = null }; amount = 0; fee = null; memo = null; created_at_time = null }); fee = 0; timestamp = 0 } });
-
-    // No need to copy into result, as Array.tabulate already initializes it
+    // Return actual transactions from stable storage
+    let result = Array.tabulate<Transaction>(actualLength, func(i : Nat) : Transaction {
+      transactionLog[actualStart + i];
+    });
 
     return { transactions = result };
   };
@@ -1362,11 +1385,11 @@ actor class ICGToken(
   };
 
   // Timer setup for automated operations
-  private var timerId : ?Timer.TimerId = null;
+  private transient var timerId : ?Timer.TimerId = null;
 
   // Manual function to start the timer (can be called after deployment)
   public func startTimer() : async () {
-    timerId := ?Timer.setTimer(#seconds(60), func() : async () { await tick() });
+    timerId := ?Timer.setTimer<system>(#seconds(60), func() : async () { await tick() });
   };
 
   // System heartbeat method that runs periodically
