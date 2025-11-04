@@ -1,0 +1,34 @@
+==========================================
+TEST: Balance Sync & Swap Test
+Date: 2025-11-04 08:08:49
+Network: ic
+==========================================CONFIGURATION
+- Token Canister: ueasw-kyaaa-aaaap-qqgka-cai
+- Indexer Canister: udbuc-haaaa-aaaap-qqgkq-cai
+- Pool Canister: qbrg2-kaaaa-aaaar-qbyaq-cai
+
+INITIAL STATE
+- Indexer ICG: 0.00000013 ICG
+- Indexer ICP: 0.00000089 ICP
+- Last Processed Index: 79
+- Tracked Accounts: 8
+
+SYNC RESULT: Success
+
+AFTER SYNC STATE
+- Indexer ICG: 0.00000013 ICG
+- Indexer ICP: 0.00000089 ICP
+- Last Processed Index: 80
+- Tracked Accounts: 8
+
+SWAP CHECK: ICG balance above threshold - can swap
+
+SWAP EXECUTION: Failed
+Error: (
+  variant {
+    err = "Internal error: #InsufficientFunds({balance = 13_445_649_235})"
+  },
+)
+
+RESULT: ✗ FAIL - Some checks failed
+

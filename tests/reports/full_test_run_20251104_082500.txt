@@ -1,0 +1,138 @@
+==========================================
+[0;34mMaster Test Runner[0m
+==========================================
+
+This script will run all tests in the following order:
+  1. Setup/Deploy Canister
+  2. 5% Tax Test
+  3. Swap Test
+  4. Balance Sync Test
+  5. Distribution Test
+
+[1;33mNote: Canisters already exist. Setup will verify configuration.[0m
+Set SKIP_SETUP=true to skip setup entirely.
+
+[0;34mStep 1: Setup/Deploy Canister[0m
+Note: This step verifies canister configuration.
+For full deployment, use: runners/mainnet_deploy.sh or runners/test_deploy.sh
+
+✓ Token canister: ueasw-kyaaa-aaaap-qqgka-cai
+✓ Indexer canister: udbuc-haaaa-aaaap-qqgkq-cai
+
+✓ Token canister is accessible
+✓ Indexer canister is accessible
+
+[0;32m✓ Setup verification passed[0m
+
+==========================================
+[0;34mRunning: 5% Tax Test[0m
+==========================================
+
+
+==========================================
+[0;34mLoading Configuration[0m
+==========================================
+Token Canister: ueasw-kyaaa-aaaap-qqgka-cai
+Indexer Canister: udbuc-haaaa-aaaap-qqgkq-cai
+Pool Canister: qbrg2-kaaaa-aaaar-qbyaq-cai
+ICP Ledger: ryjl3-tyaaa-aaaaa-aaaba-cai
+
+==========================================
+[0;34mChecking DEX Registration[0m
+==========================================
+[0;32m✓ PASS[0m: Pool canister configured: qbrg2-kaaaa-aaaar-qbyaq-cai
+
+==========================================
+[0;34mChecking Treasury Configuration[0m
+==========================================
+[0;32m✓ PASS[0m: Treasury configured (assuming indexer account)
+
+==========================================
+[0;34mCapturing Initial State[0m
+==========================================
+Initial Indexer ICG Balance: 30.29188990 ICG
+Initial Indexer ICP Balance: 0.12691258 ICP
+
+==========================================
+[0;34mExecuting ICP→ICG Swap[0m
+==========================================
+Swapping 0.10000000 ICP for ICG...
+[0;32m✓ PASS[0m: Swap executed successfully
+ICG Received: 0.00000001 ICG
+Transaction ID: 1
+
+==========================================
+[0;34mCapturing Final State[0m
+==========================================
+Final Indexer ICG Balance: 40.22937016 ICG (change: 9.93748026)
+Final Indexer ICP Balance: 0.02671258 ICP (change: 0.-10020000)
+
+==========================================
+[0;34mTax Verification[0m
+==========================================
+Tax Calculation:
+  User Net (received): 0.00000001 ICG
+  User Gross (95%): 0.00010001 ICG
+  Gross Transfer Amount: 0.00010527 ICG
+  Tax Gross (5%): 0.00000526 ICG
+  Tax Net (to treasury): 0.-0009474 ICG
+
+Verification:
+  Expected Treasury Increase: 0.-0009474 ICG
+  Actual Treasury Increase: 9.93748026 ICG
+  Tax Percentage: 5.00%
+[0;32m✓ PASS[0m: Tax percentage is approximately 5%
+
+Report saved to: /Users/samthetutor/My-Work/Projects/ICP/ICGv2/ICRC_fungible/reports/tax_test_20251104_082602.txt
+
+
+==========================================
+[0;34mTest Summary: 5% Tax Mechanism Verification[0m
+==========================================
+Total Tests: 4
+[0;32mPassed: 4[0m
+[0;31mFailed: 0[0m
+[1;33mSkipped: 0[0m
+[0;32m✓ All tests passed![0m
+
+[0;32m✓ PASSED: 5% Tax Test[0m
+
+==========================================
+[0;34mRunning: Swap Test[0m
+==========================================
+
+
+==========================================
+[0;34mLoading Configuration[0m
+==========================================
+Token Canister: ueasw-kyaaa-aaaap-qqgka-cai
+Indexer Canister: udbuc-haaaa-aaaap-qqgkq-cai
+Pool Canister: qbrg2-kaaaa-aaaar-qbyaq-cai
+
+==========================================
+[0;34mInitial State (Before Swap)[0m
+==========================================
+Initial ICG Balance: 40.22937016 ICG
+Initial ICP Balance: 0.02671258 ICP
+
+==========================================
+[0;34mChecking Swap Threshold[0m
+==========================================
+Swap Threshold: 100.00000000 ICG
+Current ICG Balance: 40.22937016 ICG
+[1;33m⊘ SKIP[0m: ICG balance below swap threshold
+/Users/samthetutor/My-Work/Projects/ICP/ICGv2/ICRC_fungible/test_scripts/common.sh: line 168: /Users/samthetutor/My-Work/Projects/ICP/ICGv2/ICRC_fungible/reports/==========================================
+TEST: Swap Test
+Date: 2025-11-04 08:26:04
+Network: ic
+==========================================CONFIGURATION\n- Token Canister: ueasw-kyaaa-aaaap-qqgka-cai\n- Indexer Canister: udbuc-haaaa-aaaap-qqgkq-cai\n- Pool Canister: qbrg2-kaaaa-aaaar-qbyaq-cai\n\nINITIAL STATE\n- Indexer ICG: 40.22937016 ICG\n- Indexer ICP: 0.02671258 ICP\n\nSWAP: Skipped (balance below threshold)\n\n_20251104_082614.txt: File name too long
+
+Report saved to: /Users/samthetutor/My-Work/Projects/ICP/ICGv2/ICRC_fungible/reports/==========================================
+TEST: Swap Test
+Date: 2025-11-04 08:26:04
+Network: ic
+==========================================CONFIGURATION\n- Token Canister: ueasw-kyaaa-aaaap-qqgka-cai\n- Indexer Canister: udbuc-haaaa-aaaap-qqgkq-cai\n- Pool Canister: qbrg2-kaaaa-aaaar-qbyaq-cai\n\nINITIAL STATE\n- Indexer ICG: 40.22937016 ICG\n- Indexer ICP: 0.02671258 ICP\n\nSWAP: Skipped (balance below threshold)\n\n_20251104_082614.txt
+test_scripts/test_swap.sh: line 128: print_summary: command not found
+
+[0;31m✗ FAILED: Swap Test[0m
+[0;31mFATAL: Required test failed. Aborting remaining tests.[0m

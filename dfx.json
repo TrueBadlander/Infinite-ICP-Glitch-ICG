@@ -1,26 +1,25 @@
 {
+  "version": 1,
   "canisters": {
-    "ICG_backend": {
-      "main": "src/ICG_backend/main.mo",
-      "type": "motoko"
+    "token": {
+      "type": "motoko",
+      "main": "src/backend/src/Token.mo",
+      "args": "-v --incremental-gc"
     },
-    "ICG_frontend": {
-      "dependencies": [
-        "ICG_backend"
-      ],
-      "source": [
-        "src/ICG_frontend/dist"
-      ],
-      "type": "assets",
-      "workspace": "ICG_frontend"
+    "indexer": {
+      "type": "motoko",
+      "main": "src/backend/src/Indexer.mo",
+      "args": "-v --incremental-gc",
+      "gzip": true
     }
   },
   "defaults": {
     "build": {
-      "args": "",
-      "packtool": ""
+      "packtool": "mops sources",
+      "args": ""
+    },
+    "replica": {
+      "subnet_type": "system"
     }
-  },
-  "output_env_file": ".env",
-  "version": 1
+  }
 }

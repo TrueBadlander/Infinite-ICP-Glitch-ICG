@@ -1,0 +1,66 @@
+
+==========================================
+[0;34mLoading Configuration[0m
+==========================================
+Token Canister: ueasw-kyaaa-aaaap-qqgka-cai
+Indexer Canister: udbuc-haaaa-aaaap-qqgkq-cai
+Pool Canister: qbrg2-kaaaa-aaaar-qbyaq-cai
+ICP Ledger: ryjl3-tyaaa-aaaaa-aaaba-cai
+
+==========================================
+[0;34mChecking DEX Registration[0m
+==========================================
+[0;32m✓ PASS[0m: Pool canister configured: qbrg2-kaaaa-aaaar-qbyaq-cai
+
+==========================================
+[0;34mChecking Treasury Configuration[0m
+==========================================
+[0;32m✓ PASS[0m: Treasury configured (assuming indexer account)
+
+==========================================
+[0;34mCapturing Initial State[0m
+==========================================
+Initial Indexer ICG Balance: 0.00000003 ICG
+Initial Indexer ICP Balance: 0.00000189 ICP
+
+==========================================
+[0;34mExecuting ICP→ICG Swap[0m
+==========================================
+Swapping 1.00000000 ICP for ICG...
+[0;32m✓ PASS[0m: Swap executed successfully
+ICG Received: 0.00000010 ICG
+Transaction ID: 10
+
+==========================================
+[0;34mCapturing Final State[0m
+==========================================
+Final Indexer ICG Balance: 0.00000013 ICG (change: 0.00000010)
+Final Indexer ICP Balance: 0.00000089 ICP (change: 0.-0000100)
+
+==========================================
+[0;34mTax Verification[0m
+==========================================
+Tax Calculation:
+  User Net (received): 0.00000010 ICG
+  User Gross (95%): 0.00010010 ICG
+  Gross Transfer Amount: 0.00010536 ICG
+  Tax Gross (5%): 0.00000526 ICG
+  Tax Net (to treasury): 0.-0009474 ICG
+
+Verification:
+  Expected Treasury Increase: 0.-0009474 ICG
+  Actual Treasury Increase: 0.00000010 ICG
+  Tax Percentage: 4.99%
+[0;32m✓ PASS[0m: Tax percentage is approximately 5%
+
+Report saved to: /Users/samthetutor/My-Work/Projects/ICP/ICGv2/ICRC_fungible/reports/tax_test_20251104_080322.txt
+
+
+==========================================
+[0;34mTest Summary: 5% Tax Mechanism Verification[0m
+==========================================
+Total Tests: 4
+[0;32mPassed: 4[0m
+[0;31mFailed: 0[0m
+[1;33mSkipped: 0[0m
+[0;32m✓ All tests passed![0m

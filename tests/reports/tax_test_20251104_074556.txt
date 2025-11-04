@@ -1,0 +1,32 @@
+==========================================
+TEST: 5% Tax Mechanism Verification
+Date: 2025-11-04 07:45:27
+Network: ic
+==========================================CONFIGURATION
+- Token Canister: ueasw-kyaaa-aaaap-qqgka-cai
+- Indexer Canister: udbuc-haaaa-aaaap-qqgkq-cai
+- Pool Canister: qbrg2-kaaaa-aaaar-qbyaq-cai
+- ICP Ledger: ryjl3-tyaaa-aaaaa-aaaba-cai
+
+DEX Registration: Pool configured (qbrg2-kaaaa-aaaar-qbyaq-cai)
+Treasury: Indexer account configured
+
+INITIAL STATE
+- Indexer ICG: 0.00000019 ICG
+- Indexer ICP: 0.00000000 ICP
+
+SWAP EXECUTION: FAILED
+Error: (
+  variant {
+    err = "Insufficient ICP balance. Available: 0, Required: 100010000"
+  },
+)
+
+FINAL STATE
+- Indexer ICG: 0.00000019 ICG (change: 0.00000000)
+- Indexer ICP: 0.00000000 ICP (change: 0.00000000)
+
+TAX VERIFICATION: SKIPPED (no swap result)
+
+RESULT: ✗ FAIL - Some checks failed
+
