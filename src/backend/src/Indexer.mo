@@ -318,6 +318,7 @@ shared persistent actor class Indexer () = this {
     icp_canister_id := ?icp_canister;
     swap_threshold_amount := swap_threshold;
     swap_interval_minutes := swap_interval_minutes_param;
+    purge_untracked_balances();
     log_event(
       #ConfigChanged({
         setting = "swap_config";
@@ -367,6 +368,7 @@ shared persistent actor class Indexer () = this {
     let oldPool = pool_canister_id;
     pool_canister_id := ?pool;
     dex_canister_id := ?pool;  // Keep for backward compatibility (DEPRECATED)
+    purge_untracked_balances();
     log_event(
       #ConfigChanged({
         setting = "pool_canister";
@@ -1354,7 +1356,12 @@ shared persistent actor class Indexer () = this {
     lastDistributionTimestamp : Int;
     distributionRound : Nat;
   } {
-    var count : Nat = 0; for (_ in balances.entries()) { count += 1 };
+    var count : Nat = 0; 
+    for ((account, _) in balances.entries()) { 
+      if (should_track_account(account)) { 
+        count += 1; 
+      }; 
+    };
     {
       token = token_canister;
       lastIndex = lastProcessedIndex;
@@ -1468,7 +1475,7 @@ shared persistent actor class Indexer () = this {
     let tmp = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
     
     for ((account, balance) in balances.entries()) {
-      if (balance > 0 and totalUserBalances > 0) {
+      if (should_track_account(account) and balance > 0 and totalUserBalances > 0) {
         // Calculate proportional ICP reward using DistributionCalculations module
         let icpReward = DistributionCalculations.calculate_reward(balance, totalUserBalances, availableICP);
         tmp.add({ account = account; balance = balance; reward = icpReward });
@@ -1503,10 +1510,12 @@ shared persistent actor class Indexer () = this {
     };
   };
 
-  // Deduplicate by owner+subaccount
-  // Account utilities now in AccountUtils module
   private func addUnique(buf : Buffer.Buffer<Account>, acc : Account) : () {
-    AccountUtils.addUnique(buf, acc);
+    if (should_track_account(acc)) {
+      AccountUtils.addUnique(buf, acc);
+    } else {
+      ignore balances.remove(acc);
+    };
   };
 
   // === Reward Distribution ===
@@ -1514,6 +1523,41 @@ shared persistent actor class Indexer () = this {
   // Calculate total balances - now in DistributionCalculations module
   private func calculate_total_user_balances() : Nat {
     DistributionCalculations.calculate_total_user_balances(balances);
+  };
+
+  private func should_track_account(account : Account) : Bool {
+    if (account.owner == Principal.fromActor(this)) {
+      return false;
+    };
+    switch (pool_canister_id) {
+      case (?pool) {
+        if (account.owner == pool) {
+          return false;
+        };
+      };
+      case (null) {};
+    };
+    switch (dex_canister_id) {
+      case (?dex) {
+        if (account.owner == dex) {
+          return false;
+        };
+      };
+      case (null) {};
+    };
+    true;
+  };
+
+  private func purge_untracked_balances() : () {
+    let toRemove = Buffer.Buffer<Account>(8);
+    for ((account, _) in balances.entries()) {
+      if (not should_track_account(account)) {
+        toRemove.add(account);
+      };
+    };
+    for (account in toRemove.vals()) {
+      ignore balances.remove(account);
+    };
   };
 
   // Internal distribution function (called by timer, no caller check)
@@ -1574,6 +1618,8 @@ shared persistent actor class Indexer () = this {
     // Get ICP transfer fee
     let feePerTransfer = await icpLedger.icrc1_fee();
 
+    purge_untracked_balances();
+
     // Get indexer canister's ICP balance (accumulated from swaps)
     let indexerAccount : Account = {
       owner = Principal.fromActor(this);
@@ -1618,7 +1664,7 @@ shared persistent actor class Indexer () = this {
     let accountsWithRewards = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
     
     for ((account, balance) in balances.entries()) {
-      if (balance > 0) {
+      if (should_track_account(account) and balance > 0) {
         // Calculate proportional ICP reward: (user_balance / total_balances) * available_ICP
         let icpReward = (balance * availableICP) / totalUserBalances;
         
@@ -1933,7 +1979,11 @@ shared persistent actor class Indexer () = this {
   system func preupgrade() {
     // snapshot all balances
     let tmp = Buffer.Buffer<(Account, Nat)>(32);
-    for ((k, v) in balances.entries()) { tmp.add((k, v)) };
+    for ((k, v) in balances.entries()) {
+      if (should_track_account(k)) {
+        tmp.add((k, v));
+      };
+    };
     balances_snapshot := Buffer.toArray(tmp);
   };
 
@@ -1944,6 +1994,7 @@ shared persistent actor class Indexer () = this {
       accountEq,
       accountHash
     );
+    purge_untracked_balances();
     
     // Restart balance sync timer if it was running before upgrade
     if (balance_sync_timer_running) {
