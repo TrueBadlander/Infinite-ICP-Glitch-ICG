@@ -31,6 +31,13 @@ module Types {
     memo : ?Blob; 
     spender : ?Account 
   };
+
+  public type BurnArgs = {
+    from_subaccount : ?Blob;
+    amount : Nat;
+    memo : ?Blob;
+    created_at_time : ?Nat64;
+  };
   
   public type Approve = {
     from : Account; 
@@ -80,6 +87,7 @@ module Types {
     icrc1_balance_of : shared Account -> async Nat;  // Changed from shared query to shared
     icrc4_transfer_batch : shared ICRC4.TransferBatchArgs -> async ICRC4.TransferBatchResults;
     icrc1_fee : shared () -> async Nat;  // Changed from shared query to shared
+    burn : shared BurnArgs -> async TransferResult;
     icrc2_approve : shared (args : {
       spender : Account;
       amount : Nat;

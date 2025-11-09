@@ -7,6 +7,7 @@ import Nat32 "mo:base/Nat32";
 import HashMap "mo:base/HashMap";
 import Hash "mo:base/Hash";
 import Nat "mo:base/Nat";
+import Nat64 "mo:base/Nat64";
 import Iter "mo:base/Iter";
 import D "mo:base/Debug";
 import ICRC4 "mo:icrc4-mo/ICRC4";
@@ -43,7 +44,9 @@ shared persistent actor class Indexer () = this {
   stable var last_swap_timestamp : Int = 0;
   stable var icg_token_fee : Nat = 10_000;  // ICG token fee (from testing)
   stable var icp_token_fee : Nat = 10_000;  // ICP token fee (from testing)
-  stable var swap_zero_for_one : Bool = false;  // ICG (token1) → ICP (token0) = false
+  stable var swap_zero_for_one : Bool = true;  // true = token0 → token1, false = token1 → token0
+  stable var swap_burn_rate_percent : Nat = 20; // Burn 20% of ICG (post-fee) before swaps
+  stable var total_icg_burned_for_swaps : Nat = 0;
   
   // === Timer Configuration ===
   stable var balance_sync_interval_minutes : Nat = 3; // Sync balances every 3 minutes
@@ -320,6 +323,39 @@ shared persistent actor class Indexer () = this {
         setting = "swap_config";
         oldValue = "updated";
         newValue = "pool: " # Principal.toText(dex_canister);
+      }),
+      null,
+      ?caller
+    );
+  };
+
+  public shared ({ caller }) func admin_set_swap_burn_rate_percent(ratePercent : Nat) : async () {
+    assert_owner(caller);
+    if (ratePercent >= 100) {
+      D.trap("Swap burn rate must be less than 100%");
+    };
+    let oldRate = swap_burn_rate_percent;
+    swap_burn_rate_percent := ratePercent;
+    log_event(
+      #ConfigChanged({
+        setting = "swap_burn_rate_percent";
+        oldValue = Nat.toText(oldRate);
+        newValue = Nat.toText(ratePercent);
+      }),
+      null,
+      ?caller
+    );
+  };
+
+  public shared ({ caller }) func admin_set_swap_zero_for_one(flag : Bool) : async () {
+    assert_owner(caller);
+    let oldFlag = swap_zero_for_one;
+    swap_zero_for_one := flag;
+    log_event(
+      #ConfigChanged({
+        setting = "swap_zero_for_one";
+        oldValue = if (oldFlag) "true" else "false";
+        newValue = if (flag) "true" else "false";
       }),
       null,
       ?caller
@@ -716,6 +752,77 @@ shared persistent actor class Indexer () = this {
     );
   };
 
+  private func compute_icg_swap_plan(totalAmount : Nat) : Result.Result<{ swapAmount : Nat; burnAmount : Nat; approvalAmount : Nat }, Text> {
+    if (swap_burn_rate_percent >= 100) {
+      return #err("Swap burn rate must be less than 100%");
+    };
+    if (totalAmount <= icg_token_fee) {
+      return #err(
+        "ICG amount too low to cover transfer fee. Amount: "
+        # Nat.toText(totalAmount)
+        # ", Fee: "
+        # Nat.toText(icg_token_fee)
+      );
+    };
+
+    let burnAmount =
+      if (swap_burn_rate_percent == 0) {
+        0;
+      } else {
+        (totalAmount * swap_burn_rate_percent) / 100;
+      };
+
+    if (burnAmount >= totalAmount) {
+      return #err("ICG amount too low after applying burn percentage.");
+    };
+
+    if (burnAmount + icg_token_fee >= totalAmount) {
+      return #err("ICG amount too low after accounting for burn and fee.");
+    };
+
+    let swapAmount = totalAmount - burnAmount - icg_token_fee;
+    if (swapAmount == 0) {
+      return #err("ICG amount too low to swap after burn and fee.");
+    };
+
+    let approvalAmount = swapAmount + icg_token_fee; // equal to totalAmount - burnAmount
+
+    #ok({
+      swapAmount = swapAmount;
+      burnAmount = burnAmount;
+      approvalAmount = approvalAmount;
+    });
+  };
+
+  private func transfer_error_to_text(err : Types.TransferError) : Text {
+    switch (err) {
+      case (#BadFee({ expected_fee })) {
+        "Bad fee. Expected: " # Nat.toText(expected_fee);
+      };
+      case (#BadBurn({ min_burn_amount })) {
+        "Bad burn amount. Minimum: " # Nat.toText(min_burn_amount);
+      };
+      case (#InsufficientFunds({ balance })) {
+        "Insufficient funds. Balance: " # Nat.toText(balance);
+      };
+      case (#Duplicate({ duplicate_of })) {
+        "Duplicate transaction. Original ID: " # Nat.toText(duplicate_of);
+      };
+      case (#TemporarilyUnavailable) {
+        "Temporarily unavailable";
+      };
+      case (#GenericError({ error_code; message })) {
+        "Generic error (" # Nat.toText(error_code) # "): " # message;
+      };
+      case (#TooOld) {
+        "Request too old";
+      };
+      case (#CreatedInFuture({ ledger_time })) {
+        "Request created in future. Ledger time: " # Nat64.toText(ledger_time);
+      };
+    };
+  };
+
   // Get swap quote - now in SwapHelpers module
   private func get_swap_quote(
     pool : Principal,
@@ -760,8 +867,38 @@ shared persistent actor class Indexer () = this {
       return; // Not enough to swap
     };
     
-    // Calculate swap amount (all available ICG)
-    let swapAmount = icgBalance;
+    // Calculate plan between burn, approval, and swap
+    let plan = switch (compute_icg_swap_plan(icgBalance)) {
+      case (#ok(value)) value;
+      case (#err(msg)) {
+        log_event(
+          #SwapFailed({ error = msg }),
+          ?("ICG amount: " # Nat.toText(icgBalance)),
+          null
+        );
+        return;
+      };
+    };
+    let swapAmount = plan.swapAmount;
+    let burnAmount = plan.burnAmount;
+    
+    if (swapAmount == 0) {
+      log_event(
+        #SwapFailed({ error = "Swap amount is zero after applying burn/fee split" }),
+        ?("ICG amount: " # Nat.toText(icgBalance)),
+        null
+      );
+      return;
+    };
+    
+    log_debug(
+      "Swap burn split - total: "
+      # Nat.toText(icgBalance)
+      # ", burn: "
+      # Nat.toText(burnAmount)
+      # ", net swap: "
+      # Nat.toText(swapAmount)
+    );
     
     // Get quote (optional, for logging and slippage calculation)
     let quoteAmount = await get_swap_quote(pool, swapAmount, swap_zero_for_one);
@@ -813,12 +950,55 @@ shared persistent actor class Indexer () = this {
               case (null) txIdOrAmount;  // Fallback to returned value
             };
             
+            var burnNote : Text =
+              if (burnAmount == 0) {
+                if (swap_burn_rate_percent == 0) {
+                  "Burn not required (rate 0)";
+                } else {
+                  "Burn amount below rounding threshold";
+                };
+              } else {
+                "Burn pending";
+              };
+            if (burnAmount > 0) {
+              let burnResult = await tokenSvc.burn({
+                from_subaccount = null;
+                amount = burnAmount;
+                memo = null;
+                created_at_time = null;
+              });
+              switch (burnResult) {
+                case (#Ok(_)) {
+                  total_icg_burned_for_swaps += burnAmount;
+                  log_debug("Burned " # Nat.toText(burnAmount) # " ICG as part of swap.");
+                  burnNote := "Burned " # Nat.toText(burnAmount) # " ICG";
+                };
+                case (#Err(err)) {
+                  let errText = transfer_error_to_text(err);
+                  let burnErrorText = "Burn failed after swap: " # errText;
+                  log_event(
+                    #Error({ message = burnErrorText }),
+                    ?("Failed burn amount: " # Nat.toText(burnAmount)),
+                    null
+                  );
+                  burnNote := "Burn failed (" # errText # ")";
+                };
+              };
+            };
+            
             log_event(
               #SwapExecuted({
                 icgAmount = swapAmount;
                 icpReceived = icpReceived;
               }),
-              ?("Swapped via ICPSwap pool: " # Principal.toText(pool) # ", TxID: " # Nat.toText(txIdOrAmount)),
+              ?(
+                "Swapped via ICPSwap pool: "
+                # Principal.toText(pool)
+                # ", TxID: "
+                # Nat.toText(txIdOrAmount)
+                # ", "
+                # burnNote
+              ),
               null
             );
           };
@@ -885,6 +1065,8 @@ shared persistent actor class Indexer () = this {
     direction : SwapDirection,
     amount : Nat
   ) : async ManualSwapResult {
+
+
     let directionName = switch (direction) {
       case (#ICGToICP) "ICG → ICP";
       case (#ICPToICG) "ICP → ICG";
@@ -909,12 +1091,15 @@ shared persistent actor class Indexer () = this {
     };
     
     // Determine token types and configuration
+    // Note: For tCG/ICG pool, ICG is token0 and tCG is token1, so:
+    // - ICG → tCG: zeroForOne = true (token0 → token1)
+    // - tCG → ICG: zeroForOne = false (token1 → token0)
     let (tokenInType, _tokenOutType, tokenInCanister, tokenInFee, tokenOutFee, zeroForOne, threshold) = switch (direction) {
       case (#ICGToICP) {
         (#ICG : { #ICG; #ICP }, #ICP, canisterIds.token, icg_token_fee, icp_token_fee, swap_zero_for_one, ?swap_threshold_amount);
       };
       case (#ICPToICG) {
-        (#ICP : { #ICG; #ICP }, #ICG, canisterIds.icp, icp_token_fee, icg_token_fee, true, null);
+        (#ICP : { #ICG; #ICP }, #ICG, canisterIds.icp, icp_token_fee, icg_token_fee, false, null);
       };
     };
     
@@ -925,7 +1110,7 @@ shared persistent actor class Indexer () = this {
     
     // Validate preconditions and determine swap amount
     log_debug("Step 3: Determining swap amount...");
-    let swapAmount = switch (validate_swap_preconditions(direction, amount, balance, tokenInFee, threshold)) {
+    let grossSwapAmount = switch (validate_swap_preconditions(direction, amount, balance, tokenInFee, threshold)) {
       case (#ok(amount)) {
         log_debug("Swapping amount: " # Nat.toText(amount));
         amount;
@@ -935,11 +1120,41 @@ shared persistent actor class Indexer () = this {
         return #err(msg);
       };
     };
+    var swapAmount = grossSwapAmount;
+    var burnAmount : Nat = 0;
+    
+    if (direction == #ICGToICP) {
+      switch (compute_icg_swap_plan(grossSwapAmount)) {
+        case (#ok(plan)) {
+          swapAmount := plan.swapAmount;
+          burnAmount := plan.burnAmount;
+          log_debug(
+            "Manual swap burn split - total: "
+            # Nat.toText(grossSwapAmount)
+            # ", burn: "
+            # Nat.toText(burnAmount)
+            # ", net swap: "
+            # Nat.toText(swapAmount)
+          );
+        };
+        case (#err(msg)) {
+          log_error("ERROR: " # msg);
+          return #err(msg);
+        };
+      };
+    };
     
     // Get quote for slippage protection (optional)
     let minAmountOut = 0; // No slippage protection for testing
     let quoteAmount : ?Nat = null;
-    log_debug("Swap amount: " # Nat.toText(swapAmount) # ", Min out: " # Nat.toText(minAmountOut));
+    log_debug(
+      "Swap amount: "
+      # Nat.toText(swapAmount)
+      # ", Burn amount: "
+      # Nat.toText(burnAmount)
+      # ", Min out: "
+      # Nat.toText(minAmountOut)
+    );
     
     // Approve pool to spend tokens
     log_debug("Step 4: Approving pool to spend " # (switch (tokenInType) { case (#ICG) "ICG"; case (#ICP) "ICP" }) # " tokens...");
@@ -992,12 +1207,60 @@ shared persistent actor class Indexer () = this {
               };
             };
             
+            var burnNote : Text =
+              if (direction == #ICGToICP) {
+                if (burnAmount == 0) {
+                  if (swap_burn_rate_percent == 0) {
+                    "Burn not required (rate 0)";
+                  } else {
+                    "Burn amount below rounding threshold";
+                  };
+                } else {
+                  "Burn pending";
+                };
+              } else {
+                "Burn not applicable for direction";
+              };
+            if (direction == #ICGToICP and burnAmount > 0) {
+              let tokenSvc : Token = actor (Principal.toText(canisterIds.token));
+              let burnResult = await tokenSvc.burn({
+                from_subaccount = null;
+                amount = burnAmount;
+                memo = null;
+                created_at_time = null;
+              });
+              switch (burnResult) {
+                case (#Ok(_)) {
+                  total_icg_burned_for_swaps += burnAmount;
+                  log_debug("Burned " # Nat.toText(burnAmount) # " ICG during manual swap.");
+                  burnNote := "Burned " # Nat.toText(burnAmount) # " ICG";
+                };
+                case (#Err(err)) {
+                  let errText = transfer_error_to_text(err);
+                  let burnErrorText = "Burn failed after manual swap: " # errText;
+                  log_event(
+                    #Error({ message = burnErrorText }),
+                    ?("Failed burn amount: " # Nat.toText(burnAmount)),
+                    ?caller
+                  );
+                  burnNote := "Burn failed (" # errText # ")";
+                };
+              };
+            };
+            
             log_event(
               #SwapExecuted({
                 icgAmount = icgAmount;
                 icpReceived = icpAmount;
               }),
-              ?("Manual swap " # directionName # " via ICPSwap depositFromAndSwap, TxID: " # Nat.toText(txIdOrAmount)),
+              ?(
+                "Manual swap "
+                # directionName
+                # " via ICPSwap depositFromAndSwap, TxID: "
+                # Nat.toText(txIdOrAmount)
+                # ", "
+                # burnNote
+              ),
               ?caller
             );
             
@@ -1079,6 +1342,8 @@ shared persistent actor class Indexer () = this {
     icgTokenFee : Nat;
     icpTokenFee : Nat;
     swapZeroForOne : Bool;
+    swapBurnRatePercent : Nat;
+    totalIcgBurnedForSwaps : Nat;
     balanceSyncTimerRunning : Bool;
     balanceSyncIntervalMinutes : Nat;
     distributionTimerRunning : Bool;
@@ -1103,6 +1368,8 @@ shared persistent actor class Indexer () = this {
       icgTokenFee = icg_token_fee;
       icpTokenFee = icp_token_fee;
       swapZeroForOne = swap_zero_for_one;
+      swapBurnRatePercent = swap_burn_rate_percent;
+      totalIcgBurnedForSwaps = total_icg_burned_for_swaps;
       balanceSyncTimerRunning = balance_sync_timer_running;
       balanceSyncIntervalMinutes = balance_sync_interval_minutes;
       distributionTimerRunning = distribution_timer_running;
@@ -1276,6 +1543,7 @@ shared persistent actor class Indexer () = this {
     results : [TransferResult];
     distributionRound : Nat;
   } {
+    //assert if the callet is the owner
     assert_owner(caller);
     await distribute_rewards_impl();
   };
@@ -1714,4 +1982,6 @@ shared persistent actor class Indexer () = this {
     };
   };
 }
+
+
 

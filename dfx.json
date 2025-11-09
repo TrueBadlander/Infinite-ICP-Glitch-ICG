@@ -11,6 +11,11 @@
       "main": "src/backend/src/Indexer.mo",
       "args": "-v --incremental-gc",
       "gzip": true
+    },
+    "tcg": {
+      "type": "motoko",
+      "main": "src/backend/src/TokenNoTax.mo",
+      "args": "-v --incremental-gc"
     }
   },
   "defaults": {

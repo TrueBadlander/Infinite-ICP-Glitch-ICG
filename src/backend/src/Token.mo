@@ -414,6 +414,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   }; 
 
   public shared ({ caller }) func icrc1_transfer(args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
+
       // Check if caller is registered DEX
       if (is_registered_dex(caller) and treasury_account != null) {
         
@@ -484,7 +485,8 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case(#err(#awaited(err))) D.trap(err);
         };
         
-      } else {
+      } 
+      else {
         // Normal transfer - no tax
         switch(await* icrc1().transfer_tokens(caller, args, false, null)){
           case(#trappable(val)) val;
