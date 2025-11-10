@@ -4,6 +4,8 @@ import ExperimentalCycles "mo:base/ExperimentalCycles";
 
 import Principal "mo:base/Principal";
 import Time "mo:base/Time";
+import Blob "mo:base/Blob";
+import Array "mo:base/Array";
 
 import CertifiedData "mo:base/CertifiedData";
 import CertTree "mo:ic-certification/CertTree";
@@ -174,6 +176,9 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     // DEX Registry and Treasury for tax system
     stable var dex_registry_map = Map.new<Principal, Bool>();
     stable var treasury_account : ?ICRC1.Account = null;
+    stable var indexer_canister : ?Principal = null;
+    stable var pool_canister : ?Principal = null;
+    stable var indexer_account : ?ICRC1.Account = null;
 
     let #v0_1_0(#data(icrc1_state_current)) = icrc1_migration_state;
 
@@ -303,6 +308,67 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     }
   };
 
+  private func subaccount_equal(a : ?Blob, b : ?Blob) : Bool {
+    switch (a, b) {
+      case (?sa, ?sb) sa == sb;
+      case (null, null) true;
+      case (_) false;
+    };
+  };
+
+  private func accounts_equal(a : ICRC1.Account, b : ICRC1.Account) : Bool {
+    a.owner == b.owner and subaccount_equal(a.subaccount, b.subaccount);
+  };
+
+  private func is_indexer_account_match(account : ICRC1.Account) : Bool {
+    switch (indexer_account) {
+      case (?idx) accounts_equal(account, idx);
+      case (null) false;
+    };
+  };
+
+  private func is_canister_principal(principal : Principal) : Bool {
+    let bytes = Blob.toArray(Principal.toBlob(principal));
+    Array.size(bytes) == 10;
+  };
+
+  private func is_allowed_canister(principal : Principal) : Bool {
+    if (switch (indexer_canister) { case (?idx) idx == principal; case (null) false }) {
+      return true;
+    };
+    if (switch (pool_canister) { case (?pool) pool == principal; case (null) false }) {
+      return true;
+    };
+    false;
+  };
+
+  private func assert_canister_allowed(principal : Principal) : () {
+    if (is_canister_principal(principal) and not is_allowed_canister(principal)) {
+      D.trap("Canister transfers not permitted");
+    };
+  };
+
+  private func should_skip_tax_for_dex_transfer(args : ICRC1.TransferArgs) : Bool {
+    switch (indexer_account) {
+      case (?idx) {
+        if (accounts_equal(args.to, idx)) {
+          return true;
+        };
+      };
+      case (null) {};
+    };
+    false;
+  };
+
+  private func plain_transfer(caller : Principal, args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
+    switch (await* icrc1().transfer_tokens(caller, args, false, null)) {
+      case (#trappable(val)) val;
+      case (#awaited(val)) val;
+      case (#err(#trappable(err))) D.trap(err);
+      case (#err(#awaited(err))) D.trap(err);
+    };
+  };
+
   private func get_icrc3_environment() : ICRC3.Environment{
       {
         updated_certification = ?updated_certification;
@@ -414,9 +480,13 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   }; 
 
   public shared ({ caller }) func icrc1_transfer(args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
+      assert_canister_allowed(caller);
 
       // Check if caller is registered DEX
       if (is_registered_dex(caller) and treasury_account != null) {
+        if (should_skip_tax_for_dex_transfer(args)) {
+          return await plain_transfer(caller, args);
+        };
         
         // Get transfer fee
         let transfer_fee = icrc1().fee();
@@ -478,7 +548,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case(#err(#awaited(err))) D.trap(err);
         };
         
-        switch(await* tax_future){
+        return switch(await* tax_future){
           case(#trappable(index)) index;
           case(#awaited(index)) index;
           case(#err(#trappable(err))) D.trap(err);
@@ -488,12 +558,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
       } 
       else {
         // Normal transfer - no tax
-        switch(await* icrc1().transfer_tokens(caller, args, false, null)){
-          case(#trappable(val)) val;
-          case(#awaited(val)) val;
-          case(#err(#trappable(err))) D.trap(err);
-          case(#err(#awaited(err))) D.trap(err);
-        };
+        return await plain_transfer(caller, args);
       };
   };
   
@@ -614,6 +679,8 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   };
 
   public shared ({ caller }) func icrc2_transfer_from(args : ICRC2.TransferFromArgs) : async ICRC2.TransferFromResponse {
+      // assert_canister_allowed(caller);
+      // assert_canister_allowed(args.from.owner);
       switch(await* icrc2().transfer_tokens_from(caller, args, null)){
         case(#trappable(val)) val;
         case(#awaited(val)) val;
@@ -706,6 +773,38 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
 
   public query func get_registered_dexes() : async [Principal] {
     Iter.toArray(Map.keys(dex_registry_map))
+  };
+
+  public shared ({ caller }) func admin_set_indexer_canister(principal : Principal) : async Bool {
+    if (caller != owner) { D.trap("Unauthorized") };
+    indexer_canister := ?principal;
+    return true;
+  };
+
+  public shared ({ caller }) func admin_set_pool_canister(principal : Principal) : async Bool {
+    if (caller != owner) { D.trap("Unauthorized") };
+    pool_canister := ?principal;
+    return true;
+  };
+
+  public shared ({ caller }) func admin_set_indexer_account(account : ICRC1.Account) : async Bool {
+    if (caller != owner) { D.trap("Unauthorized") };
+    indexer_account := ?account;
+    return true;
+  };
+
+  public query func get_allowed_canisters() : async {
+    indexer : ?Principal;
+    pool : ?Principal;
+  } {
+    {
+      indexer = indexer_canister;
+      pool = pool_canister;
+    };
+  };
+
+  public query func get_indexer_account() : async ?ICRC1.Account {
+    indexer_account;
   };
 
   // Treasury Management

@@ -2,6 +2,11 @@ import Types "../Types";
 import Principal "mo:base/Principal";
 import Result "mo:base/Result";
 import Nat "mo:base/Nat";
+import Time "mo:base/Time";
+import Nat64 "mo:base/Nat64";
+import Int "mo:base/Int";
+import Blob "mo:base/Blob";
+import Text "mo:base/Text";
 
 module SwapHelpers {
   // Type aliases for convenience
@@ -86,34 +91,162 @@ module SwapHelpers {
     logDebug("approve_token_spending [" # tokenName # "]: Required allowance: " # Nat.toText(requiredAllowance));
     
     // Call icrc2_approve on the appropriate actor
-    let approveResult = switch (tokenType) {
-      case (#ICG) {
-        let tokenSvc : Token = actor (Principal.toText(tokenCanister));
-        await tokenSvc.icrc2_approve({
-          spender = poolAccount;
-          amount = requiredAllowance;
-          expected_allowance = null;
-          expires_at = null;
-          fee = null;
-          memo = null;
-          created_at_time = null;
-          from_subaccount = null;
-        });
+    // Helper to call icrc2_approve on the appropriate canister
+    func performApprove(
+      requestAmount : Nat,
+      requestMemo : ?Blob,
+      requestCreatedAt : ?Nat64
+    ) : async {
+      #Ok : Nat;
+      #Err : {
+        #BadFee : { expected_fee : Nat };
+        #InsufficientFunds : { balance : Nat };
+        #AllowanceChanged : { current_allowance : Nat };
+        #Expired : { ledger_time : Nat64 };
+        #TooOld;
+        #CreatedInFuture : { ledger_time : Nat64 };
+        #Duplicate : { duplicate_of : Nat };
+        #TemporarilyUnavailable;
+        #GenericError : { error_code : Nat; message : Text };
       };
-      case (#ICP) {
-        let icpLedger : ICPLedger = actor (Principal.toText(tokenCanister));
-        await icpLedger.icrc2_approve({
-          spender = poolAccount;
-          amount = requiredAllowance;
-          expected_allowance = null;
-          expires_at = null;
-          fee = null;
-          memo = null;
-          created_at_time = null;
-          from_subaccount = null;
-        });
+    } {
+      switch (tokenType) {
+        case (#ICG) {
+          let tokenSvc : Token = actor (Principal.toText(tokenCanister));
+          await tokenSvc.icrc2_approve({
+            spender = poolAccount;
+            amount = requestAmount;
+            expected_allowance = null;
+            expires_at = null;
+            fee = null;
+            memo = requestMemo;
+            created_at_time = requestCreatedAt;
+            from_subaccount = null;
+          });
+        };
+        case (#ICP) {
+          let icpLedger : ICPLedger = actor (Principal.toText(tokenCanister));
+          await icpLedger.icrc2_approve({
+            spender = poolAccount;
+            amount = requestAmount;
+            expected_allowance = null;
+            expires_at = null;
+            fee = null;
+            memo = requestMemo;
+            created_at_time = null;
+            from_subaccount = null;
+          });
+        };
       };
     };
+    
+    func buildMemo(amount : Nat, phase : Text) : ?Blob {
+      let timestampNat = Int.abs(Time.now());
+      let memoText =
+        "icg-approve:"
+        # phase
+        # ":amt="
+        # Nat.toText(amount)
+        # ":ts="
+        # Nat.toText(timestampNat);
+      ?Text.encodeUtf8(memoText);
+    };
+    
+    // Step 1: Clear existing allowance (set to zero)
+    logDebug("approve_token_spending [" # tokenName # "]: Clearing existing allowance (set to 0)");
+    let clearTimestamp = Nat64.fromNat(Int.abs(Time.now()));
+    let clearResult = await performApprove(
+      0,
+      buildMemo(0, "clear"),
+      ?clearTimestamp
+    );
+    
+    switch (clearResult) {
+      case (#Ok(_)) {
+        logDebug("approve_token_spending [" # tokenName # "]: Allowance cleared successfully");
+      };
+      case (#Err(#Duplicate({ duplicate_of }))) {
+        logDebug(
+          "approve_token_spending ["
+          # tokenName
+          # "]: Allowance clearance duplicate (tx: "
+          # Nat.toText(duplicate_of)
+          # "), proceeding"
+        );
+      };
+      case (#Err(#BadFee({ expected_fee }))) {
+        let errText = "Bad fee, expected: " # Nat.toText(expected_fee);
+        logError(
+          "approve_token_spending [" # tokenName # "]: Failed to clear allowance: "
+          # errText
+        );
+        return #err("Failed to clear allowance: " # errText);
+      };
+      case (#Err(#InsufficientFunds({ balance }))) {
+        let errText = "Insufficient funds, balance: " # Nat.toText(balance);
+        logError(
+          "approve_token_spending [" # tokenName # "]: Failed to clear allowance: "
+          # errText
+        );
+        return #err("Failed to clear allowance: " # errText);
+      };
+      case (#Err(#AllowanceChanged({ current_allowance }))) {
+        let errText = "Allowance changed unexpectedly, current: " # Nat.toText(current_allowance);
+        logError(
+          "approve_token_spending [" # tokenName # "]: Failed to clear allowance: "
+          # errText
+        );
+        return #err("Failed to clear allowance: " # errText);
+      };
+      case (#Err(#Expired({ ledger_time }))) {
+        let errText = "Expired at ledger time: " # Nat64.toText(ledger_time);
+        logError(
+          "approve_token_spending [" # tokenName # "]: Failed to clear allowance: "
+          # errText
+        );
+        return #err("Failed to clear allowance: " # errText);
+      };
+      case (#Err(#TooOld)) {
+        let errText = "Request too old";
+        logError(
+          "approve_token_spending [" # tokenName # "]: Failed to clear allowance: "
+          # errText
+        );
+        return #err("Failed to clear allowance: " # errText);
+      };
+      case (#Err(#CreatedInFuture({ ledger_time }))) {
+        let errText = "Created in future, ledger time: " # Nat64.toText(ledger_time);
+        logError(
+          "approve_token_spending [" # tokenName # "]: Failed to clear allowance: "
+          # errText
+        );
+        return #err("Failed to clear allowance: " # errText);
+      };
+      case (#Err(#TemporarilyUnavailable)) {
+        let errText = "Temporarily unavailable";
+        logError(
+          "approve_token_spending [" # tokenName # "]: Failed to clear allowance: "
+          # errText
+        );
+        return #err("Failed to clear allowance: " # errText);
+      };
+      case (#Err(#GenericError({ error_code; message }))) {
+        let errText = "Generic error (" # Nat.toText(error_code) # "): " # message;
+        logError(
+          "approve_token_spending [" # tokenName # "]: Failed to clear allowance: "
+          # errText
+        );
+        return #err("Failed to clear allowance: " # errText);
+      };
+    };
+    
+    // Step 2: Approve the desired allowance
+    let approveTimestamp = Nat64.fromNat(Int.abs(Time.now()));
+    let approveResult = await performApprove(
+      requiredAllowance,
+      buildMemo(requiredAllowance, "set"),
+      ?approveTimestamp
+    );
     
     logDebug("approve_token_spending [" # tokenName # "]: Approve result received");
     switch (approveResult) {
