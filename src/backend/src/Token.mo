@@ -360,8 +360,29 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     false;
   };
 
+  private func should_skip_tax_for_dex_transfer_from(args : ICRC2.TransferFromArgs) : Bool {
+    switch (indexer_account) {
+      case (?idx) {
+        if (accounts_equal(args.to, idx)) {
+          return true;
+        };
+      };
+      case (null) {};
+    };
+    false;
+  };
+
   private func plain_transfer(caller : Principal, args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
     switch (await* icrc1().transfer_tokens(caller, args, false, null)) {
+      case (#trappable(val)) val;
+      case (#awaited(val)) val;
+      case (#err(#trappable(err))) D.trap(err);
+      case (#err(#awaited(err))) D.trap(err);
+    };
+  };
+
+  private func plain_transfer_from(caller : Principal, args : ICRC2.TransferFromArgs) : async ICRC2.TransferFromResponse {
+    switch (await* icrc2().transfer_tokens_from(caller, args, null)) {
       case (#trappable(val)) val;
       case (#awaited(val)) val;
       case (#err(#trappable(err))) D.trap(err);
@@ -494,22 +515,38 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
         // Calculate tax (5% of gross)
         let tax_gross = calculate_tax(args.amount);
         
-        // Calculate net amounts after fees
-        let user_gross = args.amount - tax_gross;
-        let user_net = if (user_gross > transfer_fee) {
-          user_gross - transfer_fee;
-        } else {
-          0;
-        };
-        
+        // Calculate tax_net first to determine if we'll actually collect tax
         let tax_net = if (tax_gross > transfer_fee) {
           tax_gross - transfer_fee;
         } else {
           0;
         };
         
+        // Only deduct tax_gross if we're actually going to collect it (tax_net > 0)
+        // If tax_net = 0, don't deduct tax - send full amount (minus fee) to user
+        let user_gross = if (tax_net > 0) {
+          args.amount - tax_gross;
+        } else {
+          args.amount; // Don't deduct tax if we're not collecting it
+        };
+        
+        let user_net = if (user_gross > transfer_fee) {
+          user_gross - transfer_fee;
+        } else {
+          0;
+        };
+        
+        // Check minimum amount requirement
+        if (user_net == 0 and tax_net == 0) {
+          D.trap("Transfer amount too small - both user and tax transfers would be zero");
+        };
+        
+        // Calculate fees only for transfers that will actually execute
+        let user_fee = if (user_net > 0) transfer_fee else 0;
+        let tax_fee = if (tax_net > 0) transfer_fee else 0;
+        let total_required = user_net + tax_net + user_fee + tax_fee;
+        
         // Verify we don't exceed available balance
-        let total_required = user_net + tax_net + (transfer_fee * 2);
         if (total_required > args.amount) {
           D.trap("Transfer amount insufficient for fees");
         };
@@ -528,31 +565,34 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           created_at_time = args.created_at_time;
         };
         
-        let tax_transfer_args : ICRC1.TransferArgs = {
-          to = treasury;
-          amount = tax_net;
-          fee = null;
-          memo = args.memo;
-          from_subaccount = args.from_subaccount;
-          created_at_time = args.created_at_time;
-        };
-        
-        // Execute transfers in parallel
-        let user_future = icrc1().transfer_tokens(caller, user_transfer_args, false, null);
-        let tax_future = icrc1().transfer_tokens(caller, tax_transfer_args, false, null);
-        
-        switch(await* user_future){
-          case(#trappable(_)){};
-          case(#awaited(_)){};
+        // Execute user transfer
+        let user_result = switch(await* icrc1().transfer_tokens(caller, user_transfer_args, false, null)){
+          case(#trappable(val)) val;
+          case(#awaited(val)) val;
           case(#err(#trappable(err))) D.trap(err);
           case(#err(#awaited(err))) D.trap(err);
         };
         
-        return switch(await* tax_future){
-          case(#trappable(index)) index;
-          case(#awaited(index)) index;
-          case(#err(#trappable(err))) D.trap(err);
-          case(#err(#awaited(err))) D.trap(err);
+        // Only execute tax transfer if tax_net > 0
+        if (tax_net > 0) {
+          let tax_transfer_args : ICRC1.TransferArgs = {
+            to = treasury;
+            amount = tax_net;
+            fee = null;
+            memo = args.memo;
+            from_subaccount = args.from_subaccount;
+            created_at_time = args.created_at_time;
+          };
+          
+          return switch(await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)){
+            case(#trappable(index)) index;
+            case(#awaited(index)) index;
+            case(#err(#trappable(err))) D.trap(err);
+            case(#err(#awaited(err))) D.trap(err);
+          };
+        } else {
+          // Return the user transfer result when no tax transfer is needed
+          return user_result;
         };
         
       } 
@@ -679,13 +719,97 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   };
 
   public shared ({ caller }) func icrc2_transfer_from(args : ICRC2.TransferFromArgs) : async ICRC2.TransferFromResponse {
-      // assert_canister_allowed(caller);
-      // assert_canister_allowed(args.from.owner);
-      switch(await* icrc2().transfer_tokens_from(caller, args, null)){
-        case(#trappable(val)) val;
-        case(#awaited(val)) val;
-        case(#err(#trappable(err))) D.trap(err);
-        case(#err(#awaited(err))) D.trap(err);
+      if (is_registered_dex(caller) and treasury_account != null) {
+        if (should_skip_tax_for_dex_transfer_from(args)) {
+          return await plain_transfer_from(caller, args);
+        };
+
+        let transfer_fee = icrc1().fee();
+        let tax_gross = calculate_tax(args.amount);
+        
+        // Calculate tax_net first to determine if we'll actually collect tax
+        let tax_net = if (tax_gross > transfer_fee) {
+          tax_gross - transfer_fee;
+        } else {
+          0;
+        };
+
+        // Only deduct tax_gross if we're actually going to collect it (tax_net > 0)
+        // If tax_net = 0, don't deduct tax - send full amount (minus fee) to user
+        let user_gross = if (tax_net > 0) {
+          args.amount - tax_gross;
+        } else {
+          args.amount; // Don't deduct tax if we're not collecting it
+        };
+
+        let user_net = if (user_gross > transfer_fee) {
+          user_gross - transfer_fee;
+        } else {
+          0;
+        };
+
+        // Check minimum amount requirement
+        if (user_net == 0 and tax_net == 0) {
+          D.trap("Transfer amount too small - both user and tax transfers would be zero");
+        };
+
+        // Calculate fees only for transfers that will actually execute
+        let user_fee = if (user_net > 0) transfer_fee else 0;
+        let tax_fee = if (tax_net > 0) transfer_fee else 0;
+        let total_required = user_net + tax_net + user_fee + tax_fee;
+
+        // Verify we don't exceed available balance
+        if (total_required > args.amount) {
+          D.trap("Transfer amount insufficient for fees");
+        };
+
+        let treasury = switch (treasury_account) {
+          case (?acc) acc;
+          case (null) D.trap("Treasury not set");
+        };
+
+        let user_transfer_args : ICRC2.TransferFromArgs = {
+          from = args.from;
+          to = args.to;
+          amount = user_net;
+          fee = null;
+          spender_subaccount = args.spender_subaccount;
+          memo = args.memo;
+          created_at_time = args.created_at_time;
+        };
+
+        // Execute user transfer
+        let user_result = switch (await* icrc2().transfer_tokens_from(caller, user_transfer_args, null)) {
+          case (#trappable(val)) val;
+          case (#awaited(val)) val;
+          case (#err(#trappable(err))) D.trap(err);
+          case (#err(#awaited(err))) D.trap(err);
+        };
+
+        // Only execute tax transfer if tax_net > 0
+        if (tax_net > 0) {
+          let tax_transfer_args : ICRC2.TransferFromArgs = {
+            from = args.from;
+            to = treasury;
+            amount = tax_net;
+            fee = null;
+            spender_subaccount = args.spender_subaccount;
+            memo = args.memo;
+            created_at_time = args.created_at_time;
+          };
+
+          return switch (await* icrc2().transfer_tokens_from(caller, tax_transfer_args, null)) {
+            case (#trappable(index)) index;
+            case (#awaited(index)) index;
+            case (#err(#trappable(err))) D.trap(err);
+            case (#err(#awaited(err))) D.trap(err);
+          };
+        } else {
+          // Return the user transfer result when no tax transfer is needed
+          return user_result;
+        };
+      } else {
+        return await plain_transfer_from(caller, args);
       };
   };
 

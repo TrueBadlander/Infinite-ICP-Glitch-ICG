@@ -1,0 +1,111 @@
+==========================================
+TEST: canister_filter_test
+Date: 2025-11-16 10:31:45
+Network: ic
+==========================================CONFIGURATION
+- Token Canister: ueasw-kyaaa-aaaap-qqgka-cai
+- Indexer Canister: udbuc-haaaa-aaaap-qqgkq-cai
+
+INITIAL STATUS
+- ICP Canister: v3ibb-jaaaa-aaaap-qqgoq-cai
+- Current Distribution Round: 12
+- Balance Sync Timer: true
+- Distribution Timer: false
+
+INITIAL ICP BALANCE
+- Balance: 0.47502549 ICP
+
+MINT: Success
+- Amount: 10.00000000 TICP
+
+ICP BALANCE
+- Balance: 0.47502549 ICP
+
+BALANCE SYNC TIMER: Already running
+
+DISTRIBUTION TIMER: Started
+
+WAIT TIME
+- Distribution Interval: 3 minutes
+- Waiting for next distribution...
+
+DISTRIBUTION MONITORING
+- Starting Round: 12
+- Ending Round: 13
+- Completed: true
+
+DISTRIBUTION RESULTS (Round 13)
+- Successful: 8
+- Failed: 0
+- Distributed ICP: 0.47466399 ICP
+
+RECIPIENT ANALYSIS
+- Total Eligible Accounts: 12
+- Note: All canister principals (blob size == 29 bytes) are filtered out
+- Only user principals (blob size <= 28 bytes) should receive rewards
+- Verification: Indexer canister filter check passed
+
+SAMPLE RECIPIENTS (Top 10)
+    accounts = vec { record { reward = 3_198 : nat; balance = 3_008_317_947_308 : nat; account = record { owner = principal "3rumk-veqtb-kedsc-waoth-3ifnc-vyhxi-bsi7d-7r2ls-xk5zu-sszuv-cqe"; subaccount = null;};}; record { reward = 13 : nat; balance = 12_500_000_000 : nat; account = record { owner = principal "sxvn4-sefyc-xiu6u-x7zpr-4c44g-lxlbm-rxv5p-kr6hm-dxxne-ie2xs-zae"; subaccount = null;};}; record { reward = 3 : nat; balance = 3_149_292_650 : nat; account = record { owner = principal "2dafg-g2k2z-4q3vt-mdpag-kshe5-2gb2q-7d2dy-kuqmy-czbub-5nkdu-gae"; subaccount = null;};}; record { reward = 0 : nat; balance = 399_960_000 : nat; account = record { owner = principal "7ejo6-2lrfo-yuwpd-xprx4-eexk5-tofa5-qsloa-brzy5-bpn77-gbqgo-sae"; subaccount = null;};}; record { reward = 1_083 : nat; balance = 1_019_019_791_931 : nat; account = record { owner = principal "rkguh-buhaq-vh6pv-wsy3r-oij2c-3tont-eecjm-ylvpk-iysjj-c6zbg-jqe"; subaccount = null;};}; record { reward = 212 : nat; balance = 200_000_000_000 : nat; account = record { owner = principal "kgj6u-6dfji-j25t4-z5iyp-ml3d4-uidm3-qveex-6yxeu-e7ouh-p7rei-jqe"; subaccount = null;};}; record { reward = 829 : nat; balance = 779_748_103_109 : nat; account = record { owner = principal "tsqjv-j4gpi-ltrnx-t67r3-o22ur-j4toe-tptec-ddyfu-tkidh-e7ult-6ae"; subaccount = null;};}; record { reward = 22_639 : nat; balance = 21_292_967_869_672 : nat; account = record { owner = principal "pnkvy-bu3vk-h2652-iqvaz-gbp6i-bll7q-mat22-seotg-dr3zh-ukall-fqe"; subaccount = null;};}; record { reward = 63 : nat; balance = 60_033_214_451 : nat; account = record { owner = principal "qbrg2-kaaaa-aaaar-qbyaq-cai"; subaccount = null;};}; record { reward = 106 : nat; balance = 99_999_990_000 : nat; account = record { owner = principal "sy6tg-m6b52-2orsl-sc5vp-vxrdg-broah-q7i53-hzaeq-tkhpr-r3mgp-iae"; subaccount = null;};}; record { reward = 7_989 : nat; balance = 7_514_014_802_457 : nat; account = record { owner = principal "eiv3a-p7fkw-kbcoq-u7w7b-fnex2-eu56z-mehpb-wv5ba-hnws3-pvxx6-kqe"; subaccount = null;};}; record { reward = 10 : nat; balance = 9_822_582_839 : nat; account = record { owner = principal "dng5g-5gnbh-bjbxf-drcfn-zeqyv-lhttj-p7fqb-z2gcy-xfbjq-ckhzi-7ae"; subaccount = null;};};};
+    totalUserBalances = 33_999_973_554_417 : nat;
+    totalAccounts = 12 : nat;
+  },
+)
+
+DISTRIBUTION HISTORY
+(
+  vec {
+    record {
+      availableICP = 47_502_549 : nat;
+      distributedICP = 47_466_399 : nat;
+      endTimestamp = 1_763_278_509_240_662_114 : int;
+      totalUserBalances = 33_999_973_554_417 : nat;
+      totalAccounts = 8 : nat;
+      startTimestamp = 1_763_278_506_059_784_770 : int;
+      feePerTransfer = 10_000 : nat;
+      successful = 8 : nat;
+      failed = 0 : nat;
+      round = 13 : nat;
+      topRecipients = vec {
+        record {
+          record {
+            owner = principal "qbrg2-kaaaa-aaaar-qbyaq-cai";
+            subaccount = null;
+          };
+          73_874 : nat;
+        };
+        record {
+          record {
+            owner = principal "sy6tg-m6b52-2orsl-sc5vp-vxrdg-broah-q7i53-hzaeq-tkhpr-r3mgp-iae";
+            subaccount = null;
+          };
+          129_713 : nat;
+        };
+        record {
+          record {
+            owner = principal "kgj6u-6dfji-j25t4-z5iyp-ml3d4-uidm3-qveex-6yxeu-e7ouh-p7rei-jqe";
+            subaccount = null;
+          };
+          269_426 : nat;
+        };
+        record {
+          record {
+            owner = principal "tsqjv-j4gpi-ltrnx-t67r3-o22ur-j4toe-tptec-ddyfu-tkidh-e7ult-6ae";
+            subaccount = null;
+          };
+          1_079_413 : nat;
+        };
+        record {
+          record {
+            owner = principal "rkguh-buhaq-vh6pv-wsy3r-oij2c-3tont-eecjm-ylvpk-iysjj-c6zbg-jqe";
+            subaccount = null;
+          };
+          1_413_708 : nat;
+        };
+        record {
+
+FINAL SUMMARY
+- Last Distribution Round: 13
+- Final ICP Balance: 0.00036150 ICP
+
+
