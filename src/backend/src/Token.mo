@@ -348,10 +348,20 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     };
   };
 
-  private func should_skip_tax_for_dex_transfer(args : ICRC1.TransferArgs) : Bool {
+  private func should_skip_tax_for_dex_transfer(args : ICRC1.TransferArgs, caller : Principal) : Bool {
     switch (indexer_account) {
       case (?idx) {
+        // Skip tax if recipient is indexer account (pool sends TO indexer)
         if (accounts_equal(args.to, idx)) {
+          return true;
+        };
+        // Skip tax if sender is indexer account (indexer sends TO pool)
+        // For icrc1_transfer, sender is caller's account: { owner = caller; subaccount = args.from_subaccount }
+        let sender_account : ICRC1.Account = {
+          owner = caller;
+          subaccount = args.from_subaccount;
+        };
+        if (accounts_equal(sender_account, idx)) {
           return true;
         };
       };
@@ -363,7 +373,12 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   private func should_skip_tax_for_dex_transfer_from(args : ICRC2.TransferFromArgs) : Bool {
     switch (indexer_account) {
       case (?idx) {
+        // Skip tax if recipient is indexer account (pool sends TO indexer)
         if (accounts_equal(args.to, idx)) {
+          return true;
+        };
+        // Skip tax if sender is indexer account (indexer sends TO pool)
+        if (accounts_equal(args.from, idx)) {
           return true;
         };
       };
@@ -505,7 +520,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
 
       // Check if caller is registered DEX
       if (is_registered_dex(caller) and treasury_account != null) {
-        if (should_skip_tax_for_dex_transfer(args)) {
+        if (should_skip_tax_for_dex_transfer(args, caller)) {
           return await plain_transfer(caller, args);
         };
         
