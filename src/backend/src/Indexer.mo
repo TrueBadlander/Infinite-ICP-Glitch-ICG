@@ -1594,10 +1594,26 @@ shared persistent actor class Indexer () = this {
     DistributionCalculations.calculate_total_user_balances(balances);
   };
 
+  // Check if a principal is a canister principal
+  // Canister principals have a blob size of exactly 29 bytes
+  // User principals have blob size <= 28 bytes
+  private func is_canister_principal(p : Principal) : Bool {
+    let blob = Principal.toBlob(p);
+    blob.size() == 29
+  };
+
   private func should_track_account(account : Account) : Bool {
+    // Filter out indexer canister itself
     if (account.owner == Principal.fromActor(this)) {
       return false;
     };
+    
+    // Filter out all canister principals (blob size = 29 bytes)
+    if (is_canister_principal(account.owner)) {
+      return false;
+    };
+    
+    // Keep existing specific canister filters for clarity/logging
     switch (pool_canister_id) {
       case (?pool) {
         if (account.owner == pool) {
@@ -1614,6 +1630,8 @@ shared persistent actor class Indexer () = this {
       };
       case (null) {};
     };
+    
+    // Allow user principals (blob size <= 28 bytes)
     true;
   };
 

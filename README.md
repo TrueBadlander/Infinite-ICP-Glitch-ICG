@@ -62,8 +62,10 @@ If you are hosting frontend code somewhere without using DFX, you may need to ma
 
 
 
+ISSUES:
 
-
-buy : icp to icg :  Pool canister : every transaction that the pool caniaster makers: 
-
-sell : icp: 
+- Automatic swapping does not work
+- Changes the ttreasuty account in the token canister(from indexer to a normal principal),why????
+- No canister should receive rewards.
+- Issue: user is getting 2.5% more in icp when swapping fron ICG
+-
