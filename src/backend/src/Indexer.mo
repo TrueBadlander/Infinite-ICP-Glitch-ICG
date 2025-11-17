@@ -2120,6 +2120,3 @@ shared persistent actor class Indexer () = this {
     };
   };
 }
-
-
-

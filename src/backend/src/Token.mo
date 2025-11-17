@@ -297,7 +297,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
 
   // Tax calculation helper (5% tax)
   private func calculate_tax(amount : Nat) : Nat {
-    amount * 5 / 100
+    Nat.div(Nat.mul(amount, 5), 100)
   };
 
   // Check if a principal is a registered DEX
@@ -571,6 +571,9 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case(null) D.trap("Treasury not set");
         };
         
+        // Tax and fees are DEDUCTED from the swap amount
+        // User wants to swap args.amount, but after tax and fees, pool receives user_net
+        // Pool should calculate swap based on the NET amount it receives (after tax deduction)
         let user_transfer_args : ICRC1.TransferArgs = {
           to = args.to;
           amount = user_net;
@@ -579,16 +582,16 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           from_subaccount = args.from_subaccount;
           created_at_time = args.created_at_time;
         };
-        
-        // Execute user transfer
+
+        // Execute user transfer (pool receives net amount after tax and fees)
         let user_result = switch(await* icrc1().transfer_tokens(caller, user_transfer_args, false, null)){
           case(#trappable(val)) val;
           case(#awaited(val)) val;
           case(#err(#trappable(err))) D.trap(err);
           case(#err(#awaited(err))) D.trap(err);
         };
-        
-        // Only execute tax transfer if tax_net > 0
+
+        // Collect tax separately from sender's balance
         if (tax_net > 0) {
           let tax_transfer_args : ICRC1.TransferArgs = {
             to = treasury;
@@ -606,7 +609,6 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
             case(#err(#awaited(err))) D.trap(err);
           };
         } else {
-          // Return the user transfer result when no tax transfer is needed
           return user_result;
         };
         
@@ -783,6 +785,9 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case (null) D.trap("Treasury not set");
         };
 
+        // Tax and fees are DEDUCTED from the swap amount
+        // User wants to swap args.amount, but after tax and fees, pool receives user_net
+        // Pool should calculate swap based on the NET amount it receives (after tax deduction)
         let user_transfer_args : ICRC2.TransferFromArgs = {
           from = args.from;
           to = args.to;
@@ -793,7 +798,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           created_at_time = args.created_at_time;
         };
 
-        // Execute user transfer
+        // Execute user transfer (pool receives net amount after tax and fees)
         let user_result = switch (await* icrc2().transfer_tokens_from(caller, user_transfer_args, null)) {
           case (#trappable(val)) val;
           case (#awaited(val)) val;
@@ -801,7 +806,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case (#err(#awaited(err))) D.trap(err);
         };
 
-        // Only execute tax transfer if tax_net > 0
+        // Collect tax separately from sender's balance
         if (tax_net > 0) {
           let tax_transfer_args : ICRC2.TransferFromArgs = {
             from = args.from;
@@ -820,7 +825,6 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
             case (#err(#awaited(err))) D.trap(err);
           };
         } else {
-          // Return the user transfer result when no tax transfer is needed
           return user_result;
         };
       } else {
