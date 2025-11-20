@@ -16,6 +16,11 @@
       "type": "motoko",
       "main": "src/backend/src/TokenNoTax.mo",
       "args": "-v --incremental-gc"
+    },
+    "test_canister": {
+      "type": "motoko",
+      "main": "src/backend/src/Tester.mo",
+      "args": "-v --incremental-gc"
     }
   },
   "defaults": {
