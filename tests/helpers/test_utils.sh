@@ -82,6 +82,11 @@ assert_not_empty() {
 
 dfx canister call token admin_set_indexer_canister "(principal \"udbuc-haaaa-aaaap-qqgkq-cai\")" --ic
 
-dfx canister call token admin_set_pool_canister "(principal \"rm7cu-fiaaa-aaaar-qbyha-cai\")" --ic
+dfx canister call token admin_set_pool_canister "(principal \"v3ibb-jaaaa-aaaap-qqgoq-cai\")" --ic
 
-dfx canister call token admin_set_treasury "(record { owner = principal \"rkguh-buhaq-vh6pv-wsy3r-oij2c-3tont-eecjm-ylvpk-iysjj-c6zbg-jqe\"; subaccount = null })" --ic
+dfx canister call token admin_set_indexer_account "(record { owner = principal \"v3ibb-jaaaa-aaaap-qqgoq-cai\"; subaccount = null })" --ic
+
+
+dfx canister call token admin_remove_dex "(principal \"rm7cu-fiaaa-aaaar-qbyha-cai\")" --ic
+
+dfx canister call token admin_set_indexer_canister "(principal \"v3ibb-jaaaa-aaaap-qqgoq-cai\")" --ic

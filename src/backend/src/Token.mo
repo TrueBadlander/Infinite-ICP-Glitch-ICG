@@ -173,12 +173,28 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
 
     stable var icrc3_migration_state_new = icrc3_migration_state;
 
-    // DEX Registry and Treasury for tax system
+
+    // === DEX Registry and Treasury/Pool-related State Variables ===
+
+    // Map of registered DEXs (Decentralized Exchanges). Principal keys map to Bool (true = registered).
+    // Use Map.set and Map.get to manage/lookup allowed pool/dex canisters for e.g. tax routing.
     stable var dex_registry_map = Map.new<Principal, Bool>();
+
+    // The "treasury" account - account where taxes are routed and can be distributed from (if taxation enabled).
+    // Set via admin_set_treasury and must not be null if using the tax system.
     stable var treasury_account : ?ICRC1.Account = null;
+
+    // DEPRECATED: These are kept for upgrade compatibility but are completely unused.
+    // All canisters must be registered in DEX registry - these variables are ignored.
     stable var indexer_canister : ?Principal = null;
     stable var pool_canister : ?Principal = null;
+
+    // Optional indexer account (distinct from indexer canister principal).
+    // This is the account under which the indexer receives funds or is referenced for ledger purposes.
     stable var indexer_account : ?ICRC1.Account = null;
+
+
+
 
     let #v0_1_0(#data(icrc1_state_current)) = icrc1_migration_state;
 
@@ -295,12 +311,23 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     return cert_store;
   };
 
-  // Tax calculation helper (5% tax)
+  // ============================================================================
+  // === CUSTOM TAX SYSTEM ===
+  // ============================================================================
+  
+  /// Calculates the 5% tax on a given amount.
+  /// Used for DEX swap taxation - 5% of the gross swap amount.
+  /// @param amount The amount to calculate tax on (in base units)
+  /// @return The tax amount (5% of input)
   private func calculate_tax(amount : Nat) : Nat {
-    Nat.div(Nat.mul(amount, 5), 100)
+    (amount * 5) / 100
   };
 
-  // Check if a principal is a registered DEX
+  /// Checks if a principal is registered in the DEX registry.
+  /// Only registered DEXes can perform canister-to-canister transfers/swaps.
+  /// This is the single source of truth for allowed canister operations.
+  /// @param principal The principal to check
+  /// @return true if the principal is a registered DEX, false otherwise
   private func is_registered_dex(principal : Principal) : Bool {
     switch(Map.get(dex_registry_map, Map.phash, principal)){
       case(?true) true;
@@ -308,6 +335,15 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     }
   };
 
+  // ============================================================================
+  // === HELPER FUNCTIONS FOR ACCOUNT COMPARISON ===
+  // ============================================================================
+  
+  /// Compares two optional subaccounts for equality.
+  /// Used for account matching in tax exemption logic.
+  /// @param a First subaccount (optional)
+  /// @param b Second subaccount (optional)
+  /// @return true if both are null or both are equal blobs
   private func subaccount_equal(a : ?Blob, b : ?Blob) : Bool {
     switch (a, b) {
       case (?sa, ?sb) sa == sb;
@@ -316,10 +352,19 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     };
   };
 
+  /// Compares two ICRC1 accounts for full equality (owner + subaccount).
+  /// Used to check if an account matches the indexer account for tax exemption.
+  /// @param a First account
+  /// @param b Second account
+  /// @return true if both owner and subaccount match
   private func accounts_equal(a : ICRC1.Account, b : ICRC1.Account) : Bool {
     a.owner == b.owner and subaccount_equal(a.subaccount, b.subaccount);
   };
 
+  /// Checks if an account matches the configured indexer account.
+  /// Used in tax exemption logic to identify indexer-related transfers.
+  /// @param account The account to check
+  /// @return true if the account matches the indexer account
   private func is_indexer_account_match(account : ICRC1.Account) : Bool {
     switch (indexer_account) {
       case (?idx) accounts_equal(account, idx);
@@ -327,27 +372,41 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     };
   };
 
+  /// Detects if a principal is a canister (not a user identity).
+  /// Canister principals have exactly 10 bytes when encoded.
+  /// Used to distinguish between user transfers and canister transfers.
+  /// @param principal The principal to check
+  /// @return true if the principal is a canister, false if it's a user identity
   private func is_canister_principal(principal : Principal) : Bool {
     let bytes = Blob.toArray(Principal.toBlob(principal));
     Array.size(bytes) == 10;
   };
 
+  /// Checks if a canister principal is allowed to perform operations.
+  /// Now uses the DEX registry as the single source of truth.
+  /// @param principal The principal to check
+  /// @return true if the canister is a registered DEX
   private func is_allowed_canister(principal : Principal) : Bool {
-    if (switch (indexer_canister) { case (?idx) idx == principal; case (null) false }) {
-      return true;
-    };
-    if (switch (pool_canister) { case (?pool) pool == principal; case (null) false }) {
-      return true;
-    };
-    false;
+    is_registered_dex(principal);
   };
 
+  /// Asserts that a principal is allowed to perform canister operations.
+  /// Blocks canister principals that are not registered DEXes.
+  /// Regular users (non-canisters) are always allowed.
+  /// @param principal The principal to validate
+  /// @throws Traps with error message if canister is not registered as DEX
   private func assert_canister_allowed(principal : Principal) : () {
-    if (is_canister_principal(principal) and not is_allowed_canister(principal)) {
-      D.trap("Canister transfers not permitted");
+    if (is_canister_principal(principal) and not is_registered_dex(principal)) {
+      D.trap("Canister transfers not permitted - must be a registered DEX");
     };
   };
 
+  /// Determines if tax should be skipped for a DEX transfer involving the indexer account.
+  /// Tax exemption applies when transfers involve the indexer account (bidirectional).
+  /// This allows the indexer to swap without paying tax, facilitating pool operations.
+  /// @param args The transfer arguments (contains to/from information)
+  /// @param caller The principal making the transfer call
+  /// @return true if tax should be skipped (indexer account involved), false otherwise
   private func should_skip_tax_for_dex_transfer(args : ICRC1.TransferArgs, caller : Principal) : Bool {
     switch (indexer_account) {
       case (?idx) {
@@ -370,6 +429,11 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     false;
   };
 
+  /// Determines if tax should be skipped for a DEX transfer_from involving the indexer account.
+  /// Tax exemption applies when transfers involve the indexer account (bidirectional).
+  /// Used for pull-based transfers (swaps) where the pool pulls tokens from the indexer.
+  /// @param args The transfer_from arguments (contains from/to information)
+  /// @return true if tax should be skipped (indexer account involved), false otherwise
   private func should_skip_tax_for_dex_transfer_from(args : ICRC2.TransferFromArgs) : Bool {
     switch (indexer_account) {
       case (?idx) {
@@ -387,6 +451,11 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     false;
   };
 
+  /// Executes a plain transfer without tax logic.
+  /// Used when tax is exempted (indexer account) or when caller is not a registered DEX.
+  /// @param caller The principal making the transfer
+  /// @param args Transfer arguments
+  /// @return Transfer result with transaction index
   private func plain_transfer(caller : Principal, args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
     switch (await* icrc1().transfer_tokens(caller, args, false, null)) {
       case (#trappable(val)) val;
@@ -396,6 +465,11 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     };
   };
 
+  /// Executes a plain transfer_from without tax logic.
+  /// Used when tax is exempted (indexer account) or when caller is not a registered DEX.
+  /// @param caller The principal making the transfer_from call
+  /// @param args TransferFrom arguments
+  /// @return TransferFrom response with transaction index
   private func plain_transfer_from(caller : Principal, args : ICRC2.TransferFromArgs) : async ICRC2.TransferFromResponse {
     switch (await* icrc2().transfer_tokens_from(caller, args, null)) {
       case (#trappable(val)) val;
@@ -403,6 +477,22 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
       case (#err(#trappable(err))) D.trap(err);
       case (#err(#awaited(err))) D.trap(err);
     };
+  };
+
+  // ============================================================================
+  // === PUBLIC QUERY WRAPPERS (for testing/debugging) ===
+  // ============================================================================
+
+  public query func checK_IS_CANISTER(principal : Principal) : async Bool {
+    is_canister_principal(principal);
+  };
+
+  public query func check_is_allowed_canister(principal : Principal) : async Bool {
+    is_allowed_canister(principal);
+  };
+
+  public query func check_is_indexer_account_match(account : ICRC1.Account) : async Bool {
+    is_indexer_account_match(account);
   };
 
   private func get_icrc3_environment() : ICRC3.Environment{
@@ -515,28 +605,63 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
       icrc1().supported_standards();
   }; 
 
+  // ============================================================================
+  // === CUSTOM TRANSFER LOGIC WITH BOT BLOCKING AND TAX SYSTEM ===
+  // ============================================================================
+  
+  /// ICRC1 Transfer function with custom bot blocking and tax logic.
+  /// 
+  /// FLOW:
+  /// 1. Bot Detection: Blocks all canister callers that are not registered DEXes
+  /// 2. Tax Exemption Check: If transfer involves indexer account, skip tax
+  /// 3. Tax Calculation: For registered DEX swaps, apply 5% tax
+  /// 4. Dual Transfer: Send net amount to recipient, tax amount to treasury
+  /// 
+  /// SECURITY:
+  /// - Only registered DEXes can perform canister-to-canister transfers
+  /// - Regular users (non-canisters) can always transfer normally
+  /// - Bots/unregistered canisters are blocked immediately
+  /// 
+  /// TAX LOGIC:
+  /// - Registered DEX + Treasury set → Apply tax (unless indexer account involved)
+  /// - Indexer account transfers → Tax exempted (bidirectional)
+  /// - Regular users → No tax
+  /// 
+  /// @param args Transfer arguments (to, amount, memo, etc.)
+  /// @param caller The principal making the transfer call
+  /// @return Transfer result with transaction index
   public shared ({ caller }) func icrc1_transfer(args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
-      assert_canister_allowed(caller);
+      // STEP 1: Bot Blocking - Block canister callers that are not registered DEXes
+      // This includes indexer and pool canisters if they're not in the DEX registry
+      // Regular users (non-canisters) pass through this check
+      if (is_canister_principal(caller) and not is_registered_dex(caller)) {
+        D.trap("Canister transfers not permitted - caller must be a registered DEX");
+      };
 
-      // Check if caller is registered DEX
+      // STEP 2: Tax Logic for Registered DEX Swaps
+      // Only applies if caller is a registered DEX AND treasury is configured
       if (is_registered_dex(caller) and treasury_account != null) {
+        // STEP 2a: Check for tax exemption (indexer account transfers)
         if (should_skip_tax_for_dex_transfer(args, caller)) {
           return await plain_transfer(caller, args);
         };
         
-        // Get transfer fee
+        // STEP 2b: Calculate tax and fees
+        // Get transfer fee (standard ICRC1 fee, e.g., 10,000)
         let transfer_fee = icrc1().fee();
         
-        // Calculate tax (5% of gross)
+        // Calculate tax (5% of gross amount)
         let tax_gross = calculate_tax(args.amount);
         
-        // Calculate tax_net first to determine if we'll actually collect tax
+        // Calculate tax_net: tax amount after accounting for transfer fee
+        // If tax_gross <= transfer_fee, we can't collect tax (would be negative)
         let tax_net = if (tax_gross > transfer_fee) {
           tax_gross - transfer_fee;
         } else {
           0;
         };
-        
+
+        // STEP 2c: Calculate user amounts
         // Only deduct tax_gross if we're actually going to collect it (tax_net > 0)
         // If tax_net = 0, don't deduct tax - send full amount (minus fee) to user
         let user_gross = if (tax_net > 0) {
@@ -544,33 +669,37 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
         } else {
           args.amount; // Don't deduct tax if we're not collecting it
         };
-        
+
+        // User net amount after transfer fee
         let user_net = if (user_gross > transfer_fee) {
           user_gross - transfer_fee;
         } else {
           0;
         };
-        
-        // Check minimum amount requirement
+
+        // STEP 2d: Validation
+        // Ensure at least one transfer will execute (user or tax)
         if (user_net == 0 and tax_net == 0) {
           D.trap("Transfer amount too small - both user and tax transfers would be zero");
         };
-        
+
         // Calculate fees only for transfers that will actually execute
         let user_fee = if (user_net > 0) transfer_fee else 0;
         let tax_fee = if (tax_net > 0) transfer_fee else 0;
         let total_required = user_net + tax_net + user_fee + tax_fee;
-        
+
         // Verify we don't exceed available balance
         if (total_required > args.amount) {
           D.trap("Transfer amount insufficient for fees");
         };
         
+        // Get treasury account (must be set at this point)
         let treasury = switch(treasury_account){
           case(?acc) acc;
           case(null) D.trap("Treasury not set");
         };
         
+        // STEP 2e: Execute dual transfers
         // Tax and fees are DEDUCTED from the swap amount
         // User wants to swap args.amount, but after tax and fees, pool receives user_net
         // Pool should calculate swap based on the NET amount it receives (after tax deduction)
@@ -583,7 +712,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           created_at_time = args.created_at_time;
         };
 
-        // Execute user transfer (pool receives net amount after tax and fees)
+        // Transfer 1: User → Recipient (net amount after tax and fees)
         let user_result = switch(await* icrc1().transfer_tokens(caller, user_transfer_args, false, null)){
           case(#trappable(val)) val;
           case(#awaited(val)) val;
@@ -591,7 +720,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case(#err(#awaited(err))) D.trap(err);
         };
 
-        // Collect tax separately from sender's balance
+        // Transfer 2: User → Treasury (tax amount, if tax_net > 0)
         if (tax_net > 0) {
           let tax_transfer_args : ICRC1.TransferArgs = {
             to = treasury;
@@ -614,7 +743,11 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
         
       } 
       else {
-        // Normal transfer - no tax
+        // STEP 3: Fallback - Normal transfer (no tax)
+        // Applies when:
+        // - Caller is not a registered DEX, OR
+        // - Treasury is not set
+        // Regular users always take this path (no tax, no restrictions)
         return await plain_transfer(caller, args);
       };
   };
@@ -735,24 +868,63 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
       };
   };
 
+  /// ICRC2 TransferFrom function with custom bot blocking and tax logic.
+  /// 
+  /// This is the PRIMARY function used for swaps - pool canisters pull tokens from user accounts.
+  /// 
+  /// FLOW:
+  /// 1. Bot Detection: Blocks all canister callers that are not registered DEXes
+  /// 2. Source Validation: Ensures source account owner is also allowed (not a bot)
+  /// 3. Tax Exemption Check: If transfer involves indexer account, skip tax
+  /// 4. Tax Calculation: For registered DEX swaps, apply 5% tax
+  /// 5. Dual Transfer: Pull net amount to recipient, tax amount to treasury
+  /// 
+  /// SECURITY:
+  /// - Only registered DEXes can pull tokens (caller must be registered)
+  /// - Source account owner must also be allowed (blocks bot accounts as source)
+  /// - Bots/unregistered canisters are blocked immediately
+  /// 
+  /// TAX LOGIC:
+  /// - Registered DEX + Treasury set → Apply tax (unless indexer account involved)
+  /// - Indexer account transfers → Tax exempted (bidirectional)
+  /// - Regular users → No tax (but they can't call this function directly)
+  /// 
+  /// @param args TransferFrom arguments (from, to, amount, spender_subaccount, memo, etc.)
+  /// @param caller The principal making the transfer_from call (must be registered DEX)
+  /// @return TransferFrom response with transaction index
   public shared ({ caller }) func icrc2_transfer_from(args : ICRC2.TransferFromArgs) : async ICRC2.TransferFromResponse {
+      // STEP 1: Bot Blocking - Block canister callers that are not registered DEXes
+      // This includes indexer and pool canisters if they're not in the DEX registry
+      // This is the PRIMARY security check - only registered DEXes can pull tokens
+      if (is_canister_principal(caller) and not is_registered_dex(caller)) {
+        D.trap("Canister transfers and swaps are not permitted - ");
+      };
+      
+      // STEP 1b: Source Account Validation
+      // Ensure the source account owner is also an allowed canister/principal
+      // This prevents bots from being the source of transfers
+      assert_canister_allowed(args.from.owner);
+      // STEP 2: Tax Logic for Registered DEX Swaps
+      // Only applies if caller is a registered DEX AND treasury is configured
       if (is_registered_dex(caller) and treasury_account != null) {
+        // STEP 2a: Check for tax exemption (indexer account transfers)
         if (should_skip_tax_for_dex_transfer_from(args)) {
           return await plain_transfer_from(caller, args);
         };
 
+        // STEP 2b: Calculate tax and fees (same logic as icrc1_transfer)
         let transfer_fee = icrc1().fee();
         let tax_gross = calculate_tax(args.amount);
         
-        // Calculate tax_net first to determine if we'll actually collect tax
+        // Calculate tax_net: tax amount after accounting for transfer fee
         let tax_net = if (tax_gross > transfer_fee) {
           tax_gross - transfer_fee;
         } else {
           0;
         };
 
+        // STEP 2c: Calculate user amounts
         // Only deduct tax_gross if we're actually going to collect it (tax_net > 0)
-        // If tax_net = 0, don't deduct tax - send full amount (minus fee) to user
         let user_gross = if (tax_net > 0) {
           args.amount - tax_gross;
         } else {
@@ -765,7 +937,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           0;
         };
 
-        // Check minimum amount requirement
+        // STEP 2d: Validation
         if (user_net == 0 and tax_net == 0) {
           D.trap("Transfer amount too small - both user and tax transfers would be zero");
         };
@@ -780,11 +952,13 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           D.trap("Transfer amount insufficient for fees");
         };
 
+        // Get treasury account (must be set at this point)
         let treasury = switch (treasury_account) {
           case (?acc) acc;
           case (null) D.trap("Treasury not set");
         };
 
+        // STEP 2e: Execute dual transfers (pull-based)
         // Tax and fees are DEDUCTED from the swap amount
         // User wants to swap args.amount, but after tax and fees, pool receives user_net
         // Pool should calculate swap based on the NET amount it receives (after tax deduction)
@@ -798,7 +972,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           created_at_time = args.created_at_time;
         };
 
-        // Execute user transfer (pool receives net amount after tax and fees)
+        // Transfer 1: Pull from User → Recipient (net amount after tax and fees)
         let user_result = switch (await* icrc2().transfer_tokens_from(caller, user_transfer_args, null)) {
           case (#trappable(val)) val;
           case (#awaited(val)) val;
@@ -806,7 +980,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case (#err(#awaited(err))) D.trap(err);
         };
 
-        // Collect tax separately from sender's balance
+        // Transfer 2: Pull from User → Treasury (tax amount, if tax_net > 0)
         if (tax_net > 0) {
           let tax_transfer_args : ICRC2.TransferFromArgs = {
             from = args.from;
@@ -828,6 +1002,10 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           return user_result;
         };
       } else {
+        // STEP 3: Fallback - Normal transfer_from (no tax)
+        // Applies when:
+        // - Caller is not a registered DEX, OR
+        // - Treasury is not set
         return await plain_transfer_from(caller, args);
       };
   };
@@ -894,19 +1072,39 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     return true;
   };
 
-  // DEX Registry Management
+  // ============================================================================
+  // === DEX REGISTRY MANAGEMENT ===
+  // ============================================================================
+  
+  /// Adds a canister to the DEX registry, allowing it to perform swaps and transfers.
+  /// Only registered DEXes can call transfer functions as canisters.
+  /// This is the PRIMARY security mechanism - unregistered canisters (bots) are blocked.
+  /// 
+  /// IMPORTANT: After adding a canister, it can immediately perform swaps.
+  /// Removing a canister will block it from future swaps.
+  /// 
+  /// @param dex_principal The principal of the canister to register as a DEX
+  /// @param caller Must be the owner
+  /// @return true if successful
   public shared ({ caller }) func admin_add_dex(dex_principal : Principal) : async Bool {
     if(caller != owner){ D.trap("Unauthorized")};
     Map.set(dex_registry_map, Map.phash, dex_principal, true);
     return true;
   };
 
+  /// Removes a canister from the DEX registry, blocking it from performing swaps.
+  /// After removal, the canister will be blocked when attempting transfers/swaps.
+  /// 
+  /// @param dex_principal The principal of the canister to remove from registry
+  /// @param caller Must be the owner
+  /// @return true if successful
   public shared ({ caller }) func admin_remove_dex(dex_principal : Principal) : async Bool {
     if(caller != owner){ D.trap("Unauthorized")};
     Map.delete(dex_registry_map, Map.phash, dex_principal);
     return true;
   };
 
+//check if a dex pool canister is registered in the registry
   public query func is_registered_dex_public(principal : Principal) : async Bool {
     switch(Map.get(dex_registry_map, Map.phash, principal)){
       case(?true) true;
@@ -914,51 +1112,96 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     }
   };
 
-  public query func get_registered_dexes() : async [Principal] {
-    Iter.toArray(Map.keys(dex_registry_map))
-  };
+  // Note: admin_set_indexer_canister and admin_set_pool_canister have been removed.
+  // Use admin_register_dex() to register canisters in the DEX registry instead.
 
-  public shared ({ caller }) func admin_set_indexer_canister(principal : Principal) : async Bool {
-    if (caller != owner) { D.trap("Unauthorized") };
-    indexer_canister := ?principal;
-    return true;
-  };
-
-  public shared ({ caller }) func admin_set_pool_canister(principal : Principal) : async Bool {
-    if (caller != owner) { D.trap("Unauthorized") };
-    pool_canister := ?principal;
-    return true;
-  };
-
+  // ============================================================================
+  // === INDEXER ACCOUNT MANAGEMENT ===
+  // ============================================================================
+  
+  /// Sets the indexer account for tax exemption.
+  /// Transfers involving this account (as sender or recipient) are exempt from tax.
+  /// This allows the indexer to swap without paying tax, facilitating pool operations.
+  /// 
+  /// The indexer account is distinct from the indexer canister principal.
+  /// The canister must be registered as a DEX to perform swaps.
+  /// 
+  /// @param account The ICRC1 account (owner + subaccount) to set as indexer account
+  /// @param caller Must be the owner
+  /// @return true if successful
   public shared ({ caller }) func admin_set_indexer_account(account : ICRC1.Account) : async Bool {
     if (caller != owner) { D.trap("Unauthorized") };
     indexer_account := ?account;
     return true;
   };
 
-  public query func get_allowed_canisters() : async {
-    indexer : ?Principal;
-    pool : ?Principal;
+  /// Removes the indexer account, disabling tax exemption for indexer transfers.
+  /// After removal, indexer transfers will be taxed like regular user swaps.
+  /// 
+  /// @param caller Must be the owner
+  /// @return true if successful
+  public shared ({ caller }) func admin_remove_indexer_account() : async Bool {
+    if (caller != owner) { D.trap("Unauthorized") };
+    indexer_account := null;
+    return true;
+  };
+
+
+  // ============================================================================
+  // === CONFIGURATION QUERY ===
+  // ============================================================================
+  
+  /// Returns all configuration values in a single call.
+  /// Includes: registered DEXes, indexer account, and treasury account.
+  /// This is the primary way to check the current system configuration.
+  /// 
+  /// @return Record containing:
+  ///   - dexes: Array of all registered DEX principal IDs
+  ///   - indexer_account: The indexer account (if set) for tax exemption
+  ///   - treasury_account: The treasury account (if set) that receives tax
+  public query func get_config() : async {
+    dexes : [Principal];
+    indexer_account : ?ICRC1.Account;
+    treasury_account : ?ICRC1.Account;
   } {
     {
-      indexer = indexer_canister;
-      pool = pool_canister;
+      dexes = Iter.toArray(Map.keys(dex_registry_map));
+      indexer_account = indexer_account;
+      treasury_account = treasury_account;
     };
   };
 
-  public query func get_indexer_account() : async ?ICRC1.Account {
-    indexer_account;
-  };
+  // Note: get_allowed_canisters(), get_indexer_account(), get_treasury(), and get_registered_dexes() have been removed.
+  // Use get_config() to get all configuration values instead.
 
-  // Treasury Management
+  // ============================================================================
+  // === TREASURY ACCOUNT MANAGEMENT ===
+  // ============================================================================
+  
+  /// Sets the treasury account that receives tax revenue from DEX swaps.
+  /// When a registered DEX performs a swap (and tax is not exempted), 5% tax
+  /// is collected and sent to this treasury account.
+  /// 
+  /// If treasury is not set, no tax is collected (swaps proceed without tax).
+  /// 
+  /// @param account The ICRC1 account (owner + subaccount) to receive tax payments
+  /// @param caller Must be the owner
+  /// @return true if successful
   public shared ({ caller }) func admin_set_treasury(account : ICRC1.Account) : async Bool {
     if(caller != owner){ D.trap("Unauthorized")};
     treasury_account := ?account;
     return true;
   };
 
-  public query func get_treasury() : async ?ICRC1.Account {
-    treasury_account
+  /// Removes the treasury account, disabling tax collection.
+  /// After removal, swaps will proceed without tax (plain transfers).
+  /// 
+  /// @param caller Must be the owner
+  /// @return true if successful
+  public shared ({ caller }) func admin_remove_treasury() : async Bool {
+    if(caller != owner){ D.trap("Unauthorized")};
+    treasury_account := null;
+    return true;
   };
 
   public shared ({ caller }) func admin_update_icrc1(requests : [ICRC1.UpdateLedgerInfoRequest]) : async [Bool] {

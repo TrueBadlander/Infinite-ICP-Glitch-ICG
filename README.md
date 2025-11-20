@@ -62,10 +62,13 @@ If you are hosting frontend code somewhere without using DFX, you may need to ma
 
 
 
-ISSUES:
+Swap flow(mermaid)
 
-- Automatic swapping does not work
-- Changes the ttreasuty account in the token canister(from indexer to a normal principal),why????
-- No canister should receive rewards.
-- Issue: user is getting 2.5% more in icp when swapping fron ICG
--
+sequenceDiagram
+  participant User
+  participant DEX_Frontend
+  participant DEX_Canister as DEX Canister
+  participant Token as Token.mo
+  participant Pool
+  participant Treasury
+
