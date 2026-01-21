@@ -13,6 +13,7 @@
   },
   "type": "module",
   "workspaces": [
+    "frontend",
     "src/ICG_frontend"
   ]
 }

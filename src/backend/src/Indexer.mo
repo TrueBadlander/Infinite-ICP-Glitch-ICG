@@ -587,6 +587,29 @@ shared persistent actor class Indexer () = this {
     );
   };
 
+  /// Admin function to manually set the last processed index to a specific value.
+  /// Useful for skipping archived transactions or starting from a specific point.
+  /// 
+  /// @param index The index to set as the last processed index (next tick will start from index + 1)
+  /// @requires Owner authorization
+  public shared ({ caller }) func admin_set_sync_index(index : Nat) : async () {
+    assert_owner(caller);
+    let oldValue = switch (lastProcessedIndex) {
+      case (null) "null";
+      case (?i) Nat.toText(i);
+    };
+    lastProcessedIndex := ?index;
+    log_event(
+      #ConfigChanged({
+        setting = "lastProcessedIndex";
+        oldValue = oldValue;
+        newValue = Nat.toText(index);
+      }),
+      null,
+      ?caller
+    );
+  };
+
   // Internal callback for balance sync timer
   private func balance_sync_timer_callback() : async () {
     ignore await admin_tick();
@@ -2389,3 +2412,9 @@ shared persistent actor class Indexer () = this {
     };
   };
 }
+
+
+
+
+
+
