@@ -1,0 +1,25 @@
+==========================================
+TEST: Swap Test
+Date: 2025-11-04 08:28:58
+Network: ic
+==========================================CONFIGURATION
+- Token Canister: ueasw-kyaaa-aaaap-qqgka-cai
+- Indexer Canister: udbuc-haaaa-aaaap-qqgkq-cai
+- Pool Canister: qbrg2-kaaaa-aaaar-qbyaq-cai
+
+INITIAL STATE
+- Indexer ICG: 40.22937016 ICG
+- Indexer ICP: 0.02671258 ICP
+
+SWAP EXECUTION
+- ICG Swapped: 40.22917016 ICG
+- ICP Received: 0.09969999 ICP
+- Transaction ID: 9969999
+
+FINAL STATE
+- Indexer ICG: 28.24993865 ICG
+- Indexer ICP: 0.12631257 ICP
+- ICG Change: -11.-97943151
+- ICP Change: 0.09959999
+
+

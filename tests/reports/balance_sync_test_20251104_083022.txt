@@ -1,0 +1,23 @@
+==========================================
+TEST: Balance Sync Test
+Date: 2025-11-04 08:29:54
+Network: ic
+==========================================CONFIGURATION
+- Token Canister: ueasw-kyaaa-aaaap-qqgka-cai
+- Indexer Canister: udbuc-haaaa-aaaap-qqgkq-cai
+
+INITIAL STATE
+- Indexer ICG: 28.24993865 ICG
+- Indexer ICP: 0.12631257 ICP
+- Last Processed Index: 82
+- Tracked Accounts: 8
+
+BALANCE SYNC: Executed
+
+AFTER SYNC STATE
+- Indexer ICG: 28.24993865 ICG
+- Indexer ICP: 0.12631257 ICP
+- Last Processed Index: 92
+- Tracked Accounts: 8
+
+
