@@ -41,15 +41,15 @@ const formatTime = (value: number) => value.toString().padStart(2, "0");
 
 // Store launch date in a way that persists
 const getLaunchDate = (): Date => {
-  if (typeof window !== 'undefined') {
-    const stored = localStorage.getItem('launchDate');
+  if (typeof window !== "undefined") {
+    const stored = localStorage.getItem("launchDate");
     if (stored) {
       return new Date(parseInt(stored));
     }
     // Set launch date to 10 seconds from now for testing
     const launchDate = new Date();
     launchDate.setSeconds(launchDate.getSeconds() + 10);
-    localStorage.setItem('launchDate', launchDate.getTime().toString());
+    localStorage.setItem("launchDate", launchDate.getTime().toString());
     return launchDate;
   }
   // Fallback for SSR
@@ -77,10 +77,6 @@ const getTimeParts = (): TimeParts => {
     seconds: formatTime(seconds),
   };
 };
-
-
-
-
 
 const rotatingMessages = [
   "YOU’LL KNOW WHEN IT HITS.BUT NOT HOW TO STOP IT",
@@ -161,20 +157,25 @@ export default function Home() {
     },
   });
 
-  const countdownGlitches = [glitchDays, glitchHours, glitchMinutes, glitchSeconds];
+  const countdownGlitches = [
+    glitchDays,
+    glitchHours,
+    glitchMinutes,
+    glitchSeconds,
+  ];
 
   useEffect(() => {
     setMounted(true);
 
     // Reset countdown timer - clear localStorage and set new launch date
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem('launchDate');
-      localStorage.removeItem('countdownComplete');
+    if (typeof window !== "undefined") {
+      localStorage.removeItem("launchDate");
+      localStorage.removeItem("countdownComplete");
 
       // Set launch date to 10 seconds from now for testing
       const launchDate = new Date();
       launchDate.setSeconds(launchDate.getSeconds() + 10);
-      localStorage.setItem('launchDate', launchDate.getTime().toString());
+      localStorage.setItem("launchDate", launchDate.getTime().toString());
 
       // Reset countdown complete state
       setCountdownComplete(false);
@@ -184,21 +185,24 @@ export default function Home() {
     const initialTime = getTimeParts();
     setTimeLeft(initialTime);
 
-    console.log('Starting countdown timer. Initial time:', initialTime);
+    console.log("Starting countdown timer. Initial time:", initialTime);
 
     const interval = setInterval(() => {
       const newTime = getTimeParts();
       setTimeLeft(newTime);
 
       // Check if countdown reached zero
-      const reachedZero = newTime.days === "00" && newTime.hours === "00" &&
-        newTime.minutes === "00" && newTime.seconds === "00";
+      const reachedZero =
+        newTime.days === "00" &&
+        newTime.hours === "00" &&
+        newTime.minutes === "00" &&
+        newTime.seconds === "00";
 
       if (reachedZero) {
-        console.log('Countdown reached zero! Showing other sections...');
+        console.log("Countdown reached zero! Showing other sections...");
         setCountdownComplete(true);
-        if (typeof window !== 'undefined') {
-          localStorage.setItem('countdownComplete', 'true');
+        if (typeof window !== "undefined") {
+          localStorage.setItem("countdownComplete", "true");
         }
         clearInterval(interval);
       }
@@ -209,17 +213,26 @@ export default function Home() {
   useEffect(() => {
     // Randomize animation timings and keyframes for flicker-gradient titles
     const randomizeSweepAnimations = () => {
-      const elements = document.querySelectorAll('.flicker-gradient');
-      const animations = ['glitch-color-sweep-1', 'glitch-color-sweep-2', 'glitch-color-sweep-3', 'glitch-color-sweep-4'];
-      
+      const elements = document.querySelectorAll(".flicker-gradient");
+      const animations = [
+        "glitch-color-sweep-1",
+        "glitch-color-sweep-2",
+        "glitch-color-sweep-3",
+        "glitch-color-sweep-4",
+      ];
+
       elements.forEach((el) => {
-        const duration = (1.5 + Math.random() * 1.0).toFixed(2) + 's'; // 1.5s to 2.5s
-        const delay = (Math.random() * 1.0).toFixed(2) + 's'; // 0s to 1s
-        const animationName = animations[Math.floor(Math.random() * animations.length)];
-        
-        (el as HTMLElement).style.setProperty('--sweep-duration', duration);
-        (el as HTMLElement).style.setProperty('--sweep-delay', delay);
-        (el as HTMLElement).style.setProperty('--sweep-animation', animationName);
+        const duration = (1.5 + Math.random() * 1.0).toFixed(2) + "s"; // 1.5s to 2.5s
+        const delay = (Math.random() * 1.0).toFixed(2) + "s"; // 0s to 1s
+        const animationName =
+          animations[Math.floor(Math.random() * animations.length)];
+
+        (el as HTMLElement).style.setProperty("--sweep-duration", duration);
+        (el as HTMLElement).style.setProperty("--sweep-delay", delay);
+        (el as HTMLElement).style.setProperty(
+          "--sweep-animation",
+          animationName,
+        );
       });
     };
 
@@ -227,9 +240,12 @@ export default function Home() {
     randomizeSweepAnimations();
 
     // Randomize every 3-5 seconds for continuous variation
-    const randomizeInterval = setInterval(() => {
-      randomizeSweepAnimations();
-    }, 3000 + Math.random() * 2000);
+    const randomizeInterval = setInterval(
+      () => {
+        randomizeSweepAnimations();
+      },
+      3000 + Math.random() * 2000,
+    );
 
     return () => clearInterval(randomizeInterval);
   }, []);
@@ -252,8 +268,13 @@ export default function Home() {
   );
 
   // Debug: Log current state
-  if (typeof window !== 'undefined' && mounted) {
-    console.log('Countdown complete:', countdownComplete, 'Time left:', timeLeft);
+  if (typeof window !== "undefined" && mounted) {
+    console.log(
+      "Countdown complete:",
+      countdownComplete,
+      "Time left:",
+      timeLeft,
+    );
   }
 
   return (
@@ -327,17 +348,16 @@ export default function Home() {
                   priority
                 />
               </div>
-              <p 
+              <p
                 className="text-[#00c8f8] font-mono text-4xl font-bold sm:text-xl md:text-2xl tracking-[0.2em] uppercase"
                 style={{
-                  animation: 'ticker-animate 3s ease-in-out infinite',
-                  display: 'inline-block'
+                  animation: "ticker-animate 3s ease-in-out infinite",
+                  display: "inline-block",
                 }}
               >
                 [ICG]
               </p>
             </div>
-
 
             {/* Rotating message with glitch effect */}
             <div className="mt-6 sm:mt-8 flex w-full max-w-4xl items-center justify-center gap-1 sm:gap-3 md:gap-4 px-2 sm:px-4">
@@ -366,8 +386,14 @@ export default function Home() {
               <div className="absolute inset-0 bg-black/85"></div>
               <div className="relative pt-8 pb-4 sm:pt-8 grid w-full grid-cols-4 gap-2 sm:gap-4 md:gap-5 justify-items-center">
                 {countdownItems.map((item, index) => (
-                  <div key={item.label} className="space-y-2 sm:space-y-3 flex flex-col items-center">
-                    <div ref={countdownGlitches[index].ref} className="relative flex items-center justify-center w-16 h-16 sm:w-24 sm:h-24 md:w-28 md:h-28 lg:w-32 lg:h-32 xl:w-36 xl:h-36 rounded-full border-2 sm:border-[5px] md:border-[6px] border-white bg-black overflow-hidden">
+                  <div
+                    key={item.label}
+                    className="space-y-2 sm:space-y-3 flex flex-col items-center"
+                  >
+                    <div
+                      ref={countdownGlitches[index].ref}
+                      className="relative flex items-center justify-center w-16 h-16 sm:w-24 sm:h-24 md:w-28 md:h-28 lg:w-32 lg:h-32 xl:w-36 xl:h-36 rounded-full border-2 sm:border-[5px] md:border-[6px] border-white bg-black overflow-hidden"
+                    >
                       <p
                         className="glitch glitch-white text-2xl sm:text-4xl md:text-5xl lg:text-6xl xl:text-7xl uppercase tracking-[0.1em] sm:tracking-[0.3em] md:tracking-[0.45em] text-white text-center whitespace-nowrap leading-none"
                         style={{ fontFamily: "var(--font-counter), monospace" }}
@@ -379,7 +405,11 @@ export default function Home() {
                     </div>
                     <p
                       className="font-mono text-white text-center whitespace-nowrap leading-none text-xs sm:text-base md:text-lg lg:text-xl"
-                      style={{ fontFamily: "var(--font-vt323)", letterSpacing: "0.15em", textTransform: "uppercase" }}
+                      style={{
+                        fontFamily: "var(--font-vt323)",
+                        letterSpacing: "0.15em",
+                        textTransform: "uppercase",
+                      }}
                     >
                       {item.label}
                     </p>
@@ -414,7 +444,10 @@ export default function Home() {
       )}
 
       {countdownComplete ? (
-        <div className="mx-auto flex w-full max-w-[1280px] flex-col items-center text-center px-4 py-8 sm:py-10 md:py-12 space-y-8 sm:space-y-10 md:space-y-12 lg:space-y-12 xl:space-y-14 overflow-x-visible" key="main-sections">
+        <div
+          className="mx-auto flex w-full max-w-[1280px] flex-col items-center text-center px-4 py-8 sm:py-10 md:py-12 space-y-8 sm:space-y-10 md:space-y-12 lg:space-y-12 xl:space-y-14 overflow-x-visible"
+          key="main-sections"
+        >
           <EmissionConsole
             countdownItems={countdownItems}
             onCountdownZero={setIsEmissionCountdownZero}

@@ -1744,6 +1744,46 @@ body {
   overflow: hidden;
 }
 
+/* Mobile performance fixes: disable heavy animations and expensive compositing
+   on small screens to prevent content disappearing during fast scroll.
+   These overrides are intentionally conservative and scoped to mobile. */
+@media (max-width: 640px) {
+  html, body {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .animate-vibrate-flash,
+  .animate-scroll,
+  .animate-scroll-carousel,
+  .animate-vibrate,
+  .animate-shake,
+  .animate-shake-blink,
+  .glitch::before,
+  .glitch::after,
+  .glitch-border::before,
+  .glitch-border::after,
+  .flicker-gradient::before,
+  .matrix-frame__bg,
+  .matrix-frame__bg-overlay,
+  .matrix-frame__hash,
+  .hash-frame::before,
+  .hash-frame::after {
+    animation: none !important;
+    will-change: auto !important;
+    backface-visibility: hidden !important;
+    -webkit-backface-visibility: hidden !important;
+  }
+
+  .matrix-frame__bezel,
+  .terminal-card,
+  .hash-frame,
+  .glitch,
+  .glitch-border {
+    transform: none !important;
+    will-change: auto !important;
+  }
+}
+
 .flicker-gradient::before {
   content: attr(data-text);
   position: absolute;

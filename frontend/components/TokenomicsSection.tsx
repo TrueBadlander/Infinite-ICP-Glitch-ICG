@@ -36,7 +36,7 @@ export function TokenomicsSection() {
         <div className="relative z-10 flex flex-col md:flex-row gap-4 sm:gap-6 md:gap-8 items-stretch">
           {/* LEFT SIDE: Title, Description, and Contract - Extreme Left Aligned, Vertically Centered */}
           <div className="flex-1 pl-0 md:pl-0 flex flex-col pt-0">
-            <h1 ref={titleGlitch.ref} className="flicker-gradient text-5xl sm:text-4xl md:text-5xl lg:text-7xl xl:text-8xl tracking-widest text-left pt-0 mt-0" data-text="TOKENOMICS">TOKENOMICS</h1>
+            <h1 ref={titleGlitch.ref} className="flicker-gradient text-5xl sm:text-4xl md:text-5xl lg:text-6xl xl:text-8xl tracking-widest text-left pt-0 mt-0" data-text="TOKENOMICS">TOKENOMICS</h1>
             <p className="text-white mt-3 sm:mt-4 leading-relaxed text-base sm:text-xl md:text-xl text-left font-mono" style={{ fontFamily: "var(--font-geist-mono), monospace" }}>
             $ICG token is designed with a fair distribution model and sustainable reward mechanism.
             </p>
@@ -263,7 +263,7 @@ export function TokenomicsSection() {
               <Image src="/horizontal.png" alt="" width={400} height={20} className="h-4 w-full object-cover" />
             </div>
             
-            <div className="px-4 sm:px-6 md:px-8 pt-8 sm:pt-10 md:pt-12 pb-4 flex items-start justify-start h-full min-h-[140px] sm:min-h-[160px] md:min-h-[180px]">
+            <div className="px-4 sm:px-6 md:px-8 pt-8 pb-4 flex items-start justify-start h-full min-h-[140px] sm:min-h-[160px] md:min-h-[180px]">
               <p className="text-white text-left text-lg sm:text-xl md:text-lg lg:text-2xl leading-relaxed w-full">
               A 5% tax applies on every buy and sell swap. 4% is converted into ICP and automatically distributed to holder wallets every 5 minutes. 1% is permanently burned, reducing supply over time
 

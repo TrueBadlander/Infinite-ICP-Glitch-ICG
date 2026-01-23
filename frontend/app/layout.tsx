@@ -47,7 +47,10 @@ const counterFont = localFont({
 
 export const metadata: Metadata = {
   title: "Infinite ICP Glitch",
-  description: "Countdown landing page for the Infinite ICP Glitch drop.",
+  description: "Earn ICP every 5 minutes directly to your wallet just by holding $ICG",
+  icons: {
+    icon: '/INFINITE-ICP-GLITCH.png',
+  },
 };
 
 export default function RootLayout({
@@ -57,6 +60,10 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
+      <head>
+        <link rel="icon" href="/favicon.ico" type="image/x-icon" />
+        <link rel="icon" href="/INFINITE-ICP-GLITCH.png" type="image/png" />
+      </head>
       <body
         className={`${geistSans.variable} ${geistMono.variable} ${rubikGlitch.variable} ${rubikMono.variable} ${vt323.variable} ${counterFont.variable} antialiased`}
       >

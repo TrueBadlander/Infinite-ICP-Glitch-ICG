@@ -56,8 +56,8 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
   // If loading or error, show placeholder messages
   if (loading && recipients.length === 0) {
     return (
-      <div className="flex gap-2 justify-center">
-        <div className="flex-shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-[0.1em] text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap">
+        <div className="flex gap-2 justify-center">
+        <div className="shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-widest text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap">
           Loading recipients...
         </div>
       </div>
@@ -66,8 +66,8 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
 
   if (error && recipients.length === 0) {
     return (
-      <div className="flex gap-2 justify-center">
-        <div className="flex-shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-[0.1em] text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap">
+        <div className="flex gap-2 justify-center">
+        <div className="shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-widest text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap">
           {error}
         </div>
       </div>
@@ -77,8 +77,8 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
   // If no recipients, show placeholder
   if (recipients.length === 0) {
     return (
-      <div className="flex gap-2 justify-center">
-        <div className="flex-shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-[0.1em] text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap">
+        <div className="flex gap-2 justify-center">
+        <div className="shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-widest text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap">
           No recipients yet
         </div>
       </div>
@@ -104,10 +104,10 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
             href={getDashboardUrl(recipient.principal)}
             target="_blank"
             rel="noopener noreferrer"
-            className={`flex-shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-[13px] font-mono uppercase tracking-[0.1em] text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap hover:bg-white cursor-pointer transition-colors ${isCountdownZero ? 'animate-vibrate-flash' : ''}`}
+            className={`shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-[13px] font-mono uppercase tracking-widest text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap hover:bg-white cursor-pointer transition-colors ${isCountdownZero ? 'animate-vibrate-flash' : ''}`}
             style={isCountdownZero ? { animation: 'carousel-vibrate-flash 0.15s ease-in-out infinite, carousel-color-flash 0.15s ease-in-out infinite' } : {}}
           >
-            {formatPrincipal(recipient.principal)} <span className="font-bold">earned {formatICP(recipient.amount)}</span> 
+            {formatPrincipal(recipient.principal)} <span className="font-bold">  earned {formatICP(recipient.amount)}</span>
           </a>
         ))}
       </div>
@@ -118,10 +118,10 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
           {carouselItems.map((recipient, idx) => (
             <div
               key={`${recipient.principal}-${idx}`}
-              className={`flex-shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-[0.1em] text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap w-[180px] min-w-[180px] max-w-[180px] flex items-center justify-center overflow-hidden ${isCountdownZero ? 'animate-vibrate-flash' : ''}`}
+              className={`shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-widest text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap w-[180px] min-w-[180px] max-w-[180px] flex items-center justify-center overflow-hidden ${isCountdownZero ? 'animate-vibrate-flash' : ''}`}
               style={isCountdownZero ? { animation: 'carousel-vibrate-flash 0.15s ease-in-out infinite, carousel-color-flash 0.15s ease-in-out infinite' } : {}}
             >
-              {formatPrincipal(recipient.principal)} <span className="font-bold">earned {formatICP(recipient.amount)}</span>
+              {formatPrincipal(recipient.principal)}- <span className="font-bold">  earned {formatICP(recipient.amount)}</span>
             </div>
           ))}
         </div>

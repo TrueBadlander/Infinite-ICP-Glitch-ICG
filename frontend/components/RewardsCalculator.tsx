@@ -97,7 +97,11 @@ export function RewardsCalculator() {
   };
 
   return (
-    <section className="mt-16 sm:mt-6 lg:mt-0 w-full text-white relative">
+    <section className="mt-0 sm:mt-0 lg:mt-0 w-full text-white relative">
+      {/* Top hash border - full width, touching edges */}
+      <div className="absolute top-0 overflow-hidden font-mono text-white/30 whitespace-nowrap text-xs sm:text-sm z-20" style={{ letterSpacing: '0.3em', left: '50%', transform: 'translateX(-50%)', width: '100vw' }}>
+        {"#".repeat(1000)}
+      </div>
       {/* Background */}
       <div className="absolute inset-0" aria-hidden="true">
         <Image
@@ -125,7 +129,7 @@ export function RewardsCalculator() {
           </div>
           {/* Black gradient overlay on lower portion where text is placed */}
           <div className="absolute inset-0 bg-gradient-to-b from-transparent via-black/40 to-black" />
-        <div className="relative z-10 mx-auto max-w-[1280px] px-4 sm:px-6 md:px-8 pt-2 sm:pt-3 md:pt-4">
+        <div className="relative z-10 mx-auto max-w-7xl px-4 sm:px-6 md:px-8 pt-2 sm:pt-3 md:pt-4">
           <h1
             ref={titleGlitch.ref}
             className="flicker-gradient uppercase text-white mb-1 sm:mb-2 text-center text-4xl sm:text-3xl md:text-4xl lg:text-6xl xl:text-7xl"
@@ -143,21 +147,21 @@ export function RewardsCalculator() {
       <div className="relative z-10 mx-auto w-full max-w-2xl px-6 sm:px-6 md:px-8" style={{ marginLeft: 'auto', marginRight: 'auto' }}>
         <div className="relative mx-auto w-full px-4 py-6 sm:px-5 sm:py-6 md:px-6 md:py-8">
           {/* Top border */}
-          <div className="absolute top-0 left-[12px] right-[12px] text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap" style={{ letterSpacing: '0.3em' }}>
+          <div className="absolute top-0 left-3 right-3 text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap" style={{ letterSpacing: '0.3em' }}>
             {"#".repeat(200)}
           </div>
           {/* Bottom border */}
-          <div className="absolute bottom-0 left-[12px] right-[12px] text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap" style={{ letterSpacing: '0.3em' }}>
+          <div className="absolute bottom-0 left-3 right-3 text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap" style={{ letterSpacing: '0.3em' }}>
             {"#".repeat(200)}
           </div>
           {/* Left border */}
-          <div className="absolute left-0 top-[12px] bottom-[12px] flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
+          <div className="absolute left-0 top-3 bottom-3 flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
             {Array.from({ length: 100 }, (_, i) => (
               <span key={i} style={{ transform: 'rotate(90deg)', display: 'block' }}>#</span>
             ))}
           </div>
           {/* Right border */}
-          <div className="absolute right-0 top-[12px] bottom-[12px] flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
+          <div className="absolute right-0 top-3 bottom-3 flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
             {Array.from({ length: 100 }, (_, i) => (
               <span key={i} style={{ transform: 'rotate(90deg)', display: 'block' }}>#</span>
             ))}
@@ -178,7 +182,7 @@ export function RewardsCalculator() {
                       inputMode="decimal"
                       value={`$ ${formatNumber(volume)}`}
                       onChange={handleVolumeChange}
-                      className="text-sm sm:text-base md:text-lg font-bold tracking-[0.1em] text-white bg-transparent border-none outline-none w-full"
+                      className="text-sm sm:text-base md:text-lg font-bold tracking-widest text-white bg-transparent border-none outline-none w-full"
                       style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                       aria-label="24h volume in USD"
                     />
@@ -213,7 +217,7 @@ export function RewardsCalculator() {
                       inputMode="decimal"
                       value={`$ICG ${formatNumber(tokenAmount)}`}
                       onChange={handleTokenAmountChange}
-                      className="text-sm sm:text-base md:text-lg font-bold tracking-[0.1em] text-white bg-transparent border-none outline-none w-full"
+                      className="text-sm sm:text-base md:text-lg font-bold tracking-widest text-white bg-transparent border-none outline-none w-full"
                       style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
                       aria-label="Your token amount"
                     />

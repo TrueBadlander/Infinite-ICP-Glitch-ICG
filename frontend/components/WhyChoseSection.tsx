@@ -81,7 +81,7 @@ export function WhyChoseSection() {
   });
 
   return (
-    <section className="mt-8 sm:mt-8 md:mt-10 lg:mt-20 xl:mt-24 w-full text-white relative overflow-x-visible pb-8 sm:pb-10 md:pb-12">
+    <section className="mt-2 sm:mt-2 md:mt-2 lg:mt-2 xl:mt-2 w-full text-white relative overflow-x-visible pb-8 sm:pb-10 md:pb-12">
       {/* Background */}
       <div className="absolute inset-0" aria-hidden="true">
         <Image
@@ -100,9 +100,9 @@ export function WhyChoseSection() {
         {"#".repeat(1000)}
       </div>
       
-      <div className="relative z-10 mx-auto w-full max-w-[1280px] px-3 sm:px-4 md:px-6 lg:px-8 xl:px-12 pt-4 sm:pt-6 md:pt-8">
+      <div className="relative z-10 mx-auto w-full max-w-[1280px] px-3 sm:px-4 md:px-6 lg:px-8 xl:px-12 pt-8 sm:pt-8 md:pt-8">
         {/* First row: Title + Intro on left, SYSTEM.SECURE card on right (desktop only) */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5 md:gap-6 mb-4 sm:mb-5 md:mb-6 mt-4 sm:mt-6 md:mt-8">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5 md:gap-6 mb-4 sm:mb-5 md:mb-6 mt-4 sm:mt-6 md:mt-16">
           {/* Left column: Title and Intro */}
           <div className="text-left font-mono pt-2 sm:pt-3 md:pt-4">
             <h2 ref={titleGlitch.ref} className="flicker-gradient text-4xl sm:text-4xl md:text-5xl lg:text-6xl xl:text-7xl uppercase tracking-[0.15em] sm:tracking-[0.25em] md:tracking-[0.3em] mb-2" data-text="Why Choose $ICG?">

@@ -41,7 +41,7 @@ export function RewardsSection() {
   });
 
   return (
-    <section className="mt-8 sm:mt-8 md:mt-10 lg:mt-20 xl:mt-24 w-full text-white relative overflow-x-visible pb-8 sm:pb-10 md:pb-12">
+    <section className="mt-8 sm:mt-8 md:mt-10 lg:mt-20 xl:mt-24 w-full text-white relative overflow-x-visible pb-0">
       {/* Background */}
       <div className="absolute inset-0" aria-hidden="true">
         <Image
@@ -60,91 +60,30 @@ export function RewardsSection() {
         {"#".repeat(1000)}
       </div>
       
-      <div className="relative z-10 mx-auto w-full max-w-[1280px] px-3 sm:px-4 md:px-6 lg:px-8 xl:px-12 pt-4 sm:pt-6 md:pt-8">
-        <div className="text-left font-mono pt-2 sm:pt-3 md:pt-4">
-          <div>
-            <p ref={titleGlitch.ref} className="flicker-gradient font-mono text-4xl sm:text-4xl md:text-5xl lg:text-6xl xl:text-7xl uppercase tracking-[0.15em] sm:tracking-[0.25em] md:tracking-[0.3em] mb-2" data-text="AUTOMATIC ICP DISTRIBUTION">
-              AUTOMATIC ICP DISTRIBUTION
-            </p>
-            <p className="mt-4 text-sm sm:text-lg md:text-xl text-white/80 leading-relaxed font-mono" style={{ fontFamily: "var(--font-geist-mono), monospace" }}>
-            Every 5 minutes, holders receive ICP 
-              <br className="hidden sm:block" />
-              <span className="sm:hidden"> </span>
-              automatically distributed to their wallets
-            </p>
-          </div>
-        </div>
-
-        <div className="relative mt-8 z-10 flex w-full flex-col gap-8 lg:flex-row lg:items-stretch lg:justify-between lg:gap-16">
-          {/* SYSTEM.INFO - Right side on desktop */}
-          <div className="flex relative z-10 w-full lg:w-[34%] lg:flex-shrink-0 lg:order-2 flex-col">
-            {/* SYSTEM.INFO Card - replaces the animation on top */}
-            <article className="relative p-4 sm:p-6 font-mono w-full mb-8 sm:mb-4" style={{ background: 'transparent' }}>
-              {/* Top border with integrated title */}
-              <div className="absolute top-0 left-[12px] right-[12px] flex items-center z-20 h-[18px] sm:h-[20px]">
-                {/* Title on the left */}
-                <span className="text-white/30 text-xl sm:text-lg md:text-xl lg:text-2xl xl:text-3xl font-mono whitespace-nowrap flex items-center gap-2" style={{ letterSpacing: "0.1em" }}>
-                  <span className="inline-block bg-green-500 rounded-full w-4 h-4 sm:w-3 sm:h-3 md:w-4 md:h-4 lg:w-4 lg:h-4 xl:w-5 xl:h-5 animate-pulse"></span> <span className="text-[#00c8f8]">SYSTEM.INFO</span>
-                </span>
-                {/* Right hash segment - continues after title */}
-                <span className="text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap flex-1 ml-2" style={{ letterSpacing: '0.3em' }}>
-                  {"#".repeat(200)}
-                </span>
-              </div>
-
-              {/* Bottom border */}
-              <div className="absolute bottom-0 left-[12px] right-[12px] text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap z-10" style={{ letterSpacing: '0.3em' }}>
-                {"#".repeat(200)}
-              </div>
-              {/* Left border */}
-              <div className="absolute left-0 top-[12px] bottom-[12px] flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
-                {Array.from({ length: 100 }, (_, i) => (
-                  <span key={i} style={{ transform: 'rotate(90deg)', display: 'block' }}>#</span>
-                ))}
-              </div>
-              {/* Right border */}
-              <div className="absolute right-0 top-[12px] bottom-[12px] flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
-                {Array.from({ length: 100 }, (_, i) => (
-                  <span key={i} style={{ transform: 'rotate(90deg)', display: 'block' }}>#</span>
-                ))}
-              </div>
-
-              {/* Content */}
-              <div className="relative z-10 pt-4 sm:pt-4 pb-3 sm:pb-4">
-                <p className="leading-relaxed text-white text-left text-xl sm:text-lg md:text-xl lg:text-2xl" style={{ lineHeight: '1.5' }}>
-                The $ICG token pioneered a revolutionary, fully on-chain reward system built directly into a custom ICRC implementation.
-
-                </p>
-              </div>
-            </article>
-
-            {/* ICP Image overlay - bottom section */}
-            <div className="hidden md:block relative w-full h-[250px] sm:h-[300px] md:h-[350px] lg:h-[400px]">
-              {/* Overlay: rightsidee.png covering the area */}
-              <div className="absolute inset-0 bg-black z-10">
-                <Image
-                  src="/rightsidee.png"
-                  alt="ICG system visualization"
-                  fill
-                  sizes="(max-width: 1024px) 100vw, 34vw"
-                  className="object-contain"
-                />
-              </div>
+      <div className="relative z-10 mx-auto w-full max-w-7xl px-3 sm:px-4 md:px-6 lg:px-8 xl:px-12 pt-4 sm:pt-6 md:pt-8">
+        {/* First row: Title + Intro on left, SYSTEM.INFO card on right (desktop only) */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5 md:gap-6 mb-4 sm:mb-5 md:mb-6 mt-4 sm:mt-6 md:mt-8">
+          {/* Left column: Title and Intro */}
+          <div className="text-left font-mono pt-2 sm:pt-3 md:pt-4">
+            <div>
+              <p ref={titleGlitch.ref} className="flicker-gradient font-mono text-4xl sm:text-4xl md:text-5xl lg:text-7xl xl:text-6xl uppercase tracking-[0.15em] sm:tracking-[0.25em] md:tracking-[0.3em] mb-2" data-text="AUTOMATIC ICP DISTRIBUTION">
+                AUTOMATIC ICP DISTRIBUTION
+              </p>
+              <p className="mt-4 text-sm sm:text-lg md:text-xl text-white/80 leading-relaxed font-mono" style={{ fontFamily: "var(--font-geist-mono), monospace" }}>
+                Every 5 minutes, holders receive ICP automatically distributed to their wallets
+              </p>
             </div>
           </div>
 
-          <div className="flex w-full flex-col space-y-2 sm:space-y-4 lg:w-[62%] lg:flex-shrink-0 lg:order-1 order-2">
-            {loopSections.map((section) => (
-              <article
-                key={section.title}
-                className="relative p-4 sm:p-6 font-mono w-full"
-                style={{ background: 'transparent' }}
-              >
+          {/* Right column: SYSTEM.INFO card (desktop only) */}
+          <div className="hidden md:flex ml-16 items-start h-full">
+            <div className="w-full">
+              <article className="relative p-4 sm:p-6 font-mono w-full" style={{ background: 'transparent' }}>
                 {/* Top border with integrated title */}
-                <div className="absolute top-0 left-[12px] right-[12px] flex items-center z-20 h-[18px] sm:h-[20px]">
+                <div className="absolute top-0 left-3 right-3 flex items-center z-20 h-4 sm:h-5">
                   {/* Title on the left */}
-                  <span className="text-white/30 text-xl sm:text-lg md:text-xl lg:text-2xl xl:text-3xl font-mono whitespace-nowrap" style={{ letterSpacing: "0.1em" }}>
-                    ## {'>'}<span className="blink-underscore text-white">_</span> <span className="text-[#00c8f8]">{section.title}</span>
+                  <span className="text-white/30 text-xl sm:text-lg md:text-xl lg:text-2xl xl:text-3xl font-mono whitespace-nowrap flex items-center gap-2" style={{ letterSpacing: "0.1em" }}>
+                    <span className="inline-block bg-green-500 rounded-full w-4 h-4 sm:w-3 sm:h-3 md:w-4 md:h-4 lg:w-4 lg:h-4 xl:w-5 xl:h-5 animate-pulse"></span> <span className="text-[#00c8f8]">SYSTEM.INFO</span>
                   </span>
                   {/* Right hash segment - continues after title */}
                   <span className="text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap flex-1 ml-2" style={{ letterSpacing: '0.3em' }}>
@@ -153,37 +92,125 @@ export function RewardsSection() {
                 </div>
 
                 {/* Bottom border */}
-                <div className="absolute bottom-0 left-[12px] right-[12px] text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap z-10" style={{ letterSpacing: '0.3em' }}>
+                <div className="absolute bottom-0 left-3 right-3 text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap z-10" style={{ letterSpacing: '0.3em' }}>
                   {"#".repeat(200)}
                 </div>
                 {/* Left border */}
-                <div className="absolute left-0 top-[12px] bottom-[12px] flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
+                <div className="absolute left-0 top-3 bottom-3 flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
                   {Array.from({ length: 100 }, (_, i) => (
                     <span key={i} style={{ transform: 'rotate(90deg)', display: 'block' }}>#</span>
                   ))}
                 </div>
                 {/* Right border */}
-                <div className="absolute right-0 top-[12px] bottom-[12px] flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
+                <div className="absolute right-0 top-3 bottom-3 flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
                   {Array.from({ length: 100 }, (_, i) => (
                     <span key={i} style={{ transform: 'rotate(90deg)', display: 'block' }}>#</span>
                   ))}
                 </div>
 
                 {/* Content */}
-                <div className="relative z-10 pt-4 sm:pt-6 pb-3 sm:pb-4">
-                  {/* Bullet points styled like WhyChoseSection cards: normal case, relaxed leading, left aligned */}
-                  <ul className="space-y-3 text-xl sm:text-lg md:text-xl lg:text-2xl text-white font-mono text-left">
-                    {section.bullets.map((item, index) => (
-                      <li key={typeof item === 'string' ? item : index} className="flex gap-1 items-baseline text-left">
-                        <span className="text-[#00c8f8] text-xl sm:text-lg md:text-xl lg:text-2xl leading-none">{">"}</span>
-                        <span className="leading-relaxed text-left" style={{ lineHeight: '1.5' }}>{item}</span>
-                      </li>
-                    ))}
-                  </ul>
+                <div className="relative z-10 pt-4 sm:pt-4 pb-3 sm:pb-4">
+                  <p className="leading-relaxed text-white text-left text-xl sm:text-lg md:text-xl lg:text-2xl" style={{ lineHeight: '1.5' }}>
+                    The $ICG token pioneered a revolutionary, fully on-chain reward system built directly into a custom ICRC implementation.
+                  </p>
                 </div>
               </article>
-            ))}
+            </div>
           </div>
+        </div>
+
+        {/* SYSTEM.INFO - After descriptive text on mobile only */}
+        <div className="mb-16 mt-8 sm:mb-5 md:mb-6 md:hidden">
+          <article className="relative p-4 sm:p-6 font-mono w-full" style={{ background: 'transparent' }}>
+            {/* Top border with integrated title */}
+            <div className="absolute top-0 left-3 right-3 flex items-center z-20 h-4 sm:h-5">
+              {/* Title on the left */}
+              <span className="text-white/30 text-xl sm:text-lg md:text-xl lg:text-2xl xl:text-3xl font-mono whitespace-nowrap flex items-center gap-2" style={{ letterSpacing: "0.1em" }}>
+                <span className="inline-block bg-green-500 rounded-full w-4 h-4 sm:w-3 sm:h-3 md:w-4 md:h-4 lg:w-4 lg:h-4 xl:w-5 xl:h-5 animate-pulse"></span> <span className="text-[#00c8f8]">SYSTEM.INFO</span>
+              </span>
+              {/* Right hash segment - continues after title */}
+              <span className="text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap flex-1 ml-2" style={{ letterSpacing: '0.3em' }}>
+                {"#".repeat(200)}
+              </span>
+            </div>
+
+            {/* Bottom border */}
+            <div className="absolute bottom-0 left-3 right-3 text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap z-10" style={{ letterSpacing: '0.3em' }}>
+              {"#".repeat(200)}
+            </div>
+            {/* Left border */}
+            <div className="absolute left-0 top-3 bottom-3 flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
+              {Array.from({ length: 100 }, (_, i) => (
+                <span key={i} style={{ transform: 'rotate(90deg)', display: 'block' }}>#</span>
+              ))}
+            </div>
+            {/* Right border */}
+            <div className="absolute right-0 top-3 bottom-3 flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
+              {Array.from({ length: 100 }, (_, i) => (
+                <span key={i} style={{ transform: 'rotate(90deg)', display: 'block' }}>#</span>
+              ))}
+            </div>
+
+            {/* Content */}
+            <div className="relative z-10 pt-4 sm:pt-4 pb-3 sm:pb-4">
+              <p className="leading-relaxed text-white text-left text-xl sm:text-lg md:text-xl lg:text-2xl" style={{ lineHeight: '1.5' }}>
+                The $ICG token pioneered a revolutionary, fully on-chain reward system built directly into a custom ICRC implementation.
+              </p>
+            </div>
+          </article>
+        </div>
+
+        {/* HOW_IT_WORKS and BENEFITS boxes in 2-column grid */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5 md:gap-6 mb-8 sm:mb-10 md:mb-12">
+          {loopSections.map((section) => (
+            <article
+              key={section.title}
+              className="relative p-4 sm:p-6 font-mono w-full"
+              style={{ background: 'transparent' }}
+            >
+              {/* Top border with integrated title */}
+              <div className="absolute top-0 left-3 right-3 flex items-center z-20 h-4 sm:h-5">
+                {/* Title on the left */}
+                <span className="text-white/30 text-xl sm:text-lg md:text-xl lg:text-2xl xl:text-3xl font-mono whitespace-nowrap" style={{ letterSpacing: "0.1em" }}>
+                  ## {'>'}<span className="blink-underscore text-white">_</span> <span className="text-[#00c8f8]">{section.title}</span>
+                </span>
+                {/* Right hash segment - continues after title */}
+                <span className="text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap flex-1 ml-2" style={{ letterSpacing: '0.3em' }}>
+                  {"#".repeat(200)}
+                </span>
+              </div>
+
+              {/* Bottom border */}
+              <div className="absolute bottom-0 left-3 right-3 text-[12px] text-white/30 font-mono overflow-hidden whitespace-nowrap z-10" style={{ letterSpacing: '0.3em' }}>
+                {"#".repeat(200)}
+              </div>
+              {/* Left border */}
+              <div className="absolute left-0 top-3 bottom-3 flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
+                {Array.from({ length: 100 }, (_, i) => (
+                  <span key={i} style={{ transform: 'rotate(90deg)', display: 'block' }}>#</span>
+                ))}
+              </div>
+              {/* Right border */}
+              <div className="absolute right-0 top-3 bottom-3 flex flex-col items-center justify-start text-[12px] text-white/30 font-mono overflow-hidden" style={{ letterSpacing: '0.3em', gap: '0.05em', lineHeight: '1' }}>
+                {Array.from({ length: 100 }, (_, i) => (
+                  <span key={i} style={{ transform: 'rotate(90deg)', display: 'block' }}>#</span>
+                ))}
+              </div>
+
+              {/* Content */}
+              <div className="relative z-10 pt-4 sm:pt-6 pb-3 sm:pb-4">
+                {/* Bullet points styled like WhyChoseSection cards: normal case, relaxed leading, left aligned */}
+                <ul className="space-y-3 text-xl sm:text-lg md:text-xl lg:text-2xl text-white font-mono text-left">
+                  {section.bullets.map((item, index) => (
+                    <li key={typeof item === 'string' ? item : index} className="flex gap-1 items-baseline text-left">
+                      <span className="text-[#00c8f8] text-xl sm:text-lg md:text-xl lg:text-2xl leading-none">{">"}</span>
+                      <span className="leading-relaxed text-left" style={{ lineHeight: '1.5' }}>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </article>
+          ))}
         </div>
       </div>
     </section>
