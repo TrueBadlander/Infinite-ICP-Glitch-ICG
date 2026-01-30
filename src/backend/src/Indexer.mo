@@ -8,6 +8,7 @@ import HashMap "mo:base/HashMap";
 import Hash "mo:base/Hash";
 import Nat "mo:base/Nat";
 import Nat64 "mo:base/Nat64";
+import Nat8 "mo:base/Nat8";
 import Iter "mo:base/Iter";
 import D "mo:base/Debug";
 import ICRC4 "mo:icrc4-mo/ICRC4";
@@ -610,9 +611,29 @@ shared persistent actor class Indexer () = this {
     );
   };
 
+  /// Admin function to clear all cached balances.
+  /// Useful when switching to a different token to start fresh.
+  /// The next balance sync will rebuild the balance cache from scratch.
+  /// 
+  /// @requires Owner authorization
+  public shared ({ caller }) func admin_clear_balances() : async () {
+    assert_owner(caller);
+    let oldCount = balances.size();
+    balances := HashMap.HashMap<Types.Account, Nat>(0, accountEq, accountHash);
+    log_event(
+      #ConfigChanged({
+        setting = "balances_cleared";
+        oldValue = Nat.toText(oldCount);
+        newValue = "0";
+      }),
+      ?"Cleared all cached balances",
+      ?caller
+    );
+  };
+
   // Internal callback for balance sync timer
   private func balance_sync_timer_callback() : async () {
-    ignore await admin_tick();
+    await step(max_per_tick);
     // Log successful sync (transaction count would need to be tracked separately)
     log_event(#BalanceSyncCompleted({ accountsSynced = 0; transactionsProcessed = 0 }), ?"Automatic sync from timer", null);
   };
@@ -662,6 +683,74 @@ shared persistent actor class Indexer () = this {
     switch (stop_timer_internal(#Swap, caller)) {
       case (#ok(_)) {};
       case (#err(msg)) D.trap(msg);
+    };
+  };
+
+  /// Test function to burn a specific amount of ZOLO tokens
+  /// 
+  /// This is a standalone burn operation for testing purposes.
+  /// It burns the specified amount from the indexer's balance.
+  /// 
+  /// @param amount - Amount of ZOLO to burn (in base units, e.g., 100_000_000 = 1 ZOLO)
+  /// @return TransferResult with the burn transaction ID or error
+  /// @requires Owner authorization
+  public shared ({ caller }) func admin_test_burn(amount : Nat) : async TransferResult {
+    assert_owner(caller);
+    
+    // Get token canister
+    let token = switch (token_canister) {
+      case (?t) t;
+      case (null) D.trap("Token canister not configured");
+    };
+    
+    // Get indexer's current balance
+    let tokenSvc : Token = actor (Principal.toText(token));
+    let indexerAccount : Account = {
+      owner = Principal.fromActor(this);
+      subaccount = null;
+    };
+    let balance = await tokenSvc.icrc1_balance_of(indexerAccount);
+    
+    // Validate amount
+    if (amount == 0) {
+      D.trap("Burn amount must be greater than 0");
+    };
+    if (amount > balance) {
+      D.trap("Insufficient balance. Have: " # Nat.toText(balance) # ", Need: " # Nat.toText(amount));
+    };
+    
+    // Execute burn
+    log_event(
+      #Info({ message = "Test burn initiated" }),
+      ?("Amount: " # Nat.toText(amount) # ", Balance: " # Nat.toText(balance)),
+      ?caller
+    );
+    
+    let burnResult = await tokenSvc.burn({
+      from_subaccount = null;
+      amount = amount;
+      memo = null;
+      created_at_time = null;
+    });
+    
+    switch (burnResult) {
+      case (#Ok(txId)) {
+        log_event(
+          #Info({ message = "Test burn successful" }),
+          ?("Burned: " # Nat.toText(amount) # ", TxID: " # Nat.toText(txId)),
+          ?caller
+        );
+        #Ok(txId);
+      };
+      case (#Err(err)) {
+        let errText = transfer_error_to_text(err);
+        log_event(
+          #Error({ message = "Test burn failed: " # errText }),
+          ?("Amount: " # Nat.toText(amount)),
+          ?caller
+        );
+        #Err(err);
+      };
     };
   };
 
@@ -882,23 +971,40 @@ shared persistent actor class Indexer () = this {
     #ok({ token; pool; icp });
   };
   
-  // Generic approval function - now in SwapHelpers module
-  private func approve_token_spending(
-    tokenType : { #ICG; #ICP },
-    tokenCanister : Principal,
-    pool : Principal,
-    amount : Nat,
-    tokenFee : Nat
-  ) : async Result.Result<Nat, Text> {
-    await SwapHelpers.approve_token_spending(
-      tokenType,
-      tokenCanister,
-      pool,
-      amount,
-      tokenFee,
-      log_debug,
-      log_error
-    );
+  /// Calculate the deposit subaccount for a user in an ICPSwap pool
+  /// 
+  /// ICPSwap subaccount format (32 bytes):
+  /// - Byte 0: Size of principal bytes
+  /// - Bytes 1-N: Principal bytes
+  /// - Remaining bytes: Padded with zeros
+  /// 
+  /// This matches the ICPSwap principalToBlob implementation
+  /// 
+  /// @param userPrincipal - The principal of the depositing user/canister
+  /// @return 32-byte subaccount blob
+  private func compute_pool_subaccount(userPrincipal : Principal) : Blob {
+    // Convert user principal to bytes
+    let principalBytes = Blob.toArray(Principal.toBlob(userPrincipal));
+    
+    // Create a 32-byte subaccount buffer
+    let subaccountBuffer = Buffer.Buffer<Nat8>(32);
+    
+    // First byte: size of principal
+    subaccountBuffer.add(Nat8.fromNat(principalBytes.size()));
+    
+    // Next bytes: principal bytes (up to 31 bytes)
+    var idx : Nat = 0;
+    while (idx < principalBytes.size() and idx < 31) {
+      subaccountBuffer.add(principalBytes[idx]);
+      idx += 1;
+    };
+    
+    // Pad with zeros to reach 32 bytes
+    while (subaccountBuffer.size() < 32) {
+      subaccountBuffer.add(0);
+    };
+    
+    Blob.fromArray(Buffer.toArray(subaccountBuffer));
   };
 
   private func compute_icg_swap_plan(totalAmount : Nat) : Result.Result<{
@@ -911,49 +1017,60 @@ shared persistent actor class Indexer () = this {
     if (swap_burn_rate_percent >= 100) {
       return #err("Swap burn rate must be less than 100%");
     };
-    if (totalAmount <= icg_token_fee) {
+    
+    // Minimum: need enough for at least one fee
+    let minTotalAmount = icg_token_fee * 2;
+    if (totalAmount <= minTotalAmount) {
       return #err(
-        "ICG amount too low to cover transfer fee. Amount: "
+        "ICG amount too low. Amount: "
         # Nat.toText(totalAmount)
-        # ", Fee: "
-        # Nat.toText(icg_token_fee)
+        # ", Required: "
+        # Nat.toText(minTotalAmount)
       );
     };
 
-    let burnAmountGross =
-      if (swap_burn_rate_percent == 0) {
-        0;
-      } else {
-        (totalAmount * swap_burn_rate_percent) / 100;
-      };
-
-    if (burnAmountGross >= totalAmount) {
-      return #err("ICG amount too low after applying burn percentage.");
+    // Strategy: Swap 80% and burn 20%, accounting for TWO fees (transfer + burn)
+    // Total balance = SwapGross + BurnGross
+    // After swap transfer: Remaining = BurnGross (which must cover burn + burn fee)
+    //
+    // Calculation:
+    // - Total available for operations = TotalBalance - TransferFee - BurnFee
+    // - SwapNet = 80% of available
+    // - BurnNet = 20% of available
+    // - SwapGross = SwapNet + TransferFee
+    // - BurnGross = BurnNet + BurnFee
+    
+    // First, reserve both fees
+    let totalFees = icg_token_fee * 2;  // Transfer fee + Burn fee
+    if (totalAmount <= totalFees) {
+      return #err("Balance too low to cover both transfer and burn fees");
     };
-
-    if (burnAmountGross + icg_token_fee >= totalAmount) {
-      return #err("ICG amount too low after accounting for burn and fee.");
-    };
-
-    let swapAmountGross = totalAmount - burnAmountGross - icg_token_fee;
-    if (swapAmountGross == 0) {
-      return #err("ICG amount too low to swap after burn and fee.");
-    };
-
-    if (swapAmountGross <= icg_token_fee) {
-      return #err("ICG swap amount too low after deducting transfer fee.");
-    };
-
-    let swapNetAmount = swapAmountGross - icg_token_fee;
-
-    let (burnNetAmount, approvalAmount) = if (burnAmountGross == 0) {
-      (0, swapNetAmount + icg_token_fee);
+    
+    let availableForOps = totalAmount - totalFees;
+    
+    // Calculate net amounts (what actually gets swapped/burned)
+    let swapNetAmount = if (swap_burn_rate_percent == 0) {
+      availableForOps;  // If no burn, swap everything
     } else {
-      if (burnAmountGross <= icg_token_fee) {
-        return #err("ICG burn amount too low after deducting transfer fee.");
-      };
-      let netBurn = burnAmountGross - icg_token_fee;
-      (netBurn, swapNetAmount + icg_token_fee);
+      (availableForOps * (100 - swap_burn_rate_percent)) / 100;
+    };
+    
+    let burnNetAmount = if (swap_burn_rate_percent == 0) {
+      0;
+    } else {
+      availableForOps - swapNetAmount;
+    };
+    
+    // Calculate gross amounts (including fees)
+    let swapAmountGross = swapNetAmount + icg_token_fee;
+    let burnAmountGross = if (burnNetAmount == 0) {
+      0;
+    } else {
+      burnNetAmount + icg_token_fee;
+    };
+    
+    if (swapAmountGross <= icg_token_fee) {
+      return #err("Swap amount too low after allocating fees");
     };
 
     #ok({
@@ -961,7 +1078,7 @@ shared persistent actor class Indexer () = this {
       swapNetAmount = swapNetAmount;
       burnAmount = burnAmountGross;
       burnNetAmount = burnNetAmount;
-      approvalAmount = approvalAmount;
+      approvalAmount = swapNetAmount + icg_token_fee;
     });
   };
 
@@ -1089,107 +1206,198 @@ shared persistent actor class Indexer () = this {
       };
     };
     
-    // Approve pool to spend ICG tokens
-    let approveResult = await approve_token_spending(
-      #ICG,
-      token,
-      pool,
-      swapNetAmount,
-      icg_token_fee
-    );
+    // === THREE-STEP SWAP WITHOUT ICRC-2 ===
+    // Step 1: Transfer tokens to pool subaccount
+    // Step 2: Call pool.deposit() to credit internal balance
+    // Step 3: Call pool.swap() to execute the swap
+    // Note: Burn happens AFTER swap completes successfully
     
-    switch (approveResult) {
-      case (#ok(_)) {
-        // Approval successful, proceed with swap
+    log_debug("Starting three-step swap process...");
+    
+    // Step 1: Calculate pool subaccount and transfer tokens
+    let poolSubaccount = compute_pool_subaccount(Principal.fromActor(this));
+    log_debug("Pool subaccount calculated");
+    
+    let transferResult = await tokenSvc.icrc1_transfer({
+      from_subaccount = null;
+      to = {
+        owner = pool;
+        subaccount = ?poolSubaccount;
+      };
+      amount = swapAmountGross;
+      fee = null;
+      memo = null;
+      created_at_time = null;
+    });
+    
+    switch (transferResult) {
+      case (#Ok(txId)) {
+        log_debug("Step 1: Transferred " # Nat.toText(swapNetAmount) # " ZOLO to pool subaccount, txId: " # Nat.toText(txId));
+        
+        // Step 2: Deposit to pool (credits internal balance)
         let poolSvc : SwapPool = actor (Principal.toText(pool));
+        let depositResult = await poolSvc.deposit({
+          fee = icg_token_fee;
+          token = Principal.toText(token);
+          amount = swapNetAmount;
+        });
         
-        // Convert amounts to Text format (required by ICPSwap)
-        let amountInText = Nat.toText(swapNetAmount);
-        let amountOutMinText = Nat.toText(minAmountOut);
-        
-        // Execute swap using depositFromAndSwap
-        let swapResult = await poolSvc.depositFromAndSwap({
-          tokenInFee = icg_token_fee;
-          amountIn = amountInText;
-          zeroForOne = swap_zero_for_one;  // false for ICG → ICP
-          amountOutMinimum = amountOutMinText;
-          tokenOutFee = icp_token_fee;
-        } : DepositAndSwapArgs);
-        
-        switch (swapResult) {
-          case (#ok(txIdOrAmount)) {
-            last_swap_timestamp := now;
+        switch (depositResult) {
+          case (#ok(_)) {
+            log_debug("Step 2: Deposit credited to pool balance");
             
-            // Try to get actual ICP received by checking balance difference
-            // Or use quoteAmount if available
-            let icpReceived = switch (quoteAmount) {
-              case (?quote) quote;
-              case (null) txIdOrAmount;  // Fallback to returned value
-            };
+            // Step 3: Execute swap
+            let amountInText = Nat.toText(swapNetAmount);
+            let amountOutMinText = Nat.toText(minAmountOut);
             
-            var burnNote : Text =
-              if (burnNetAmount == 0) {
-                if (swap_burn_rate_percent == 0) {
-                  "Burn not required (rate 0)";
+            let swapResult = await poolSvc.swap({
+              amountIn = amountInText;
+              zeroForOne = swap_zero_for_one;
+              amountOutMinimum = amountOutMinText;
+            } : SwapArgs);
+            
+            switch (swapResult) {
+              case (#ok(txIdOrAmount)) {
+                last_swap_timestamp := now;
+                log_debug("Step 3: Swap executed successfully");
+                
+                // Try to get actual ICP received by checking balance difference
+                // Or use quoteAmount if available
+                let icpReceived = switch (quoteAmount) {
+                  case (?quote) quote;
+                  case (null) txIdOrAmount;  // Fallback to returned value
+                };
+                
+                // Step 4: Withdraw TICP from pool internal balance to indexer wallet
+                log_debug("Step 4: Withdrawing TICP from pool internal balance...");
+                let icpCanisterId = switch (icp_canister_id) {
+                  case (?icp) icp;
+                  case (null) {
+                    log_event(
+                      #Error({ message = "ICP canister not set for withdraw" }),
+                      null,
+                      null
+                    );
+                    D.trap("ICP canister not configured");
+                  };
+                };
+                
+                let withdrawResult = await poolSvc.withdraw({
+                  fee = icp_token_fee;
+                  token = Principal.toText(icpCanisterId);
+                  amount = icpReceived;
+                });
+                
+                switch (withdrawResult) {
+                  case (#ok(_)) {
+                    log_debug("Step 4: Successfully withdrew " # Nat.toText(icpReceived) # " TICP from pool");
+                  };
+                  case (#err(e)) {
+                    let withdrawError = switch (e) {
+                      case (#CommonError) "Common error";
+                      case (#InternalError(msg)) "Internal error: " # msg;
+                      case (#UnsupportedToken(msg)) "Unsupported token: " # msg;
+                      case (#InsufficientFunds) "Insufficient funds";
+                    };
+                    log_event(
+                      #Error({ message = "Step 4 withdraw failed: " # withdrawError }),
+                      ?("TICP amount: " # Nat.toText(icpReceived)),
+                      null
+                    );
+                  };
+                };
+                
+                // After swap, check actual balance and burn whatever remains
+                let actualBalance = await tokenSvc.icrc1_balance_of({
+                  owner = Principal.fromActor(this);
+                  subaccount = null;
+                });
+                
+                let actualBurnGross = actualBalance;
+                let actualBurnNet = if (actualBurnGross > icg_token_fee) {
+                  actualBurnGross - icg_token_fee;
                 } else {
-                  "Burn amount below rounding threshold";
+                  0;
                 };
-              } else {
-                "Burn pending";
+                
+                var burnNote : Text =
+                  if (actualBurnNet == 0) {
+                    if (swap_burn_rate_percent == 0) {
+                      "Burn not required (rate 0)";
+                    } else {
+                      "Balance too low to burn";
+                    };
+                  } else {
+                    "Burn pending";
+                  };
+                if (actualBurnNet > 0) {
+                  let burnResult = await tokenSvc.burn({
+                    from_subaccount = null;
+                    amount = actualBurnGross;
+                    memo = null;
+                    created_at_time = null;
+                  });
+                  switch (burnResult) {
+                    case (#Ok(_)) {
+                      total_icg_burned_for_swaps += actualBurnNet;
+                      log_debug(
+                        "Burned "
+                        # Nat.toText(actualBurnNet)
+                        # " ICG as part of swap (gross burn: "
+                        # Nat.toText(actualBurnGross)
+                        # ")."
+                      );
+                      burnNote := "Burned " # Nat.toText(actualBurnNet) # " ICG";
+                    };
+                    case (#Err(err)) {
+                      let errText = transfer_error_to_text(err);
+                      let burnErrorText = "Burn failed after swap: " # errText;
+                      log_event(
+                        #Error({ message = burnErrorText }),
+                        ?(
+                          "Failed burn amount: "
+                          # Nat.toText(actualBurnNet)
+                          # " (gross: "
+                          # Nat.toText(actualBurnGross)
+                          # ")"
+                        ),
+                        null
+                      );
+                      burnNote := "Burn failed (" # errText # ")";
+                    };
+                  };
+                };
+                
+                log_event(
+                  #SwapExecuted({
+                    icgAmount = swapNetAmount;
+                    icpReceived = icpReceived;
+                  }),
+                  ?(
+                    "Four-step swap via ICPSwap pool: "
+                    # Principal.toText(pool)
+                    # ", TxID: "
+                    # Nat.toText(txIdOrAmount)
+                    # ", "
+                    # burnNote
+                  ),
+                  null
+                );
               };
-            if (burnNetAmount > 0) {
-              let burnResult = await tokenSvc.burn({
-                from_subaccount = null;
-                amount = burnNetAmount;
-                memo = null;
-                created_at_time = null;
-              });
-              switch (burnResult) {
-                case (#Ok(_)) {
-                  total_icg_burned_for_swaps += burnNetAmount;
-                  log_debug(
-                    "Burned "
-                    # Nat.toText(burnNetAmount)
-                    # " ICG as part of swap (gross burn: "
-                    # Nat.toText(burnAmountGross)
-                    # ")."
-                  );
-                  burnNote := "Burned " # Nat.toText(burnNetAmount) # " ICG";
+              case (#err(e)) {
+                let errorText = switch (e) {
+                  case (#CommonError) "Common error";
+                  case (#InternalError(msg)) "Internal error: " # msg;
+                  case (#UnsupportedToken(msg)) "Unsupported token: " # msg;
+                  case (#InsufficientFunds) "Insufficient funds";
                 };
-                case (#Err(err)) {
-                  let errText = transfer_error_to_text(err);
-                  let burnErrorText = "Burn failed after swap: " # errText;
-                  log_event(
-                    #Error({ message = burnErrorText }),
-                    ?(
-                      "Failed burn amount: "
-                      # Nat.toText(burnNetAmount)
-                      # " (gross: "
-                      # Nat.toText(burnAmountGross)
-                      # ")"
-                    ),
-                    null
-                  );
-                  burnNote := "Burn failed (" # errText # ")";
-                };
+                log_event(
+                  #SwapFailed({ error = "Step 3 swap failed: " # errorText }),
+                  ?("ICG amount: " # Nat.toText(swapNetAmount) # ", Pool: " # Principal.toText(pool)),
+                  null
+                );
               };
             };
-            
-            log_event(
-              #SwapExecuted({
-                icgAmount = swapNetAmount;
-                icpReceived = icpReceived;
-              }),
-              ?(
-                "Swapped via ICPSwap pool: "
-                # Principal.toText(pool)
-                # ", TxID: "
-                # Nat.toText(txIdOrAmount)
-                # ", "
-                # burnNote
-              ),
-              null
-            );
           };
           case (#err(e)) {
             let errorText = switch (e) {
@@ -1199,17 +1407,18 @@ shared persistent actor class Indexer () = this {
               case (#InsufficientFunds) "Insufficient funds";
             };
             log_event(
-              #SwapFailed({ error = errorText }),
-              ?("ICG amount: " # Nat.toText(swapNetAmount) # ", Pool: " # Principal.toText(pool)),
+              #SwapFailed({ error = "Step 2 deposit failed: " # errorText }),
+              ?("Transferred amount: " # Nat.toText(swapNetAmount)),
               null
             );
           };
         };
       };
-      case (#err(e)) {
+      case (#Err(err)) {
+        let errText = transfer_error_to_text(err);
         log_event(
-          #SwapFailed({ error = "Approval failed: " # e }),
-          ?("ICG amount: " # Nat.toText(swapNetAmount)),
+          #SwapFailed({ error = "Step 1 transfer failed: " # errText }),
+          ?("Amount: " # Nat.toText(swapNetAmount)),
           null
         );
       };
@@ -1357,36 +1566,53 @@ shared persistent actor class Indexer () = this {
       # Nat.toText(minAmountOut)
     );
     
-    // Approve pool to spend tokens
-    log_debug("Step 4: Approving pool to spend " # (switch (tokenInType) { case (#ICG) "ICG"; case (#ICP) "ICP" }) # " tokens...");
-    let approveResult = await approve_token_spending(
-      tokenInType,
-      tokenInCanister,
-      canisterIds.pool,
-      swapNetAmount,
-      tokenInFee
-    );
+    // === THREE-STEP SWAP WITHOUT ICRC-2 ===
+    log_debug("Starting three-step manual swap process...");
     
-    switch (approveResult) {
-      case (#ok(allowance)) {
-        log_debug("Approval successful. Allowance: " # Nat.toText(allowance));
+    // Step 1: Calculate pool subaccount and transfer tokens
+    let poolSubaccount = compute_pool_subaccount(Principal.fromActor(this));
+    log_debug("Pool subaccount calculated");
+    
+    // Get token service for transfer
+    let tokenSvc : Token = actor (Principal.toText(tokenInCanister));
+    
+    let transferResult = await tokenSvc.icrc1_transfer({
+      from_subaccount = null;
+      to = {
+        owner = canisterIds.pool;
+        subaccount = ?poolSubaccount;
+      };
+      amount = swapAmountGross;
+      fee = null;
+      memo = null;
+      created_at_time = null;
+    });
+    
+    switch (transferResult) {
+      case (#Ok(txId)) {
+        log_debug("Step 1: Transferred " # Nat.toText(swapNetAmount) # " to pool subaccount, txId: " # Nat.toText(txId));
         
-        // Execute swap using depositFromAndSwap
-        log_debug("Step 5: Calling depositFromAndSwap...");
+        // Step 2: Deposit to pool (credits internal balance)
         let poolSvc : SwapPool = actor (Principal.toText(canisterIds.pool));
+        let depositResult = await poolSvc.deposit({
+          fee = tokenInFee;
+          token = Principal.toText(tokenInCanister);
+          amount = swapNetAmount;
+        });
         
-        let amountInText = Nat.toText(swapNetAmount);
-        let amountOutMinText = Nat.toText(minAmountOut);
-        
-        log_debug("Swap params - tokenInFee: " # Nat.toText(tokenInFee) # ", amountIn: " # amountInText # ", zeroForOne: " # (if (zeroForOne) "true" else "false") # ", amountOutMin: " # amountOutMinText # ", tokenOutFee: " # Nat.toText(tokenOutFee));
-        
-        let swapResult = await poolSvc.depositFromAndSwap({
-          tokenInFee = tokenInFee;
-          amountIn = amountInText;
-          zeroForOne = zeroForOne;
-          amountOutMinimum = amountOutMinText;
-          tokenOutFee = tokenOutFee;
-        } : DepositAndSwapArgs);
+        switch (depositResult) {
+          case (#ok(_)) {
+            log_debug("Step 2: Deposit credited to pool balance");
+            
+            // Step 3: Execute swap
+            let amountInText = Nat.toText(swapNetAmount);
+            let amountOutMinText = Nat.toText(minAmountOut);
+            
+            let swapResult = await poolSvc.swap({
+              amountIn = amountInText;
+              zeroForOne = zeroForOne;
+              amountOutMinimum = amountOutMinText;
+            } : SwapArgs);
         
         log_debug("Swap result received");
         switch (swapResult) {
@@ -1408,6 +1634,41 @@ shared persistent actor class Indexer () = this {
               };
             };
             
+            // Step 4: Withdraw tokens from pool internal balance to wallet
+            log_debug("Step 4: Withdrawing tokens from pool internal balance...");
+            let tokenOutCanister = switch (direction) {
+              case (#ICGToICP) canisterIds.icp;  // Withdrawing TICP
+              case (#ICPToICG) canisterIds.token;  // Withdrawing ICG
+            };
+            let tokenOutFee = switch (direction) {
+              case (#ICGToICP) icp_token_fee;
+              case (#ICPToICG) tokenInFee;
+            };
+            let withdrawAmount = switch (direction) {
+              case (#ICGToICP) icpAmount;  // TICP amount
+              case (#ICPToICG) icgAmount;  // ICG amount
+            };
+            
+            let withdrawResult = await poolSvc.withdraw({
+              fee = tokenOutFee;
+              token = Principal.toText(tokenOutCanister);
+              amount = withdrawAmount;
+            });
+            
+            switch (withdrawResult) {
+              case (#ok(_)) {
+                log_debug("Step 4: Successfully withdrew " # Nat.toText(withdrawAmount) # " tokens from pool");
+              };
+              case (#err(e)) {
+                let withdrawError = format_swap_error(e);
+                log_event(
+                  #Error({ message = "Step 4 withdraw failed: " # withdrawError }),
+                  ?("Withdraw amount: " # Nat.toText(withdrawAmount)),
+                  ?caller
+                );
+              };
+            };
+            
             var burnNote : Text =
               if (direction == #ICGToICP) {
                 if (burnNetAmount == 0) {
@@ -1426,7 +1687,7 @@ shared persistent actor class Indexer () = this {
               let tokenSvc : Token = actor (Principal.toText(canisterIds.token));
               let burnResult = await tokenSvc.burn({
                 from_subaccount = null;
-                amount = burnNetAmount;
+                amount = burnAmountGross;
                 memo = null;
                 created_at_time = null;
               });
@@ -1469,7 +1730,7 @@ shared persistent actor class Indexer () = this {
               ?(
                 "Manual swap "
                 # directionName
-                # " via ICPSwap depositFromAndSwap, TxID: "
+                # " via ICPSwap four-step, TxID: "
                 # Nat.toText(txIdOrAmount)
                 # ", "
                 # burnNote
@@ -1488,7 +1749,7 @@ shared persistent actor class Indexer () = this {
             let errorText = format_swap_error(e);
             log_error("Swap ERROR: " # errorText);
             log_event(
-              #SwapFailed({ error = errorText }),
+              #SwapFailed({ error = "Step 3 swap failed: " # errorText }),
               ?(
                 "Manual swap "
                 # directionName
@@ -1498,21 +1759,35 @@ shared persistent actor class Indexer () = this {
               ?caller
             );
             log_debug("=== swap [" # directionName # "] FAILED ===");
-            #err(errorText);
+            #err("Step 3 swap failed: " # errorText);
           };
         };
       };
       case (#err(e)) {
-        log_error("Approval ERROR: " # e);
+        let errorText = format_swap_error(e);
+        log_error("Deposit ERROR: " # errorText);
         log_event(
-          #SwapFailed({ error = "Approval failed: " # e }),
-          ?("Manual swap approval failed"),
+          #SwapFailed({ error = "Step 2 deposit failed: " # errorText }),
+          ?("Manual swap deposit failed"),
           ?caller
         );
-        log_debug("=== swap [" # directionName # "] FAILED (Approval) ===");
-        #err("Approval failed: " # e);
+        log_debug("=== swap [" # directionName # "] FAILED (Deposit) ===");
+        #err("Step 2 deposit failed: " # errorText);
       };
     };
+  };
+  case (#Err(err)) {
+    let errText = transfer_error_to_text(err);
+    log_error("Transfer ERROR: " # errText);
+    log_event(
+      #SwapFailed({ error = "Step 1 transfer failed: " # errText }),
+      ?("Manual swap transfer failed"),
+      ?caller
+    );
+    log_debug("=== swap [" # directionName # "] FAILED (Transfer) ===");
+    #err("Step 1 transfer failed: " # errText);
+  };
+};
   };
 
   // One indexing step

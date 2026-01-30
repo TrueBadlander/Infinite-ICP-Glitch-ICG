@@ -37,6 +37,13 @@ module {
     amount : Nat;
   };
 
+  // WithdrawArgs for withdrawing tokens from pool
+  public type WithdrawArgs = {
+    fee : Nat;
+    token : Text;
+    amount : Nat;
+  };
+
   // SwapPool Actor Interface - matches the Self type from the full interface
   public type SwapPool = actor {
     depositFromAndSwap : shared DepositAndSwapArgs -> async Result;
@@ -44,6 +51,7 @@ module {
     deposit : shared DepositArgs -> async Result;
     swap : shared SwapArgs -> async Result;
     quote : shared query SwapArgs -> async Result;
+    withdraw : shared WithdrawArgs -> async Result;
   };
 
 }
