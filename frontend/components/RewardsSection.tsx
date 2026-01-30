@@ -1,5 +1,5 @@
 import Image from "next/image";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useGlitch } from "react-powerglitch";
 import React from "react";
 
@@ -28,6 +28,8 @@ const loopSections = [
 ];
 
 export function RewardsSection() {
+  const [isSellBufferExpanded, setIsSellBufferExpanded] = useState(false);
+  
   const titleGlitch = useGlitch({
     slice: {
       count: 1,
@@ -211,6 +213,55 @@ export function RewardsSection() {
               </div>
             </article>
           ))}
+        </div>
+
+        {/* SELL BUFFER Rule - Floating Expandable Card */}
+        <div className="mt-12 mb-8 sm:mb-10 md:mb-12 px-4 sm:px-8">
+          <article 
+            className="relative p-6 sm:p-8 font-mono w-full cursor-pointer transition-all duration-300 mx-auto max-w-6xl"
+            style={{ 
+              background: 'rgba(0, 20, 20, 0.95)',
+              backdropFilter: 'blur(20px)',
+              border: '2px dashed rgba(0, 200, 150, 0.6)',
+              boxShadow: '0 10px 40px rgba(0, 200, 150, 0.3), 0 0 60px rgba(0, 200, 150, 0.2), inset 0 0 30px rgba(0, 200, 150, 0.08)',
+              transform: 'translateY(-20px)'
+            }}
+            onClick={() => setIsSellBufferExpanded(!isSellBufferExpanded)}
+          >
+            {/* Content */}
+            <div className="relative z-10">
+              {/* Collapsed state */}
+              {!isSellBufferExpanded && (
+                <>
+                  {/* Title */}
+                  <div className="flex items-center gap-2 mb-4">
+                    <span className="inline-block bg-[#00c896] rounded-full w-3 h-3 animate-pulse"></span>
+                    <span className="text-[#00c896] text-lg sm:text-xl md:text-2xl font-mono" style={{ letterSpacing: "0.1em" }}>
+                      SYSTEM.RULE :: SELL BUFFER
+                    </span>
+                    <span className="text-[#00c896]/50 text-sm ml-auto">[click]</span>
+                  </div>
+                  <p className="text-lg sm:text-xl text-white/90 font-mono text-left leading-relaxed">
+                    SELL swaps take 5% on top of your input. Hold X+5% $ICG or it fails: <span className="text-red-400">Insufficient balance</span>
+                  </p>
+                </>
+              )}
+
+              {/* Expanded state */}
+              {isSellBufferExpanded && (
+                <>
+                  {/* Title */}
+                  <div className="flex items-center gap-2 mb-4">
+                    <span className="inline-block bg-[#00c896] rounded-full w-3 h-3 animate-pulse"></span>
+                    <span className="text-[#00c896] text-lg sm:text-xl md:text-2xl font-mono" style={{ letterSpacing: "0.1em" }}>
+                      SYSTEM.RULE :: SELL needs +5% $ICG buffer (100→105)
+                    </span>
+                    <span className="text-[#00c896]/50 text-sm ml-auto">[i]</span>
+                  </div>
+                </>
+              )}
+            </div>
+          </article>
         </div>
       </div>
     </section>
