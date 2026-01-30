@@ -6,6 +6,11 @@
       "main": "src/backend/src/Token.mo",
       "args": "-v --incremental-gc"
     },
+    "zolo": {
+      "type": "motoko",
+      "main": "src/backend/src/Zolo.mo",
+      "args": "-v --incremental-gc"
+    },
     "indexer": {
       "type": "motoko",
       "main": "src/backend/src/Indexer.mo",
@@ -20,6 +25,16 @@
     "test_canister": {
       "type": "motoko",
       "main": "src/backend/src/Tester.mo",
+      "args": "-v --incremental-gc"
+    },
+    "icg": {
+      "type": "motoko",
+      "main": "src/backend/src/Token.mo",
+      "args": "-v --incremental-gc"
+    },
+    "zolo": {
+      "type": "motoko",
+      "main": "src/backend/src/Zolo.mo",
       "args": "-v --incremental-gc"
     }
   },

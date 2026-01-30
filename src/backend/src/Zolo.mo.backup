@@ -1,0 +1,193 @@
+import D "mo:base/Debug";
+import Principal "mo:base/Principal";
+import ICRC1 "mo:icrc1-mo/ICRC1";
+import ClassPlus "mo:class-plus";
+
+/// ZOLO Token - Simple ICRC-1 Standard Implementation
+/// No tax, no approvals (ICRC-2), no transaction history (ICRC-3), no batch transfers (ICRC-4)
+/// Pure ICRC-1 token with basic transfer functionality
+
+shared persistent actor class Zolo(
+  args: ?{
+    icrc1 : ?ICRC1.InitArgs;
+  }
+) = this {
+
+  D.print("Initializing ZOLO token (ICRC-1 only)");
+  
+  transient let owner = Principal.fromActor(this);
+  transient let _manager = ClassPlus.ClassPlusInitializationManager(owner, Principal.fromActor(this), true);
+
+  // Default configuration for ZOLO token
+  transient let default_icrc1_args : ICRC1.InitArgs = {
+    name = ?"ZOLO";
+    symbol = ?"ZOLO";
+    logo = ?"data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMSIgaGVpZ2h0PSIxIiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxyZWN0IHdpZHRoPSIxMDAlIiBoZWlnaHQ9IjEwMCUiIGZpbGw9IiM0QjAwODIiLz48L3N2Zz4=";
+    decimals = 8;
+    fee = ?#Fixed(10000);
+    minting_account = ?{
+      owner = owner;
+      subaccount = null;
+    };
+    max_supply = null;
+    min_burn_amount = ?10000;
+    max_memo = ?64;
+    advanced_settings = null;
+    metadata = null;
+    fee_collector = null;
+    transaction_window = null;
+    permitted_drift = null;
+    max_accounts = ?100000000;
+    settle_to_accounts = ?99999000;
+  };
+
+  // Parse initialization arguments
+  transient let icrc1_args : ICRC1.InitArgs = switch(args){
+    case(null) default_icrc1_args;
+    case(?args){
+      switch(args.icrc1){
+        case(null) default_icrc1_args;
+        case(?val){
+          {
+            val with minting_account = switch(val.minting_account){
+              case(?val) ?val;
+              case(null) {?{
+                owner = owner;
+                subaccount = null;
+              }};
+            };
+          };
+        };
+      };
+    };
+  };
+
+  // Initialize ICRC-1 migration state
+  let icrc1_migration_state = ICRC1.init(
+    ICRC1.initialState(), 
+    #v0_1_0(#id), 
+    ?icrc1_args, 
+    owner
+  );
+
+  // Extract state - this pattern match is safe since we just initialized with #v0_1_0(#id)
+  // The ICRC1.init call with #v0_1_0(#id) always returns #v0_1_0(#data(...))
+  let icrc1_state_current = switch (icrc1_migration_state) {
+    case (#v0_1_0(#data(state))) state;
+    case (#v0_1_0(#id)) D.trap("ICRC1 initialization returned #id instead of #data");
+    case (#v0_0_0(_)) D.trap("ICRC1 initialization returned unexpected v0_0_0 format");
+  };
+
+  transient var _icrc1 : ?ICRC1.ICRC1 = null;
+
+  private func _get_icrc1_state() : ICRC1.CurrentState {
+    return icrc1_state_current;
+  };
+
+  private func get_icrc1_environment() : ICRC1.Environment {
+    {
+      get_time = null;
+      get_fee = null;
+      add_ledger_transaction = null;
+    };
+  };
+
+  func icrc1() : ICRC1.ICRC1 {
+    switch(_icrc1){
+      case(null){
+        let initclass : ICRC1.ICRC1 = ICRC1.ICRC1(
+          ?icrc1_migration_state, 
+          Principal.fromActor(this), 
+          get_icrc1_environment()
+        );
+        _icrc1 := ?initclass;
+        initclass;
+      };
+      case(?val) val;
+    };
+  };
+
+  // ============================================================================
+  // === ICRC-1 Standard Interface ===
+  // ============================================================================
+
+  /// Returns the name of the token
+  public shared query func icrc1_name() : async Text {
+    icrc1().name();
+  };
+
+  /// Returns the symbol of the token
+  public shared query func icrc1_symbol() : async Text {
+    icrc1().symbol();
+  };
+
+  /// Returns the number of decimals the token uses
+  public shared query func icrc1_decimals() : async Nat8 {
+    icrc1().decimals();
+  };
+
+  /// Returns the fee charged for transfers
+  public shared query func icrc1_fee() : async ICRC1.Balance {
+    icrc1().fee();
+  };
+
+  /// Returns token metadata
+  public shared query func icrc1_metadata() : async [ICRC1.MetaDatum] {
+    icrc1().metadata()
+  };
+
+  /// Returns the total supply of tokens
+  public shared query func icrc1_total_supply() : async ICRC1.Balance {
+    icrc1().total_supply();
+  };
+
+  /// Returns the minting account (if any)
+  public shared query func icrc1_minting_account() : async ?ICRC1.Account {
+    ?icrc1().minting_account();
+  };
+
+  /// Returns the balance of the specified account
+  public shared query func icrc1_balance_of(args : ICRC1.Account) : async ICRC1.Balance {
+    icrc1().balance_of(args);
+  };
+
+  /// Returns the list of standards this token supports
+  public shared query func icrc1_supported_standards() : async [ICRC1.SupportedStandard] {
+    icrc1().supported_standards();
+  };
+
+  /// Transfer tokens from the caller's account to another account
+  public shared ({ caller }) func icrc1_transfer(args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
+    switch(await* icrc1().transfer_tokens(caller, args, false, null)){
+      case(#trappable(val)) val;
+      case(#awaited(val)) val;
+      case(#err(#trappable(err))) D.trap(err);
+      case(#err(#awaited(err))) D.trap(err);
+    };
+  };
+
+  // ============================================================================
+  // === Admin Functions ===
+  // ============================================================================
+
+  /// Mint new tokens (only callable by minting account)
+  public shared ({ caller }) func mint(args : ICRC1.Mint) : async ICRC1.TransferResult {
+    switch(await* icrc1().mint_tokens(caller, args)){
+      case(#trappable(val)) val;
+      case(#awaited(val)) val;
+      case(#err(#trappable(err))) D.trap(err);
+      case(#err(#awaited(err))) D.trap(err);
+    };
+  };
+
+  /// Burn tokens from caller's account
+  public shared ({ caller }) func burn(args : ICRC1.BurnArgs) : async ICRC1.TransferResult {
+    switch(await* icrc1().burn_tokens(caller, args, false)){
+      case(#trappable(val)) val;
+      case(#awaited(val)) val;
+      case(#err(#trappable(err))) D.trap(err);
+      case(#err(#awaited(err))) D.trap(err);
+    };
+  };
+
+};
