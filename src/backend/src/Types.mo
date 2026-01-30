@@ -85,6 +85,14 @@ module Types {
     get_transactions : shared { start : Nat; length : Nat } -> async GetTransactionsResponse;
     icrc4_balance_of_batch : shared { accounts : [Account] } -> async [Nat];
     icrc1_balance_of : shared Account -> async Nat;  // Changed from shared query to shared
+    icrc1_transfer : shared (args : {
+      from_subaccount : ?Blob;
+      to : Account;
+      amount : Nat;
+      fee : ?Nat;
+      memo : ?Blob;
+      created_at_time : ?Nat64;
+    }) -> async TransferResult;
     icrc4_transfer_batch : shared ICRC4.TransferBatchArgs -> async ICRC4.TransferBatchResults;
     icrc1_fee : shared () -> async Nat;  // Changed from shared query to shared
     burn : shared BurnArgs -> async TransferResult;
