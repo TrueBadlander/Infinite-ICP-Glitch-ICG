@@ -72,18 +72,10 @@ echo "   Initial Recipient: $INITIAL_RECIPIENT"
 echo "   Initial Mint Amount: 1,000,000 tCG tokens"
 echo ""
 
-# Check cycles balance (if using wallet proxy)
-WALLET_ID=$(dfx identity get-wallet --network ic 2>/dev/null || echo "")
-if [ -n "$WALLET_ID" ]; then
-    echo "Wallet detected: $WALLET_ID"
-    WALLET_BALANCE=$(dfx wallet --network ic balance 2>/dev/null || echo "Unable to check")
-    echo "   Wallet balance: $WALLET_BALANCE"
-    echo "WARNING: Ensure wallet has sufficient cycles (recommended: 80T+ cycles)"
-else
-    echo "WARNING: No wallet proxy detected. Using identity directly."
-    echo "   Make sure you have cycles on your identity:"
-    echo "   dfx cycles convert --amount=0.5 --network ic"
-fi
+# Cycles warning (wallet checks removed to prevent hanging)
+echo "WARNING: Mainnet deployment requires cycles!"
+echo "   Recommended: 80T+ cycles (20T for archives × 4)"
+echo "   Make sure you have cycles available via wallet or identity"
 echo ""
 
 # Check if canister already exists
