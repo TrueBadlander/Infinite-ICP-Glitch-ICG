@@ -501,8 +501,9 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   /// 
   /// FLOW:
   /// 1. Bot Detection: Blocks all canister callers that are not registered DEXes
-  /// 2. Tax Logic: Apply 5% tax to regular users (NOT to registered DEXes)
-  /// 3. Dual Transfer: Send full amount to recipient, tax amount to treasury
+  /// 2. BUY Tax: DEXes send 95% to user, 5% to treasury (deducted from transfer)
+  /// 3. SELL Tax: Users pay 105% (100% to pool + 5% additional to treasury)
+  /// 4. Tax Exemption: Indexer account transfers skip tax (internal operations)
   /// 
   /// SECURITY:
   /// - Only registered DEXes can perform canister-to-canister transfers
@@ -510,8 +511,9 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   /// - Bots/unregistered canisters are blocked immediately
   /// 
   /// TAX LOGIC:
-  /// - Regular users + Treasury set → Apply 5% ADDITIONAL tax
-  /// - Registered DEXes (pool/indexer) → NO tax (infrastructure operates tax-free)
+  /// - BUY (DEX → User): User receives 95%, treasury gets 5% (deducted)
+  /// - SELL (User → DEX): User pays 105% (100% + 5% additional)
+  /// - Indexer account: Tax exempt for internal operations
   /// - Treasury not set → NO tax for anyone
   /// 
   /// @param args Transfer arguments (to, amount, memo, etc.)
@@ -519,36 +521,109 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   /// @return Transfer result with transaction index
   public shared ({ caller }) func icrc1_transfer(args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
       // STEP 1: Bot Blocking - Block canister callers that are not registered DEXes
-      // This includes indexer and pool canisters if they're not in the DEX registry
-      // Regular users (non-canisters) pass through this check
-      // Can be temporarily disabled via admin_set_bot_blocking(false) for pool creation
       if (bot_blocking_enabled and is_canister_principal(caller) and not is_registered_dex(caller)) {
         D.trap("Canister transfers not permitted - caller must be a registered DEX");
       };
 
-      // STEP 2: Tax Logic for User Transfers (NOT for registered DEXes)
-      // Tax is applied to regular users, NOT to pool/indexer infrastructure
-      // Registered DEXes (pool, indexer) operate tax-free for internal operations
-      if (not is_registered_dex(caller) and treasury_account != null) {
-        // Regular user transfer with tax enabled
-        // Tax is ADDITIONAL: user pays amount + 5% tax
-        // Recipient receives FULL amount
+      // STEP 2: BUY-SIDE TAX - When registered DEX transfers (pool → user)
+      if (is_registered_dex(caller) and treasury_account != null) {
+        // Check if this transfer should skip tax (indexer account involved)
+        if (should_skip_tax_for_dex_transfer(args, caller)) {
+          return await plain_transfer(caller, args);
+        };
         
-        // Calculate tax and fees
-        // Tax is ADDITIONAL (not deducted from transfer amount)
-        // To transfer X tokens to pool: you need X + tax + 2*fees in balance
-        // Pool receives EXACTLY X tokens (the full args.amount)
+        // Check if recipient is also a DEX or the caller itself (internal operations)
+        // Only tax when transferring to actual user accounts, not DEX-to-DEX transfers
+        if (is_registered_dex(args.to.owner) or args.to.owner == caller) {
+          return await plain_transfer(caller, args);
+        };
+        
+        // Get transfer fee
         let transfer_fee = icrc1().fee();
         
-        // Calculate 5% tax on the transfer amount
-        let tax_amount = calculate_tax(args.amount);
+        // Calculate tax (5% of gross) - deducted from transfer amount
+        let tax_gross = calculate_tax(args.amount);
         
-        // Calculate total balance needed
-        let total_fees = 2 * transfer_fee; // Two transfers: to recipient + to treasury
+        // Calculate tax_net to determine if we'll actually collect tax
+        let tax_net = if (tax_gross > transfer_fee) {
+          tax_gross - transfer_fee;
+        } else {
+          0;
+        };
+        
+        // User gets 95% of the amount (if tax is collected)
+        let user_gross = if (tax_net > 0) {
+          args.amount - tax_gross;
+        } else {
+          args.amount; // Don't deduct tax if we're not collecting it
+        };
+        
+        let user_net = if (user_gross > transfer_fee) {
+          user_gross - transfer_fee;
+        } else {
+          0;
+        };
+        
+        // Check minimum amount requirement
+        if (user_net == 0 and tax_net == 0) {
+          D.trap("Transfer amount too small - both user and tax transfers would be zero");
+        };
+        
+        // Get treasury account
+        let treasury = switch(treasury_account){
+          case(?acc) acc;
+          case(null) D.trap("Treasury not set");
+        };
+        
+        // Transfer to user (95% after deduction)
+        let user_transfer_args : ICRC1.TransferArgs = {
+          to = args.to;
+          amount = user_net;
+          fee = null;
+          memo = args.memo;
+          from_subaccount = args.from_subaccount;
+          created_at_time = args.created_at_time;
+        };
+        
+        // Execute user transfer
+        let user_result = switch(await* icrc1().transfer_tokens(caller, user_transfer_args, false, null)){
+          case(#trappable(val)) val;
+          case(#awaited(val)) val;
+          case(#err(#trappable(err))) D.trap(err);
+          case(#err(#awaited(err))) D.trap(err);
+        };
+        
+        // Execute tax transfer if tax_net > 0
+        if (tax_net > 0) {
+          let tax_transfer_args : ICRC1.TransferArgs = {
+            to = treasury;
+            amount = tax_net;
+            fee = null;
+            memo = args.memo;
+            from_subaccount = args.from_subaccount;
+            created_at_time = args.created_at_time;
+          };
+          
+          return switch(await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)){
+            case(#trappable(index)) index;
+            case(#awaited(index)) index;
+            case(#err(#trappable(err))) D.trap(err);
+            case(#err(#awaited(err))) D.trap(err);
+          };
+        } else {
+          // Return the user transfer result when no tax transfer is needed
+          return user_result;
+        };
+      } 
+      // STEP 3: SELL-SIDE TAX - When user transfers (user → pool)
+      else if (not is_registered_dex(caller) and treasury_account != null) {
+        // User pays ADDITIONAL 5% tax on top of transfer amount
+        let transfer_fee = icrc1().fee();
+        let tax_amount = calculate_tax(args.amount);
+        let total_fees = 2 * transfer_fee;
         let total_balance_needed = args.amount + tax_amount + total_fees;
 
-        // STEP 2c: Validation
-        // Verify caller has sufficient balance for: transfer amount + tax + 2 fees
+        // Verify caller has sufficient balance
         let caller_account = {
           owner = caller;
           subaccount = args.from_subaccount;
@@ -559,26 +634,21 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           D.trap("Insufficient balance. Need " # Nat.toText(total_balance_needed) # " but have " # Nat.toText(caller_balance));
         };
         
-        // Get treasury account (must be set at this point)
         let treasury = switch(treasury_account){
           case(?acc) acc;
           case(null) D.trap("Treasury not set");
         };
         
-        // STEP 2d: Execute dual transfers
-        // Tax is ADDITIONAL - recipient gets FULL args.amount
-        // Pool receives EXACTLY the amount specified in args.amount (matching amountIn)
-        // Tax is paid separately from caller's balance to treasury
+        // Transfer full amount to recipient
         let recipient_transfer_args : ICRC1.TransferArgs = {
           to = args.to;
-          amount = args.amount; // Recipient gets FULL amount
+          amount = args.amount;
           fee = null;
           memo = args.memo;
           from_subaccount = args.from_subaccount;
           created_at_time = args.created_at_time;
         };
 
-        // Transfer 1: User → Recipient (FULL amount)
         let recipient_result = switch(await* icrc1().transfer_tokens(caller, recipient_transfer_args, false, null)){
           case(#trappable(val)) val;
           case(#awaited(val)) val;
@@ -586,10 +656,10 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case(#err(#awaited(err))) D.trap(err);
         };
 
-        // Transfer 2: User → Treasury (5% tax, paid separately)
+        // Transfer tax to treasury
         let tax_transfer_args : ICRC1.TransferArgs = {
           to = treasury;
-          amount = tax_amount; // 5% tax
+          amount = tax_amount;
           fee = null;
           memo = args.memo;
           from_subaccount = args.from_subaccount;
@@ -602,14 +672,9 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case(#err(#trappable(err))) D.trap(err);
           case(#err(#awaited(err))) D.trap(err);
         };
-        
       } 
       else {
-        // STEP 3: Fallback - Normal transfer (no tax)
-        // Applies when:
-        // - Caller is a registered DEX (pool/indexer infrastructure), OR
-        // - Treasury is not set
-        // Registered DEXes operate without tax for internal operations
+        // STEP 4: No tax - Treasury not set or other conditions
         return await plain_transfer(caller, args);
       };
   };
