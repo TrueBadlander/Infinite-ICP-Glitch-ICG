@@ -11,6 +11,7 @@ import Nat64 "mo:base/Nat64";
 import Nat8 "mo:base/Nat8";
 import Iter "mo:base/Iter";
 import D "mo:base/Debug";
+import Error "mo:base/Error";
 import ICRC4 "mo:icrc4-mo/ICRC4";
 import Timer "mo:base/Timer";
 import Result "mo:base/Result";
@@ -645,8 +646,17 @@ shared persistent actor class Indexer () = this {
 
   // Internal callback for distribution timer (bypasses caller check)
   private func distribution_timer_callback() : async () {
-    // Call internal distribution function
-    ignore await distribute_rewards_internal();
+    // Call internal distribution function with error handling
+    try {
+      ignore await distribute_rewards_internal();
+    } catch (e) {
+      // Log error and continue - don't let callback trap
+      log_event(
+        #Error({ message = "Distribution timer callback failed: " # Error.message(e) }),
+        ?("Error details logged"),
+        null
+      );
+    };
   };
 
   // === Swap Timer (backward compatibility wrappers) ===
