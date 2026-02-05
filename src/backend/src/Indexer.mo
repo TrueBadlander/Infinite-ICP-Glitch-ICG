@@ -134,7 +134,7 @@ shared persistent actor class Indexer () = this {
   //   * Firing transfers in parallel dramatically reduces total distribution time
   //   * Example: 9 users distributed in 0.49s vs 3.71s (7.6x speedup)
   stable var distribution_batch_size : Nat = 50; // Number of transfers per batch (for parallel execution)
-  stable var parallel_transfer_limit : Nat = 50; // Max parallel transfers per batch (ICP ledger limit ~50)
+  stable var parallel_transfer_limit : Nat = 20; // Max parallel transfers per batch (optimized for timer callbacks)
   stable var min_reward_threshold : Nat = 10_000; // Minimum reward amount (dust threshold)
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_round : Nat = 0; // Track distribution rounds
@@ -1945,12 +1945,23 @@ shared persistent actor class Indexer () = this {
       };
     };
 
+    // Sort by reward amount in descending order
+    let allAccounts = Buffer.toArray(tmp);
+    let sortedAccounts = Array.sort<{ account : Account; balance : Nat; reward : Nat }>(
+      allAccounts,
+      func(a, b) : { #less; #equal; #greater } {
+        if (a.reward > b.reward) { #less }
+        else if (a.reward < b.reward) { #greater }
+        else { #equal }
+      }
+    );
+
     // Paginate results
     let endExclusive = Nat.min(total, offset + limit);
     let out = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(endExclusive - offset);
     var i : Nat = offset;
     while (i < endExclusive) {
-      out.add(tmp.get(i));
+      out.add(sortedAccounts[i]);
       i += 1;
     };
 
@@ -2424,19 +2435,19 @@ shared persistent actor class Indexer () = this {
       );
     };
     
-    // Sort recipients by reward amount (descending) and get top 20
+    // Sort recipients by reward amount (descending) and get top 10
     let allRecipients = Buffer.toArray(recipientRewards);
     let sortedRecipients = Array.sort<(Account, Nat)>(
       allRecipients,
       func(a : (Account, Nat), b : (Account, Nat)) : { #less; #equal; #greater } {
-        if (a.1 > b.1) { #greater }
-        else if (a.1 < b.1) { #less }
+        if (a.1 > b.1) { #less }
+        else if (a.1 < b.1) { #greater }
         else { #equal }
       }
     );
     
-    // Take top 20 (or all if less than 20)
-    let topCount = if (sortedRecipients.size() > 20) { 20 } else { sortedRecipients.size() };
+    // Take top 10 (or all if less than 10)
+    let topCount = if (sortedRecipients.size() > 10) { 10 } else { sortedRecipients.size() };
     let topRecipients = Array.tabulate<(Account, Nat)>(topCount, func(i) {
       sortedRecipients[i]
     });
@@ -2522,6 +2533,46 @@ shared persistent actor class Indexer () = this {
       added += 1;
     };
     Buffer.toArray(result);
+  };
+  
+  // Get distribution timer information for countdown
+  public query func get_distribution_timer_info() : async {
+    nextDistributionTime : Int;
+    secondsRemaining : Nat;
+    distributionIntervalMinutes : Nat;
+    isTimerRunning : Bool;
+    lastDistributionTime : Int;
+  } {
+    let now = Time.now();
+    let intervalNanos = Int.abs(distribution_interval_minutes * 60 * 1_000_000_000);
+    
+    // Calculate next distribution time
+    let nextDistTime = if (last_distribution_timestamp > 0) {
+      // If next distribution time is in the past, add intervals until we're in the future
+      var calculatedNext = last_distribution_timestamp + intervalNanos;
+      while (calculatedNext <= now) {
+        calculatedNext += intervalNanos;
+      };
+      calculatedNext
+    } else {
+      now // If never distributed, next is now
+    };
+    
+    // Calculate seconds remaining (always positive or 0)
+    let nanosRemaining = if (nextDistTime > now) {
+      Int.abs(nextDistTime - now)
+    } else {
+      0
+    };
+    let secondsRemaining = nanosRemaining / 1_000_000_000;
+    
+    {
+      nextDistributionTime = nextDistTime;
+      secondsRemaining = secondsRemaining;
+      distributionIntervalMinutes = distribution_interval_minutes;
+      isTimerRunning = distribution_timer_running;
+      lastDistributionTime = last_distribution_timestamp;
+    };
   };
   
   // === Event Log Query Functions ===
