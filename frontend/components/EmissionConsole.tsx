@@ -4,11 +4,12 @@ import Image from "next/image";
 import { useEffect, useState, useRef } from "react";
 import { useGlitch } from "react-powerglitch";
 import { TopRecipientsCarousel } from "./TopRecipientsCarousel";
+import { getDistributionTimerInfo, getTotalBurnedICG } from "@/lib/canister";
 
 const bootLogs = [
   "canister_status($ICG) = OK",
   "neuron_locked = false | cycle_timer = LIVE",
-  "auto_distribute($ICP) :: ACTIVE [05:00]",
+  "auto_distribute($ICP) :: ACTIVE [03:00]",
 ];
 
 const navButtons = [
@@ -31,19 +32,10 @@ type EmissionConsoleProps = {
   onShakeTrigger?: (shouldShake: boolean) => void;
 };
 
-// Calculate time until next 10-second emission cycle (for testing)
-const getEmissionCountdown = () => {
-  const now = new Date();
-  const seconds = now.getSeconds();
-
-  // Calculate seconds until next 10-second mark (0, 10, 20, 30, 40, 50)
-  const currentCycleSeconds = seconds % 10;
-  // If we're exactly at a 10-second mark (currentCycleSeconds === 0), show 00:00
-  // Otherwise, show time until next mark
-  const secondsUntilNext = currentCycleSeconds === 0 ? 0 : 10 - currentCycleSeconds;
-
-  const mins = 0; // Always 0 for 10-second cycle
-  const secs = secondsUntilNext;
+// Convert seconds to MM:SS format
+const secondsToTimeFormat = (totalSeconds: number) => {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
 
   return {
     minutes: mins.toString().padStart(2, "0"),
@@ -55,6 +47,7 @@ export function EmissionConsole({ countdownItems, onCountdownZero, onShakeTrigge
   const [emissionTime, setEmissionTime] = useState(() => ({ minutes: "00", seconds: "00" }));
   const [mounted, setMounted] = useState(false);
   const [isCountdownZero, setIsCountdownZero] = useState(false);
+  const [totalBurned, setTotalBurned] = useState<number>(0);
   const prevWasZeroRef = useRef(false);
   const glitch = useGlitch({
     slice: {
@@ -70,42 +63,140 @@ export function EmissionConsole({ countdownItems, onCountdownZero, onShakeTrigge
 
   useEffect(() => {
     setMounted(true);
-    const initialTime = getEmissionCountdown();
-    setEmissionTime(initialTime);
-    const initialIsZero = initialTime.minutes === "00" && initialTime.seconds === "00";
-    prevWasZeroRef.current = initialIsZero;
-    
-    const interval = setInterval(() => {
-      const newTime = getEmissionCountdown();
-      setEmissionTime(newTime);
+    let interval: NodeJS.Timeout;
+    let updateInterval: NodeJS.Timeout;
 
-      // Check if countdown reached zero
-      const isZero = newTime.minutes === "00" && newTime.seconds === "00";
-      
-      // Detect transition from non-zero to zero (edge detection)
-      if (isZero && !prevWasZeroRef.current) {
-        // Countdown just hit zero - trigger glitch animation
-        if (onShakeTrigger) {
-          onShakeTrigger(true);
-          // Reset glitch trigger after animation duration (2 seconds)
-          setTimeout(() => {
-            if (onShakeTrigger) {
-              onShakeTrigger(false);
-            }
-          }, 2000);
+    // Fetch timer info from backend
+    const fetchTimerInfo = async () => {
+      try {
+        console.log("[EmissionConsole] Fetching distribution timer info...");
+        const timerInfo = await getDistributionTimerInfo();
+        console.log("[EmissionConsole] Distribution timer info received:", {
+          secondsRemaining: timerInfo.secondsRemaining,
+          nextDistribution: timerInfo.nextDistributionTime,
+          intervalMinutes: timerInfo.distributionIntervalMinutes,
+          isRunning: timerInfo.isTimerRunning
+        });
+        
+        // Update time based on seconds remaining
+        const timeParts = secondsToTimeFormat(timerInfo.secondsRemaining);
+        console.log("[EmissionConsole] Setting emission time to:", timeParts);
+        setEmissionTime(timeParts);
+
+        // Check if countdown reached zero
+        const isZero = timerInfo.secondsRemaining === 0;
+        
+        // Detect transition from non-zero to zero (edge detection)
+        if (isZero && !prevWasZeroRef.current) {
+          // Countdown just hit zero - trigger glitch animation
+          if (onShakeTrigger) {
+            onShakeTrigger(true);
+            // Reset glitch trigger after animation duration (10 seconds)
+            setTimeout(() => {
+              if (onShakeTrigger) {
+                onShakeTrigger(false);
+              }
+            }, 10000);
+          }
         }
-      }
-      
-      setIsCountdownZero(isZero);
-      prevWasZeroRef.current = isZero;
+        
+        setIsCountdownZero(isZero);
+        prevWasZeroRef.current = isZero;
+        
+        // If countdown hit zero, reset it after 10 seconds
+        if (isZero && !prevWasZeroRef.current) {
+          setTimeout(() => {
+            setIsCountdownZero(false);
+            prevWasZeroRef.current = false;
+          }, 10000);
+        }
 
-      // Notify parent component
-      if (onCountdownZero) {
-        onCountdownZero(isZero);
+        // Notify parent component
+        if (onCountdownZero) {
+          onCountdownZero(isZero);
+        }
+      } catch (error) {
+        console.error("Error fetching distribution timer info:", error);
       }
+    };
+
+    // Initial fetch
+    fetchTimerInfo();
+
+    // Update countdown every second (client-side countdown between fetches)
+    interval = setInterval(() => {
+      setEmissionTime((prevTime) => {
+        const totalSeconds = parseInt(prevTime.minutes) * 60 + parseInt(prevTime.seconds);
+        if (totalSeconds <= 0) {
+          // Countdown reached zero - trigger callbacks
+          const wasNotZero = !prevWasZeroRef.current;
+          if (wasNotZero) {
+            console.log("[EmissionConsole] Client-side countdown hit zero!");
+            
+            // Trigger shake animation
+            if (onShakeTrigger) {
+              onShakeTrigger(true);
+              setTimeout(() => {
+                if (onShakeTrigger) {
+                  onShakeTrigger(false);
+                }
+              }, 10000);
+            }
+            
+            // Update state to trigger shake
+            setIsCountdownZero(true);
+            prevWasZeroRef.current = true;
+            
+            // Reset shake after 10 seconds
+            setTimeout(() => {
+              setIsCountdownZero(false);
+              prevWasZeroRef.current = false;
+            }, 10000);
+            
+            // Notify parent
+            if (onCountdownZero) {
+              onCountdownZero(true);
+            }
+          }
+          return { minutes: "00", seconds: "00" };
+        }
+        return secondsToTimeFormat(totalSeconds - 1);
+      });
     }, 1000);
-    return () => clearInterval(interval);
+
+    // Refresh from backend every 10 seconds to stay in sync
+    updateInterval = setInterval(() => {
+      fetchTimerInfo();
+    }, 10000);
+
+    return () => {
+      clearInterval(interval);
+      clearInterval(updateInterval);
+    };
   }, [onCountdownZero, onShakeTrigger]);
+
+  // Fetch total burned ICG
+  useEffect(() => {
+    const fetchBurnedAmount = async () => {
+      try {
+        console.log("[EmissionConsole] Fetching total burned ICG...");
+        const burned = await getTotalBurnedICG();
+        console.log("[EmissionConsole] Total burned ICG:", burned);
+        setTotalBurned(burned);
+      } catch (error) {
+        console.error("Error fetching total burned ICG:", error);
+      }
+    };
+
+    // Initial fetch
+    fetchBurnedAmount();
+
+    // Update every 60 seconds
+    const burnedInterval = setInterval(fetchBurnedAmount, 60000);
+
+    return () => clearInterval(burnedInterval);
+  }, []);
+
   return (
     <section className="w-full text-white">
       <div className="relative overflow-hidden rounded-[24px] sm:rounded-[28px] md:rounded-[32px] lg:rounded-[36px] bg-black/80 px-4 py-4 sm:px-6 sm:py-6 md:px-8 md:py-8 text-left shadow-[0_20px_60px_rgba(0,0,0,0.85)] sm:shadow-[0_30px_100px_rgba(0,0,0,0.85)] lg:shadow-[0_40px_140px_rgba(0,0,0,0.85)]">
@@ -368,7 +459,10 @@ export function EmissionConsole({ countdownItems, onCountdownZero, onShakeTrigge
                     letterSpacing: '0.2em'
                   }}
                 >
-                  100,000,000
+                  {totalBurned.toLocaleString('en-US', { 
+                    minimumFractionDigits: 0,
+                    maximumFractionDigits: 0 
+                  })}
                 </p>
               </div>
               {/* Left border */}

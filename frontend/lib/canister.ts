@@ -40,10 +40,55 @@ export const idlFactory = ({ IDL }: any) => {
     'topRecipients' : IDL.Vec(IDL.Tuple(Account, IDL.Nat)),
   });
 
+  const DistributionTimerInfo = IDL.Record({
+    'nextDistributionTime' : IDL.Int,
+    'secondsRemaining' : IDL.Nat,
+    'distributionIntervalMinutes' : IDL.Nat,
+    'isTimerRunning' : IDL.Bool,
+    'lastDistributionTime' : IDL.Int,
+  });
+
+  const IndexerStatus = IDL.Record({
+    'token' : IDL.Opt(IDL.Principal),
+    'lastIndex' : IDL.Opt(IDL.Nat),
+    'accounts' : IDL.Nat,
+    'updatedAtNanos' : IDL.Int,
+    'dexCanister' : IDL.Opt(IDL.Principal),
+    'poolCanister' : IDL.Opt(IDL.Principal),
+    'icpCanister' : IDL.Opt(IDL.Principal),
+    'swapThreshold' : IDL.Nat,
+    'swapIntervalMinutes' : IDL.Nat,
+    'icgTokenFee' : IDL.Nat,
+    'icpTokenFee' : IDL.Nat,
+    'swapZeroForOne' : IDL.Bool,
+    'swapBurnRatePercent' : IDL.Nat,
+    'totalIcgBurnedForSwaps' : IDL.Nat,
+    'balanceSyncTimerRunning' : IDL.Bool,
+    'balanceSyncIntervalMinutes' : IDL.Nat,
+    'distributionTimerRunning' : IDL.Bool,
+    'distributionIntervalMinutes' : IDL.Nat,
+    'swapTimerRunning' : IDL.Bool,
+    'distributionBatchSize' : IDL.Nat,
+    'parallelTransferLimit' : IDL.Nat,
+    'minRewardThreshold' : IDL.Nat,
+    'lastDistributionTimestamp' : IDL.Int,
+    'distributionRound' : IDL.Nat,
+  });
+
   return IDL.Service({
     'get_recent_snapshots' : IDL.Func(
       [IDL.Nat],
       [IDL.Vec(DistributionSnapshot)],
+      ['query'],
+    ),
+    'get_distribution_timer_info' : IDL.Func(
+      [],
+      [DistributionTimerInfo],
+      ['query'],
+    ),
+    'status' : IDL.Func(
+      [],
+      [IndexerStatus],
       ['query'],
     ),
   });
@@ -72,6 +117,14 @@ export type TopRecipient = {
   amount: number; // Amount in ICP (converted from e8s)
 };
 
+export type DistributionTimerInfo = {
+  nextDistributionTime: Date;
+  secondsRemaining: number;
+  distributionIntervalMinutes: number;
+  isTimerRunning: boolean;
+  lastDistributionTime: Date;
+};
+
 type DistributionSnapshotData = {
   availableICP: bigint;
   distributedICP: bigint;
@@ -87,10 +140,11 @@ type DistributionSnapshotData = {
 };
 
 // Fetch recent snapshots and extract top recipients
-export async function getRecentSnapshots(count: number = 5): Promise<TopRecipient[]> {
+// Always fetches only the most recent snapshot
+export async function getRecentSnapshots(): Promise<TopRecipient[]> {
   try {
     const actor = await createCanisterActor();
-    const snapshots = await (actor as any).get_recent_snapshots(count) as DistributionSnapshotData[];
+    const snapshots = await (actor as any).get_recent_snapshots(1) as DistributionSnapshotData[];
     
     // Debug: Log the raw data structure
     console.log('Raw snapshots data:', JSON.stringify(snapshots, (key, value) => {
@@ -114,12 +168,21 @@ export async function getRecentSnapshots(count: number = 5): Promise<TopRecipien
     const mostRecentSnapshot = snapshots[0];
     const topRecipients: TopRecipient[] = [];
     
-    mostRecentSnapshot.topRecipients.forEach((recipient) => {
+    console.log('[getRecentSnapshots] Processing topRecipients:', mostRecentSnapshot.topRecipients.length, 'recipients');
+    
+    mostRecentSnapshot.topRecipients.forEach((recipient, index) => {
       try {
         const [account, amount] = recipient;
         const principalText = typeof account.owner === 'string' 
           ? account.owner 
           : account.owner.toText();
+        
+        console.log(`[getRecentSnapshots] Recipient ${index}:`, {
+          principal: principalText.slice(0, 10) + '...',
+          amountRaw: amount.toString(),
+          amountNumber: Number(amount),
+          amountICP: Number(amount) / 1e8
+        });
         
         topRecipients.push({
           principal: principalText,
@@ -130,14 +193,59 @@ export async function getRecentSnapshots(count: number = 5): Promise<TopRecipien
       }
     });
     
-    // Sort by amount (descending) - they should already be sorted, but just in case
-    topRecipients.sort((a, b) => b.amount - a.amount);
+    // Don't re-sort - backend already returns them in the correct order
+    // The backend sorts by actual distribution priority, not just amount
     
     console.log('Final top recipients from most recent snapshot:', topRecipients);
     
     return topRecipients;
   } catch (error) {
     console.error('Error fetching recent snapshots:', error);
+    throw error;
+  }
+}
+
+// Fetch distribution timer info
+export async function getDistributionTimerInfo(): Promise<DistributionTimerInfo> {
+  try {
+    const actor = await createCanisterActor();
+    const timerInfo = await (actor as any).get_distribution_timer_info() as {
+      nextDistributionTime: bigint;
+      secondsRemaining: bigint;
+      distributionIntervalMinutes: bigint;
+      isTimerRunning: boolean;
+      lastDistributionTime: bigint;
+    };
+    
+    // Convert nanoseconds to milliseconds for JavaScript Date
+    const nextDistributionTime = new Date(Number(timerInfo.nextDistributionTime) / 1_000_000);
+    const lastDistributionTime = new Date(Number(timerInfo.lastDistributionTime) / 1_000_000);
+    
+    return {
+      nextDistributionTime,
+      secondsRemaining: Number(timerInfo.secondsRemaining),
+      distributionIntervalMinutes: Number(timerInfo.distributionIntervalMinutes),
+      isTimerRunning: timerInfo.isTimerRunning,
+      lastDistributionTime,
+    };
+  } catch (error) {
+    console.error('Error fetching distribution timer info:', error);
+    throw error;
+  }
+}
+
+// Fetch total burned ICG amount
+export async function getTotalBurnedICG(): Promise<number> {
+  try {
+    const actor = await createCanisterActor();
+    const status = await (actor as any).status() as {
+      totalIcgBurnedForSwaps: bigint;
+    };
+    
+    // Convert from e8s to ICG (8 decimals)
+    return Number(status.totalIcgBurnedForSwaps) / 100_000_000;
+  } catch (error) {
+    console.error('Error fetching total burned ICG:', error);
     throw error;
   }
 }

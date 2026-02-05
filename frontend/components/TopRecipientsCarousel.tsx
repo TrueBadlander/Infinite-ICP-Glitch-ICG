@@ -16,6 +16,10 @@ const formatICP = (amount: number): string => {
   if (amount >= 1000) {
     return `${(amount / 1000).toFixed(2)}K ICP`;
   }
+  // Show 4 decimal places for small amounts to differentiate recipients
+  if (amount < 1) {
+    return `${amount.toFixed(4)} ICP`;
+  }
   return `${amount.toFixed(2)} ICP`;
 };
 
@@ -34,7 +38,7 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
       try {
         setLoading(true);
         setError(null);
-        const data = await getRecentSnapshots(1); // Get top recipients from most recent snapshot only
+        const data = await getRecentSnapshots(); // Get top recipients from most recent snapshot only
         setRecipients(data.slice(0, 5)); // Show top 5 recipients
       } catch (err) {
         console.error("Failed to fetch recipients:", err);
@@ -52,6 +56,28 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
     const interval = setInterval(fetchRecipients, 30000);
     return () => clearInterval(interval);
   }, []);
+
+  // Trigger refresh when countdown hits zero
+  useEffect(() => {
+    if (isCountdownZero) {
+      console.log("[TopRecipientsCarousel] Countdown hit zero - refreshing recipients");
+      async function fetchRecipients() {
+        try {
+          setLoading(true);
+          setError(null);
+          const data = await getRecentSnapshots();
+          setRecipients(data.slice(0, 5));
+        } catch (err) {
+          console.error("Failed to fetch recipients:", err);
+          setError("Failed to load recipients");
+          setRecipients([]);
+        } finally {
+          setLoading(false);
+        }
+      }
+      fetchRecipients();
+    }
+  }, [isCountdownZero]);
 
   // If loading or error, show placeholder messages
   if (loading && recipients.length === 0) {
