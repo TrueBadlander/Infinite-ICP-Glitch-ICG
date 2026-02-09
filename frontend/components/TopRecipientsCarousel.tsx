@@ -117,8 +117,15 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
   };
 
   // For large screens: show static top 5, clickable
-  // For smaller screens: show scrolling carousel
-  const carouselItems = [...recipients, ...recipients, ...recipients];
+  // For smaller screens: show scrolling carousel (repeat 6 times for smooth infinite scroll)
+  const carouselItems = [
+    ...recipients, 
+    ...recipients, 
+    ...recipients,
+    ...recipients,
+    ...recipients,
+    ...recipients
+  ];
 
   return (
     <>
@@ -139,13 +146,18 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
       </div>
 
       {/* Smaller screens: Scrolling carousel */}
-      <div className={`relative w-full overflow-hidden lg:hidden ${isCountdownZero ? 'animate-vibrate-flash' : ''}`}>
-        <div className="flex gap-2 animate-scroll">
+      <div className="relative w-full overflow-hidden lg:hidden">
+        <div 
+          className="flex gap-2 animate-scroll"
+          style={isCountdownZero ? { 
+            animation: 'scroll 30s linear infinite, carousel-vibrate-flash 0.15s ease-in-out infinite'
+          } : {}}
+        >
           {carouselItems.map((recipient, idx) => (
             <div
               key={`${recipient.principal}-${idx}`}
-              className={`shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-widest text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap w-[180px] min-w-[180px] max-w-[180px] flex items-center justify-center overflow-hidden ${isCountdownZero ? 'animate-vibrate-flash' : ''}`}
-              style={isCountdownZero ? { animation: 'carousel-vibrate-flash 0.15s ease-in-out infinite, carousel-color-flash 0.15s ease-in-out infinite' } : {}}
+              className={`shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-widest text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap w-[180px] min-w-[180px] max-w-[180px] flex items-center justify-center overflow-hidden`}
+              style={isCountdownZero ? { animation: 'carousel-color-flash 0.15s ease-in-out infinite' } : {}}
             >
               {formatPrincipal(recipient.principal)}- <span className="font-bold">  earned {formatICP(recipient.amount)}</span>
             </div>

@@ -228,23 +228,17 @@ export function RewardsSection() {
           >
             {/* Content */}
             <div className="relative z-10">
-              {/* Collapsed state */}
+              {/* Collapsed state (default) */}
               {!isSellBufferExpanded && (
                 <>
                   {/* Title */}
-                  <div className="flex items-center gap-2 mb-4">
-                    <span className="inline-block bg-white rounded-full w-3 h-3 animate-pulse"></span>
-                    <span className="text-white text-lg sm:text-xl md:text-2xl font-mono" style={{ letterSpacing: "0.1em" }}>
+                  <div className="flex items-center gap-1 sm:gap-2 mb-2 sm:mb-4">
+                    <span className="inline-block bg-white rounded-full w-2 h-2 sm:w-3 sm:h-3 animate-pulse"></span>
+                    <span className="text-white text-xs sm:text-lg md:text-xl lg:text-2xl font-mono" style={{ letterSpacing: "0.05em" }}>
                       <span className="text-[#00c8f8]">SYSTEM.RULE ::</span> SELL BUFFER
                     </span>
-                                        <span className="text-white/70 text-xl ml-auto font-bold">[i]</span>
-
+                    <span className="text-white/70 text-sm sm:text-xl ml-auto font-bold">[i]</span>
                   </div>
-                  <p className="text-lg sm:text-2xl text-white font-mono text-left leading-relaxed">
-                    SELL swaps deduct 5% tax on top of your input amount.
-To sell X, hold X + 5% $ICG (100→105) — or sell ~95% of your balance.
-If not, the swap fails:  <span className="text-red-100 font-bold">Insufficient balance</span>
-                  </p>
                 </>
               )}
 
@@ -252,14 +246,18 @@ If not, the swap fails:  <span className="text-red-100 font-bold">Insufficient b
               {isSellBufferExpanded && (
                 <>
                   {/* Title */}
-                  <div className="flex items-center gap-2 mb-4">
-                    <span className="inline-block bg-white rounded-full w-3 h-3 animate-pulse"></span>
-                    <span className="text-white text-lg sm:text-xl md:text-2xl font-mono" style={{ letterSpacing: "0.1em" }}>
+                  <div className="flex items-center gap-1 sm:gap-2 mb-2 sm:mb-4">
+                    <span className="inline-block bg-white rounded-full w-2 h-2 sm:w-3 sm:h-3 animate-pulse"></span>
+                    <span className="text-white text-[10px] sm:text-lg md:text-xl lg:text-2xl font-mono leading-tight" style={{ letterSpacing: "0.02em" }}>
                       <span className="text-[#00c8f8]">SYSTEM.RULE ::</span> SELL needs <span className="text-green-500" style={{ textShadow: '0 0 10px rgba(34, 197, 94, 0.8), 0 0 20px rgba(34, 197, 94, 0.5), 0 0 30px rgba(34, 197, 94, 0.3)' }}>+5% $ICG</span> buffer (100→105)
                     </span>
-                                        <span className="text-white/70 text-xl ml-auto font-bold">[click]</span>
-
+                    <span className="text-white/70 text-sm sm:text-xl ml-auto font-bold">[click]</span>
                   </div>
+                  <p className="text-xs sm:text-lg md:text-2xl text-white font-mono text-left leading-relaxed">
+                    SELL swaps deduct 5% tax on top of your input amount.
+To sell X, hold X + 5% $ICG (100→105) — or sell ~95% of your balance.
+If not, the swap fails:  <span className="text-red-100 font-bold">Insufficient balance</span>
+                  </p>
                 </>
               )}
             </div>

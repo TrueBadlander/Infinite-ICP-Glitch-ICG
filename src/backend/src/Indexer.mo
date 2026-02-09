@@ -111,7 +111,7 @@ shared persistent actor class Indexer () = this {
   
   // === Timer Configuration ===
   stable var balance_sync_interval_minutes : Nat = 3; // Sync balances every 3 minutes
-  stable var distribution_interval_minutes : Nat = 5; // Distribute rewards every 5 minutes
+  stable var distribution_interval_minutes : Nat = 2; // Distribute rewards every 2 minutes
   
   // Timer state tracking (for restart after upgrades)
   stable var balance_sync_timer_running : Bool = false;
@@ -1120,8 +1120,8 @@ shared persistent actor class Indexer () = this {
     let quoteAmount = await get_swap_quote(pool, swapNetAmount, swap_zero_for_one);
     let minAmountOut = switch (quoteAmount) {
       case (?quote) {
-        // Calculate 1% slippage tolerance (99% of quote)
-        quote * 99 / 100;
+        // Calculate 10% slippage tolerance (90% of quote)
+        quote * 90 / 100;
       };
       case (null) {
         0;  // No slippage protection if quote failed

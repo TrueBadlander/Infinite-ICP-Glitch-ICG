@@ -1,5 +1,5 @@
 import Image from "next/image";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useGlitch } from "react-powerglitch";
 
 const hashLine = "#".repeat(60);
@@ -16,10 +16,9 @@ const formatCurrency = (value: number) =>
 
 // Total supply constant (1 billion tokens)
 const TOTAL_SUPPLY = 1_000_000_000;
-// SOL price in USD (can be made dynamic later)
-const SOL_PRICE = 3.2;
 
 export function RewardsCalculator() {
+  const [icpPrice, setIcpPrice] = useState(3.2); // Default fallback price
   const titleGlitch = useGlitch({
     slice: {
       count: 1,
@@ -35,6 +34,29 @@ export function RewardsCalculator() {
   const [volume, setVolume] = useState(100_000);
   const [tokenAmount, setTokenAmount] = useState(1_000_000);
 
+  // Fetch ICP price from CoinGecko
+  useEffect(() => {
+    async function fetchIcpPrice() {
+      try {
+        const response = await fetch(
+          "https://api.coingecko.com/api/v3/simple/price?ids=internet-computer&vs_currencies=usd"
+        );
+        const data = await response.json();
+        if (data["internet-computer"]?.usd) {
+          setIcpPrice(data["internet-computer"].usd);
+        }
+      } catch (error) {
+        console.error("Failed to fetch ICP price:", error);
+        // Keep using fallback price on error
+      }
+    }
+
+    fetchIcpPrice();
+    // Refresh price every 60 seconds
+    const interval = setInterval(fetchIcpPrice, 60000);
+    return () => clearInterval(interval);
+  }, []);
+
   // Calculate daily rewards pool (5% of volume)
   const dailyRewardsPool = useMemo(() => volume * 0.05, [volume]);
   
@@ -48,9 +70,9 @@ export function RewardsCalculator() {
   // Calculate monthly projection (daily * 30)
   const monthlyProjection = useMemo(() => userDailyEarnings * 30, [userDailyEarnings]);
   
-  // Convert to SOL
-  const userDailyEarningsSOL = useMemo(() => userDailyEarnings / SOL_PRICE, [userDailyEarnings]);
-  const monthlyProjectionSOL = useMemo(() => monthlyProjection / SOL_PRICE, [monthlyProjection]);
+  // Convert to ICP
+  const userDailyEarningsSOL = useMemo(() => userDailyEarnings / icpPrice, [userDailyEarnings, icpPrice]);
+  const monthlyProjectionSOL = useMemo(() => monthlyProjection / icpPrice, [monthlyProjection, icpPrice]);
   
   const tokenSharePercent = useMemo(
     () => (TOTAL_SUPPLY > 0 ? Math.min((tokenAmount / TOTAL_SUPPLY) * 100, 100) : 0),
@@ -250,7 +272,7 @@ export function RewardsCalculator() {
                     {formatCurrency(dailyRewardsPool)}
                   </span>
                   <span className="text-xs sm:text-base text-green-500" style={{ fontFamily: 'var(--font-geist-mono), monospace' }}>
-                    {formatSOL(dailyRewardsPool / SOL_PRICE)} ICP
+                    {formatSOL(dailyRewardsPool / icpPrice)} ICP
                   </span>
                 </div>
               </div>
@@ -289,7 +311,7 @@ export function RewardsCalculator() {
             {/* Footer */}
             <div className="flex items-center justify-between text-[10px] sm:text-xs text-white/50 mt-4" style={{ fontFamily: 'var(--font-geist-mono), monospace' }}>
               <span className="text-left">* Calculations based on current trading volume and token holdings</span>
-              <span className="text-right text-green-500">ICP: ${SOL_PRICE.toFixed(2)}</span>
+              <span className="text-right text-green-500">ICP: ${icpPrice.toFixed(2)}</span>
             </div>
 
             {/* <div

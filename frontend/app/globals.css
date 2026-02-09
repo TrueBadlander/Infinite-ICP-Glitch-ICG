@@ -419,14 +419,20 @@ body {
     transform: translateX(0);
   }
   100% {
-    transform: translateX(-33.333%);
+    transform: translateX(-16.666%);
   }
 }
 
 .animate-scroll {
-  animation: scroll 30s linear infinite;
+  animation: scroll 30s linear infinite !important;
+  animation-play-state: running !important;
   display: flex;
   width: fit-content;
+  will-change: transform;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+  -webkit-perspective: 1000;
+  perspective: 1000;
 }
 
 /* Vibration animation for carousel cards */
@@ -1753,7 +1759,6 @@ body {
   }
 
   .animate-vibrate-flash,
-  .animate-scroll,
   .animate-scroll-carousel,
   .animate-vibrate,
   .animate-shake,
