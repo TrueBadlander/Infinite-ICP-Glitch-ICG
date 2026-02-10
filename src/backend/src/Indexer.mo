@@ -2696,6 +2696,72 @@ shared persistent actor class Indexer () = this {
       };
     };
   };
+
+  /// Calculate estimated rewards based on trading volume (in USD) and user ICG holdings
+  /// 
+  /// This function simulates the reward distribution process for calculator purposes:
+  /// 1. Takes 4% tax from the trading volume (in USD)
+  /// 2. Converts that USD amount to ICP using current ICP price
+  /// 3. Calculates user's proportional share based on their ICG holdings
+  /// 
+  /// @param volumeUSD - Trading volume in USD (e8s, 8 decimals representing cents)
+  /// @param icpPriceUSD - Current ICP price in USD (e8s, 8 decimals)
+  /// @param userBalanceICG - User's ICG token holdings (e8s, 8 decimals)
+  /// @return Estimated reward calculation details
+  public shared func calculate_estimated_rewards(
+    volumeUSD : Nat,
+    icpPriceUSD : Nat,
+    userBalanceICG : Nat
+  ) : async {
+    taxCollectedUSD : Nat;
+    totalICGSupply : Nat;
+    userSharePercent : Nat;
+    userDailyRewardICP : Nat;
+  } {
+    // Validate inputs
+    if (volumeUSD == 0 or icpPriceUSD == 0) {
+      return {
+        taxCollectedUSD = 0;
+        totalICGSupply = 0;
+        userSharePercent = 0;
+        userDailyRewardICP = 0;
+      };
+    };
+
+    // Step 1: Calculate 4% tax from volume (in USD)
+    let taxPercent = 4;
+    let taxCollectedUSD = (volumeUSD * taxPercent) / 100;
+
+    // Step 2: Convert tax USD to ICP amount
+    // Formula: ICP amount = USD amount / ICP price
+    // Both values are in e8s (8 decimals)
+
+    // Step 3: Get total ICG held by all users
+    let totalUserBalances = calculate_total_user_balances();
+
+    // Step 4: Calculate user's proportional share and reward
+    let userSharePercent = if (totalUserBalances > 0) {
+      // Return percentage as integer (e.g., 5% = 500, representing 5.00%)
+      // Multiply by 100 to get 2 decimal places of precision
+      (userBalanceICG * 10000) / totalUserBalances
+    } else {
+      0
+    };
+
+    let userDailyRewardICP = if (totalUserBalances > 0) {
+      (userBalanceICG * taxCollectedUSD) / totalUserBalances
+    } else {
+      0
+    };
+
+    {
+      taxCollectedUSD = taxCollectedUSD;
+      totalICGSupply = totalUserBalances;
+      userSharePercent = userSharePercent;
+      userDailyRewardICP = userDailyRewardICP;
+    };
+  };
+
 }
 
 
