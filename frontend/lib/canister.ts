@@ -1,8 +1,9 @@
 import { Actor, HttpAgent } from '@dfinity/agent';
 import { Principal } from '@dfinity/principal';
 
-// Canister ID on mainnet
-const CANISTER_ID = 'udbuc-haaaa-aaaap-qqgkq-cai';
+// Canister IDs on mainnet
+const INDEXER_CANISTER_ID = 'udbuc-haaaa-aaaap-qqgkq-cai';
+const TOKEN_CANISTER_ID = 'chgyj-pyaaa-aaaap-qruaa-cai';
 const MAINNET_HOST = 'https://ic0.app';
 
 // IDL Factory based on the provided DID file
@@ -86,15 +87,52 @@ export const idlFactory = ({ IDL }: any) => {
       [DistributionTimerInfo],
       ['query'],
     ),
+    'get_rewards_preview' : IDL.Func(
+      [IDL.Nat, IDL.Nat],
+      [IDL.Record({
+        'availableICP' : IDL.Nat,
+        'totalUserBalances' : IDL.Nat,
+        'accounts' : IDL.Vec(IDL.Record({
+          'account' : Account,
+          'balance' : IDL.Nat,
+          'reward' : IDL.Nat,
+        })),
+        'totalAccounts' : IDL.Nat,
+      })],
+      [],
+    ),
     'status' : IDL.Func(
       [],
       [IndexerStatus],
       ['query'],
     ),
+    'get_swap_quote_test' : IDL.Func(
+      [IDL.Nat, IDL.Opt(IDL.Bool)],
+      [IDL.Nat],
+      [],
+    ),
+    'calculate_estimated_rewards' : IDL.Func(
+      [IDL.Nat, IDL.Nat, IDL.Nat],
+      [IDL.Record({
+        'taxCollectedUSD' : IDL.Nat,
+        'taxCollectedICP' : IDL.Nat,
+        'totalICGSupply' : IDL.Nat,
+        'userSharePercent' : IDL.Nat,
+        'userDailyRewardICP' : IDL.Nat,
+      })],
+      [],
+    ),
   });
 };
 
-// Create actor instance
+// Token canister IDL Factory (for icrc1_total_supply)
+export const tokenIdlFactory = ({ IDL }: any) => {
+  return IDL.Service({
+    'icrc1_total_supply': IDL.Func([], [IDL.Nat], ['query']),
+  });
+};
+
+// Create actor instance for indexer canister
 export async function createCanisterActor() {
   const agent = new HttpAgent({ 
     host: MAINNET_HOST,
@@ -105,7 +143,21 @@ export async function createCanisterActor() {
   
   const actor = Actor.createActor(idlFactory, {
     agent,
-    canisterId: Principal.fromText(CANISTER_ID),
+    canisterId: Principal.fromText(INDEXER_CANISTER_ID),
+  });
+  
+  return actor;
+}
+
+// Create actor instance for token canister
+export async function createTokenCanisterActor() {
+  const agent = new HttpAgent({ 
+    host: MAINNET_HOST,
+  });
+  
+  const actor = Actor.createActor(tokenIdlFactory, {
+    agent,
+    canisterId: Principal.fromText(TOKEN_CANISTER_ID),
   });
   
   return actor;
@@ -247,6 +299,73 @@ export async function getTotalBurnedICG(): Promise<number> {
   } catch (error) {
     console.error('Error fetching total burned ICG:', error);
     throw error;
+  }
+}
+
+// Fetch total ICG supply from token canister
+export async function getTotalICGSupply(): Promise<number> {
+  try {
+    const actor = await createTokenCanisterActor();
+    const totalSupply = await (actor as any).icrc1_total_supply() as bigint;
+    
+    // Convert from e8s to ICG (8 decimals)
+    return Number(totalSupply) / 100_000_000;
+  } catch (error) {
+    console.error('Error fetching total ICG supply:', error);
+    throw error;
+  }
+}
+
+// Calculate potential rewards based on user balance and trading volume (frontend-only)
+export async function calculatePotentialRewards(
+  userBalanceICG: number,      // User's ICG balance in tokens (not e8s)
+  tradingVolumeUSD: number,    // Trading volume in USD
+  icpPriceUSD: number          // Current ICP price in USD
+): Promise<{
+  totalICGSupply: number;
+  taxCollectedUSD: number;
+  taxCollectedICP: number;
+  userSharePercent: number;
+  userDailyRewardICP: number;
+  userDailyRewardUSD: number;
+}> {
+  try {
+    // Step 1: Get total ICG supply from token canister
+    const totalICGSupply = await getTotalICGSupply();
+    
+    // Step 2: Calculate 4% tax from trading volume (USD)
+    const taxCollectedUSD = tradingVolumeUSD * 0.04;
+    
+    // Step 3: Convert tax from USD to ICP
+    const taxCollectedICP = taxCollectedUSD / icpPriceUSD;
+    
+    // Step 4: Calculate user's share percentage
+    const userSharePercent = totalICGSupply > 0 ? (userBalanceICG / totalICGSupply) * 100 : 0;
+    
+    // Step 5: Calculate user's daily reward in ICP
+    const userDailyRewardICP = totalICGSupply > 0 ? (userBalanceICG / totalICGSupply) * taxCollectedICP : 0;
+    
+    // Step 6: Convert user's reward to USD
+    const userDailyRewardUSD = userDailyRewardICP * icpPriceUSD;
+
+    return {
+      totalICGSupply,
+      taxCollectedUSD,
+      taxCollectedICP,
+      userSharePercent,
+      userDailyRewardICP,
+      userDailyRewardUSD,
+    };
+  } catch (error) {
+    console.error('Error calculating potential rewards:', error);
+    return {
+      totalICGSupply: 0,
+      taxCollectedUSD: 0,
+      taxCollectedICP: 0,
+      userSharePercent: 0,
+      userDailyRewardICP: 0,
+      userDailyRewardUSD: 0,
+    };
   }
 }
 

@@ -113,7 +113,7 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
 
   // Function to construct ICP dashboard URL
   const getDashboardUrl = (principal: string): string => {
-    return `https://dashboard.internetcomputer.org/account/${principal}`;
+    return `https://www.icexplorer.io/address/details/${principal}`;
   };
 
   // For large screens: show static top 5, clickable
@@ -146,7 +146,7 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
       </div>
 
       {/* Smaller screens: Scrolling carousel */}
-      <div className="relative w-full overflow-hidden lg:hidden">
+      <div className="relative w-full overflow-hidden lg:hidden px-2">
         <div 
           className="flex gap-2 animate-scroll"
           style={isCountdownZero ? { 
@@ -154,13 +154,16 @@ export function TopRecipientsCarousel({ isCountdownZero = false }: TopRecipients
           } : {}}
         >
           {carouselItems.map((recipient, idx) => (
-            <div
+            <a
               key={`${recipient.principal}-${idx}`}
-              className={`shrink-0 rounded-sm border border-white/40 bg-white/95 px-4 py-1.5 text-xs font-mono uppercase tracking-widest text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap w-[180px] min-w-[180px] max-w-[180px] flex items-center justify-center overflow-hidden`}
+              href={getDashboardUrl(recipient.principal)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`shrink-0 rounded-sm border border-white/40 bg-white/95 px-3 py-1.5 text-xs font-mono uppercase tracking-widest text-black shadow-[0_0_30px_rgba(0,0,0,0.4)] whitespace-nowrap w-[220px] min-w-[220px] max-w-[220px] flex items-center justify-start hover:bg-white cursor-pointer transition-colors`}
               style={isCountdownZero ? { animation: 'carousel-color-flash 0.15s ease-in-out infinite' } : {}}
             >
               {formatPrincipal(recipient.principal)}- <span className="font-bold">  earned {formatICP(recipient.amount)}</span>
-            </div>
+            </a>
           ))}
         </div>
       </div>

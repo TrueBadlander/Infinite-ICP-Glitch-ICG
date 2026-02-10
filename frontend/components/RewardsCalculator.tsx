@@ -1,6 +1,7 @@
 import Image from "next/image";
 import { useEffect, useMemo, useState } from "react";
 import { useGlitch } from "react-powerglitch";
+import { calculatePotentialRewards } from "@/lib/canister";
 
 const hashLine = "#".repeat(60);
 const hashColumn = "#".repeat(32);
@@ -33,6 +34,49 @@ export function RewardsCalculator() {
 
   const [volume, setVolume] = useState(100_000);
   const [tokenAmount, setTokenAmount] = useState(1_000_000);
+  const [realTimeData, setRealTimeData] = useState({
+    totalICGSupply: 1_000_000_000,
+    taxCollectedICP: 0,
+    userDailyRewardICP: 0,
+    userSharePercent: 0,
+  });
+  const [isLoadingData, setIsLoadingData] = useState(false);
+
+  // Fetch real-time data from canister when volume or token amount changes
+  useEffect(() => {
+    let isCancelled = false;
+
+    async function fetchRewardsData() {
+      if (volume <= 0 || tokenAmount <= 0 || icpPrice <= 0) return;
+
+      setIsLoadingData(true);
+      try {
+        const data = await calculatePotentialRewards(tokenAmount, volume, icpPrice);
+        if (!isCancelled) {
+          setRealTimeData({
+            totalICGSupply: data.totalICGSupply,
+            taxCollectedICP: data.taxCollectedICP,
+            userDailyRewardICP: data.userDailyRewardICP,
+            userSharePercent: data.userSharePercent,
+          });
+        }
+      } catch (error) {
+        console.error("Failed to fetch rewards data:", error);
+      } finally {
+        if (!isCancelled) {
+          setIsLoadingData(false);
+        }
+      }
+    }
+
+    // Debounce the API call - wait 500ms after user stops typing
+    const timeoutId = setTimeout(fetchRewardsData, 500);
+    
+    return () => {
+      isCancelled = true;
+      clearTimeout(timeoutId);
+    };
+  }, [volume, tokenAmount, icpPrice]);
 
   // Fetch ICP price from CoinGecko
   useEffect(() => {
@@ -57,27 +101,28 @@ export function RewardsCalculator() {
     return () => clearInterval(interval);
   }, []);
 
-  // Calculate daily rewards pool (5% of volume)
-  const dailyRewardsPool = useMemo(() => volume * 0.05, [volume]);
+  // Calculate daily rewards pool (4% of volume converted to ICP)
+  const dailyRewardsPool = useMemo(() => volume * 0.04, [volume]);
   
-  // Calculate user daily earnings (proportional to user's token holdings)
+  // Use real-time data from canister
   const userDailyEarnings = useMemo(() => {
-    if (dailyRewardsPool <= 0 || tokenAmount <= 0 || TOTAL_SUPPLY <= 0) return 0;
-    // User reward = (daily reward / total supply) * user token amount
-    return (dailyRewardsPool / TOTAL_SUPPLY) * tokenAmount;
-  }, [dailyRewardsPool, tokenAmount]);
+    return realTimeData.userDailyRewardICP * icpPrice; // Convert ICP to USD
+  }, [realTimeData.userDailyRewardICP, icpPrice]);
   
   // Calculate monthly projection (daily * 30)
   const monthlyProjection = useMemo(() => userDailyEarnings * 30, [userDailyEarnings]);
   
   // Convert to ICP
-  const userDailyEarningsSOL = useMemo(() => userDailyEarnings / icpPrice, [userDailyEarnings, icpPrice]);
-  const monthlyProjectionSOL = useMemo(() => monthlyProjection / icpPrice, [monthlyProjection, icpPrice]);
+  const userDailyEarningsSOL = useMemo(() => realTimeData.userDailyRewardICP, [realTimeData.userDailyRewardICP]);
+  const monthlyProjectionSOL = useMemo(() => realTimeData.userDailyRewardICP * 30, [realTimeData.userDailyRewardICP]);
+  const dailyRewardsPoolICP = useMemo(() => realTimeData.taxCollectedICP, [realTimeData.taxCollectedICP]);
   
   const tokenSharePercent = useMemo(
-    () => (TOTAL_SUPPLY > 0 ? Math.min((tokenAmount / TOTAL_SUPPLY) * 100, 100) : 0),
-    [tokenAmount],
+    () => realTimeData.userSharePercent,
+    [realTimeData.userSharePercent],
   );
+  
+  const totalSupply = useMemo(() => realTimeData.totalICGSupply, [realTimeData.totalICGSupply]);
   
   const volumePercent = useMemo(
     () => Math.min((volume / 1_000_000) * 100, 100),
@@ -114,7 +159,7 @@ export function RewardsCalculator() {
     if (Number.isNaN(next)) {
       setTokenAmount(0);
     } else {
-      setTokenAmount(Math.max(0, Math.min(next, TOTAL_SUPPLY)));
+      setTokenAmount(Math.max(0, Math.min(next, totalSupply > 0 ? totalSupply : TOTAL_SUPPLY)));
     }
   };
 

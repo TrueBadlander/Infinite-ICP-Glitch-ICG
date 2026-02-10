@@ -532,7 +532,7 @@ export function EmissionConsole({ countdownItems, onCountdownZero, onShakeTrigge
           </div>
 
           {/* Top Recipients Carousel */}
-          <div className="mt-6 sm:mt-8 w-full overflow-hidden">
+          <div className="mt-6 sm:mt-8 w-full overflow-hidden lg:overflow-visible">
             <TopRecipientsCarousel isCountdownZero={isCountdownZero} />
           </div>
         </div>
