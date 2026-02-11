@@ -142,6 +142,7 @@ module Types {
   };
   
   public type ICPLedger = actor {
+    // ICRC-1 functions
     icrc1_balance_of : shared query Account -> async Nat;
     icrc1_fee : shared query () -> async Nat;
     icrc1_transfer : shared (args : {
@@ -152,6 +153,32 @@ module Types {
       memo : ?Blob;
       created_at_time : ?Nat64;
     }) -> async TransferResult;
+    
+    // Legacy ICP Ledger functions (required for CMC top-ups)
+    transfer : shared (args : {
+      to : Blob;  // AccountIdentifier as Blob (32 bytes)
+      fee : { e8s : Nat64 };
+      memo : Nat64;
+      from_subaccount : ?Blob;
+      amount : { e8s : Nat64 };
+      created_at_time : ?{ timestamp_nanos : Nat64 };
+    }) -> async {
+      #Ok : Nat64;  // Block index
+      #Err : {
+        #TxTooOld : { allowed_window_nanos : Nat64 };
+        #BadFee : { expected_fee : { e8s : Nat64 } };
+        #TxDuplicate : { duplicate_of : Nat64 };
+        #TxCreatedInFuture;
+        #InsufficientFunds : { balance : { e8s : Nat64 } };
+      };
+    };
+    
+    account_identifier : shared query (args : {
+      owner : Principal;
+      subaccount : ?Blob;
+    }) -> async Blob;
+    
+    // ICRC-2 functions
     icrc2_approve : shared (args : {
       spender : Account;
       amount : Nat;
@@ -255,6 +282,45 @@ module Types {
   };
 
   // ============================================================================
+  // === Cycles Management Canister (CMC) Types ===
+  // ============================================================================
+  
+  // CMC canister ID on mainnet
+  public let CMC_CANISTER_ID : Text = "rkp4c-7iaaa-aaaaa-aaaca-cai";
+  
+  // CMC notify_top_up result
+  public type NotifyTopUpResult = {
+    #Ok : Nat;  // Just the cycles amount, not a record
+    #Err : NotifyError;
+  };
+
+  public type NotifyError = {
+    #Refunded : { 
+      reason : Text; 
+      block_index : ?Nat64 
+    };
+    #InvalidTransaction : Text;
+    #Processing;
+    #TransactionTooOld : Nat64;
+    #Other : { error_message : Text; error_code : Nat64 };
+  };
+
+  // CMC actor interface
+  public type CyclesManagementCanister = actor {
+    notify_top_up : shared {
+      block_index : Nat64;
+      canister_id : Principal;
+    } -> async NotifyTopUpResult;
+    
+    get_icp_xdr_conversion_rate : shared query () -> async { 
+      data : { 
+        xdr_permyriad_per_icp : Nat64;
+        timestamp_seconds : Nat64;
+      } 
+    };
+  };
+
+  // ============================================================================
   // === Error Constants Module ===
   // ============================================================================
   
@@ -268,7 +334,9 @@ module Types {
     public let INSUFFICIENT_ICG_BALANCE = "Insufficient ICG balance";
     public let INSUFFICIENT_ICP_BALANCE = "Insufficient ICP balance";
     public let ICP_BALANCE_TOO_LOW = "ICP balance too low";
+    public let CMC_NOT_CONFIGURED = "CMC canister not configured";
+    public let TARGET_CANISTER_NOT_SET = "Target canister for top-up not set";
+    public let INSUFFICIENT_ICP_FOR_CYCLES = "Insufficient ICP for cycle conversion";
   };
-
 };
 
