@@ -10,13 +10,13 @@ const formatCurrency = (value: number) =>
   new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
-    maximumFractionDigits: 0,
-    minimumFractionDigits: 0,
+    maximumFractionDigits: 4,
+    minimumFractionDigits: 4,
   }).format(value);
 
 
 // Total supply constant (1 billion tokens)
-const TOTAL_SUPPLY = 1_000_000_000;
+const TOTAL_SUPPLY = 0;
 
 export function RewardsCalculator() {
   const [icpPrice, setIcpPrice] = useState(3.2); // Default fallback price
@@ -32,10 +32,10 @@ export function RewardsCalculator() {
     },
   });
 
-  const [volume, setVolume] = useState(100_000);
-  const [tokenAmount, setTokenAmount] = useState(1_000_000);
+  const [volume, setVolume] = useState(0);
+  const [tokenAmount, setTokenAmount] = useState(0);
   const [realTimeData, setRealTimeData] = useState({
-    totalICGSupply: 1_000_000_000,
+    totalICGSupply: 1000000000,
     taxCollectedICP: 0,
     userDailyRewardICP: 0,
     userSharePercent: 0,
@@ -138,8 +138,8 @@ export function RewardsCalculator() {
   
   const formatSOL = (value: number) => {
     return new Intl.NumberFormat("en-US", {
-      maximumFractionDigits: 1,
-      minimumFractionDigits: 1,
+      maximumFractionDigits: 4,
+      minimumFractionDigits: 4,
     }).format(value);
   };
 

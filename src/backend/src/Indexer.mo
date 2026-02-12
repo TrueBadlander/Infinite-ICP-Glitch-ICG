@@ -139,6 +139,17 @@ shared persistent actor class Indexer () = this {
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_round : Nat = 0; // Track distribution rounds
   
+  // === Cycle Management Configuration ===
+  stable var auto_topup_enabled : Bool = false; // Enable automatic cycle topping
+  stable var min_cycles_threshold : Nat = 500_000_000_000; // 500B cycles (minimum before top-up)
+  stable var topup_amount_cycles : Nat = 1_000_000_000_000; // 1T cycles (target top-up amount)
+  stable var min_icp_reserve : Nat = 50_000_000; // Keep 0.5 ICP reserve (don't spend all ICP on cycles)
+  stable var target_canister_for_topup : ?Principal = null; // Target canister to auto top-up (e.g., indexer)
+  stable var total_cycles_deposited : Nat = 0; // Track total cycles deposited across all top-ups
+  stable var last_topup_timestamp : Int = 0; // Last successful cycle top-up timestamp
+  stable var cycle_topup_count : Nat = 0; // Number of successful top-ups performed
+  stable var reduced_burn_rate_percent : Nat = 10; // Burn rate when cycles needed (vs normal 20%)
+  
   // Distribution Snapshot (comprehensive history) - using Types from Types.mo
   public type DistributionSnapshot = Types.DistributionSnapshot;
   
@@ -195,6 +206,9 @@ shared persistent actor class Indexer () = this {
   type TransferError = Types.TransferError;
   type TransferResult = Types.TransferResult;
   type ICPLedger = Types.ICPLedger;
+  type CyclesManagementCanister = Types.CyclesManagementCanister;
+  type NotifyTopUpResult = Types.NotifyTopUpResult;
+  type NotifyError = Types.NotifyError;
 
   // Error constants are now in Types.Errors module
   // Using Types.Errors for all error messages
@@ -676,6 +690,101 @@ shared persistent actor class Indexer () = this {
     };
   };
 
+  // === Cycle Management Admin Functions ===
+  
+  public shared ({ caller }) func admin_set_auto_topup_enabled(enabled : Bool) : async () {
+    assert_owner(caller);
+    let oldValue = auto_topup_enabled;
+    auto_topup_enabled := enabled;
+    log_event(
+      #ConfigChanged({
+        setting = "auto_topup_enabled";
+        oldValue = if (oldValue) "true" else "false";
+        newValue = if (enabled) "true" else "false";
+      }),
+      null,
+      ?caller
+    );
+  };
+  
+  public shared ({ caller }) func admin_set_min_cycles_threshold(threshold : Nat) : async () {
+    assert_owner(caller);
+    let oldValue = min_cycles_threshold;
+    min_cycles_threshold := threshold;
+    log_event(
+      #ConfigChanged({
+        setting = "min_cycles_threshold";
+        oldValue = Nat.toText(oldValue);
+        newValue = Nat.toText(threshold);
+      }),
+      null,
+      ?caller
+    );
+  };
+  
+  public shared ({ caller }) func admin_set_topup_amount_cycles(amount : Nat) : async () {
+    assert_owner(caller);
+    let oldValue = topup_amount_cycles;
+    topup_amount_cycles := amount;
+    log_event(
+      #ConfigChanged({
+        setting = "topup_amount_cycles";
+        oldValue = Nat.toText(oldValue);
+        newValue = Nat.toText(amount);
+      }),
+      null,
+      ?caller
+    );
+  };
+  
+  public shared ({ caller }) func admin_set_min_icp_reserve(reserve : Nat) : async () {
+    assert_owner(caller);
+    let oldValue = min_icp_reserve;
+    min_icp_reserve := reserve;
+    log_event(
+      #ConfigChanged({
+        setting = "min_icp_reserve";
+        oldValue = Nat.toText(oldValue);
+        newValue = Nat.toText(reserve);
+      }),
+      null,
+      ?caller
+    );
+  };
+  
+  public shared ({ caller }) func admin_set_target_canister_for_topup(canister : Principal) : async () {
+    assert_owner(caller);
+    let oldValue = target_canister_for_topup;
+    target_canister_for_topup := ?canister;
+    log_event(
+      #ConfigChanged({
+        setting = "target_canister_for_topup";
+        oldValue = switch (oldValue) { case (?p) Principal.toText(p); case (null) "null" };
+        newValue = Principal.toText(canister);
+      }),
+      null,
+      ?caller
+    );
+  };
+
+  public shared ({ caller }) func admin_set_reduced_burn_rate_percent(ratePercent : Nat) : async () {
+    assert_owner(caller);
+    if (ratePercent >= swap_burn_rate_percent) {
+      D.trap("Reduced burn rate must be less than normal burn rate (" # Nat.toText(swap_burn_rate_percent) # "%)");
+    };
+    let oldValue = reduced_burn_rate_percent;
+    reduced_burn_rate_percent := ratePercent;
+    log_event(
+      #ConfigChanged({
+        setting = "reduced_burn_rate_percent";
+        oldValue = Nat.toText(oldValue);
+        newValue = Nat.toText(ratePercent);
+      }),
+      null,
+      ?caller
+    );
+  };
+
   // === Generic Timer Management ===
   
   // Timer type variant for unified timer management
@@ -912,6 +1021,312 @@ shared persistent actor class Indexer () = this {
     );
   };
 
+  // === Cycle Management Functions ===
+  
+  /// Compute CMC subaccount for a target canister
+  /// Required for top-up flow: Transfer ICP → CMC subaccount → notify_top_up
+  private func compute_cmc_subaccount(targetCanister : Principal) : [Nat8] {
+    let principalBytes = Blob.toArray(Principal.toBlob(targetCanister));
+    Array.tabulate<Nat8>(32, func(i : Nat) : Nat8 {
+      if (i >= principalBytes.size() + 1) 0
+      else if (i == 0) Nat8.fromNat(principalBytes.size())
+      else principalBytes[i - 1]
+    });
+  };
+  
+  /// Get canister cycle balance using IC management canister
+  private func get_canister_cycles(canisterId : Principal) : async Result.Result<Nat, Text> {
+    try {
+      let IC = actor("aaaaa-aa") : actor {
+        canister_status : shared ({ canister_id : Principal }) -> async {
+          cycles : Nat;
+          status : { #running; #stopping; #stopped };
+          memory_size : Nat;
+          settings : {
+            controllers : [Principal];
+            compute_allocation : Nat;
+            memory_allocation : Nat;
+            freezing_threshold : Nat;
+          };
+        };
+      };
+      
+      let status = await IC.canister_status({ canister_id = canisterId });
+      #ok(status.cycles)
+    } catch (e) {
+      #err("Failed to get canister status: " # Error.message(e))
+    }
+  };
+  
+  /// Calculate ICP e8s needed for desired cycles amount using CMC conversion rate
+  /// Based on BoBits implementation
+  private func calculate_icp_for_cycles(cyclesWanted : Nat) : async Result.Result<Nat, Text> {
+    try {
+      let cmc : CyclesManagementCanister = actor(Types.CMC_CANISTER_ID);
+      let conversionRate = await cmc.get_icp_xdr_conversion_rate();
+      
+      let xdr_permyriad_per_icp = conversionRate.data.xdr_permyriad_per_icp;
+      
+      // From BoBits: cycles_per_xdr = 1T, calculate ICP needed
+      // Formula: ICP = (cycles * xdr_per_icp) / cycles_per_xdr
+      // xdr_per_icp = 10000 / xdr_permyriad_per_icp
+      let cycles_per_xdr : Nat = 1_000_000_000_000; // 1 trillion cycles per XDR
+      let e8s_per_icp : Nat = 100_000_000; // 100 million e8s per ICP
+      
+      // Calculate ICP e8s needed
+      let numerator = cyclesWanted * 10000 * e8s_per_icp;
+      let denominator = Nat64.toNat(xdr_permyriad_per_icp) * cycles_per_xdr;
+      
+      let icpNeeded = numerator / denominator;
+      
+      log_debug(
+        "[Cycles] ICP calculation - Cycles wanted: " # Nat.toText(cyclesWanted) 
+        # ", XDR rate: " # Nat64.toText(xdr_permyriad_per_icp)
+        # ", ICP needed: " # Nat.toText(icpNeeded) # " e8s"
+      );
+      
+      #ok(icpNeeded)
+    } catch (e) {
+      #err("Failed to calculate ICP for cycles: " # Error.message(e))
+    }
+  };
+  
+  /// Convert Principal + Subaccount to legacy AccountIdentifier format
+  /// Required for legacy ICP ledger transfer() function
+  private func account_identifier(principal : Principal, subaccount : Blob) : async Text {
+    // Use ICP ledger's account_identifier query method
+    let icpCanister = switch (icp_canister_id) {
+      case (?icp) icp;
+      case (null) return "";
+    };
+    let icpLedger : ICPLedger = actor (Principal.toText(icpCanister));
+    let accountIdBlob = await icpLedger.account_identifier({
+      owner = principal;
+      subaccount = ?subaccount;
+    });
+    
+    // Convert Blob to hex string
+    let bytes = Blob.toArray(accountIdBlob);
+    let hexChars = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+    var hexText = "";
+    for (byte in bytes.vals()) {
+      let high = Nat8.toNat(byte / 16);
+      let low = Nat8.toNat(byte % 16);
+      hexText #= hexChars[high];
+      hexText #= hexChars[low];
+    };
+    hexText
+  };
+
+  /// Top up a canister with cycles by converting ICP via CMC
+  /// Follows BoBits pattern: Transfer ICP to CMC subaccount → notify_top_up
+  /// IMPORTANT: Uses legacy ICP ledger transfer() NOT icrc1_transfer()!
+  private func topup_canister_with_icp(
+    icpAmount : Nat,
+    targetCanister : Principal
+  ) : async Result.Result<{ cyclesDeposited : Nat; blockIndex : Nat }, Text> {
+    
+    log_debug("[Cycles] === topup_canister_with_icp START ===");
+    log_debug("[Cycles] ICP Amount: " # Nat.toText(icpAmount) # " e8s");
+    log_debug("[Cycles] Target: " # Principal.toText(targetCanister));
+    
+    // Get ICP canister
+    let icpCanister = switch (icp_canister_id) {
+      case (?icp) icp;
+      case (null) return #err(Types.Errors.ICP_CANISTER_NOT_SET);
+    };
+    
+    // Step 1: Compute CMC subaccount for target canister
+    let cmcSubaccount = compute_cmc_subaccount(targetCanister);
+    log_debug("[Cycles] CMC subaccount computed");
+    
+    // Step 2: Get CMC AccountIdentifier as Blob
+    let icpLedger : ICPLedger = actor (Principal.toText(icpCanister));
+    let cmcAccountIdBlob = await icpLedger.account_identifier({
+      owner = Principal.fromText(Types.CMC_CANISTER_ID);
+      subaccount = ?Blob.fromArray(cmcSubaccount);
+    });
+    log_debug("[Cycles] CMC AccountIdentifier obtained");
+    
+    // Step 3: Transfer ICP to CMC using LEGACY transfer() function
+    log_debug("[Cycles] Transferring ICP to CMC using legacy transfer()...");
+    // CMC expects memo 0x50555054 (ASCII "TOPT") as Nat64 in legacy transfer
+    let topupMemo : Nat64 = 0x50555054;
+    
+    let transferResult = await icpLedger.transfer({
+      to = cmcAccountIdBlob;  // Use Blob directly, not hex Text
+      fee = { e8s = Nat64.fromNat(icp_token_fee) };
+      memo = topupMemo;
+      from_subaccount = null;
+      amount = { e8s = Nat64.fromNat(icpAmount) };
+      created_at_time = null;
+    });
+    
+    // Legacy transfer returns Nat64 block index on success
+    let blockIndex = switch (transferResult) {
+      case (#Ok(blockIdx)) {
+        let idx = Nat64.toNat(blockIdx);
+        log_debug("[Cycles] ICP transfer successful. Block: " # Nat.toText(idx));
+        idx;
+      };
+      case (#Err(e)) {
+        let errMsg = "ICP legacy transfer to CMC failed: " # debug_show(e);
+        log_error(errMsg);
+        return #err(errMsg);
+      };
+    };
+    
+    // Step 4: Notify CMC to convert ICP to cycles
+    log_debug("[Cycles] Notifying CMC to convert ICP to cycles...");
+    let cmc : CyclesManagementCanister = actor(Types.CMC_CANISTER_ID);
+    
+    let notifyResult = await cmc.notify_top_up({
+      block_index = Nat64.fromNat(blockIndex);
+      canister_id = targetCanister;
+    });
+    
+    switch (notifyResult) {
+      case (#Ok(cycles)) {
+        // Result is just the cycles amount (Nat), not a record
+        log_debug("[Cycles] SUCCESS! Cycles deposited: " # Nat.toText(cycles));
+        
+        // Update tracking
+        total_cycles_deposited += cycles;
+        last_topup_timestamp := Time.now();
+        cycle_topup_count += 1;
+        
+        log_event(
+          #Info({ message = "Cycle top-up successful" }),
+          ?("Deposited " # Nat.toText(cycles) # " cycles to " # Principal.toText(targetCanister)),
+          null
+        );
+        
+        #ok({ cyclesDeposited = cycles; blockIndex = blockIndex });
+      };
+      case (#Err(e)) {
+        let errMsg = "CMC notify_top_up failed: " # debug_show(e);
+        log_error(errMsg);
+        log_event(
+          #Error({ message = "Cycle top-up failed" }),
+          ?(errMsg),
+          null
+        );
+        #err(errMsg);
+      };
+    };
+  };
+  
+  /// Check if canister needs cycle top-up (does not execute top-up)
+  /// Returns true if auto-topup is enabled and cycles are below threshold
+  private func should_topup_cycles() : async Bool {
+    if (not auto_topup_enabled) return false;
+    
+    let targetCanister = Principal.fromActor(this); // Always check self
+    
+    let currentCycles = switch (await get_canister_cycles(targetCanister)) {
+      case (#ok(cycles)) cycles;
+      case (#err(_)) return false;
+    };
+    
+    currentCycles < min_cycles_threshold
+  };
+  
+  /// Check if canister needs cycles and auto top-up if enabled
+  /// Called automatically after swap completion
+  public shared func check_and_topup_cycles() : async Result.Result<{
+    canisterCycles : Nat;
+    needsTopup : Bool;
+    toppedUp : Bool;
+    cyclesDeposited : Nat;
+    icpUsed : Nat;
+  }, Text> {
+    
+    log_debug("[Cycles] === check_and_topup_cycles START ===");
+    
+    if (not auto_topup_enabled) {
+      return #err("Auto top-up is disabled");
+    };
+    
+    let targetCanister = switch (target_canister_for_topup) {
+      case (?canister) canister;
+      case (null) return #err(Types.Errors.TARGET_CANISTER_NOT_SET);
+    };
+    
+    // Step 1: Check canister cycle balance
+    log_debug("[Cycles] Checking canister cycles...");
+    let currentCycles = switch (await get_canister_cycles(targetCanister)) {
+      case (#ok(cycles)) {
+        log_debug("[Cycles] Current cycles: " # Nat.toText(cycles));
+        cycles;
+      };
+      case (#err(e)) return #err(e);
+    };
+    
+    // Step 2: Check if below threshold
+    if (currentCycles >= min_cycles_threshold) {
+      log_debug("[Cycles] Cycles above threshold, no top-up needed");
+      return #ok({
+        canisterCycles = currentCycles;
+        needsTopup = false;
+        toppedUp = false;
+        cyclesDeposited = 0;
+        icpUsed = 0;
+      });
+    };
+    
+    log_debug("[Cycles] Cycles below threshold! Need top-up.");
+    
+    // Step 3: Calculate ICP needed for target cycles
+    let icpNeeded = switch (await calculate_icp_for_cycles(topup_amount_cycles)) {
+      case (#ok(icp)) {
+        log_debug("[Cycles] ICP needed for " # Nat.toText(topup_amount_cycles) # " cycles: " # Nat.toText(icp));
+        icp;
+      };
+      case (#err(e)) return #err(e);
+    };
+    
+    // Step 4: Check indexer's ICP balance
+    let icpCanister = switch (icp_canister_id) {
+      case (?icp) icp;
+      case (null) return #err(Types.Errors.ICP_CANISTER_NOT_SET);
+    };
+    
+    let icpLedger : ICPLedger = actor (Principal.toText(icpCanister));
+    let icpBalance = await icpLedger.icrc1_balance_of({
+      owner = Principal.fromActor(this);
+      subaccount = null;
+    });
+    log_debug("[Cycles] Current ICP balance: " # Nat.toText(icpBalance));
+    
+    // Step 5: Check if we have enough ICP (must keep reserve)
+    let totalNeeded = icpNeeded + icp_token_fee + min_icp_reserve;
+    
+    if (icpBalance < totalNeeded) {
+      let errMsg = "Insufficient ICP balance. Need: " # Nat.toText(totalNeeded)
+        # ", Have: " # Nat.toText(icpBalance)
+        # " (including " # Nat.toText(min_icp_reserve) # " e8s reserve)";
+      log_debug("[Cycles] " # errMsg);
+      return #err(errMsg);
+    };
+    
+    // Step 6: Top up canister
+    log_debug("[Cycles] Topping up canister...");
+    let topupResult = switch (await topup_canister_with_icp(icpNeeded, targetCanister)) {
+      case (#ok(result)) result;
+      case (#err(e)) return #err(e);
+    };
+    
+    log_debug("[Cycles] === check_and_topup_cycles COMPLETE ===");
+    
+    #ok({
+      canisterCycles = currentCycles;
+      needsTopup = true;
+      toppedUp = true;
+      cyclesDeposited = topupResult.cyclesDeposited;
+      icpUsed = icpNeeded;
+    });
+  };
+
   /// Compute the pool subaccount for depositing tokens
   /// @param userPrincipal - The principal of the depositing user/canister
   /// @return 32-byte subaccount blob
@@ -940,14 +1355,14 @@ shared persistent actor class Indexer () = this {
     Blob.fromArray(Buffer.toArray(subaccountBuffer));
   };
 
-  private func compute_icg_swap_plan(totalAmount : Nat) : Result.Result<{
+  private func compute_icg_swap_plan(totalAmount : Nat, burnRatePercent : Nat) : Result.Result<{
     swapAmount : Nat;
     swapNetAmount : Nat;
     burnAmount : Nat;
     burnNetAmount : Nat;
     approvalAmount : Nat;
   }, Text> {
-    if (swap_burn_rate_percent >= 100) {
+    if (burnRatePercent >= 100) {
       return #err("Swap burn rate must be less than 100%");
     };
     if (totalAmount <= icg_token_fee) {
@@ -960,10 +1375,10 @@ shared persistent actor class Indexer () = this {
     };
 
     let burnAmountGross =
-      if (swap_burn_rate_percent == 0) {
+      if (burnRatePercent == 0) {
         0;
       } else {
-        (totalAmount * swap_burn_rate_percent) / 100;
+        (totalAmount * burnRatePercent) / 100;
       };
 
     if (burnAmountGross >= totalAmount) {
@@ -1063,6 +1478,25 @@ shared persistent actor class Indexer () = this {
     let token = canisterIds.token;
     let pool = canisterIds.pool;
     
+    // Check if we need cycle top-up BEFORE getting balance
+    let needsCycleTopup = if (auto_topup_enabled) {
+      await should_topup_cycles()
+    } else {
+      false
+    };
+    
+    // Determine burn rate based on cycle needs
+    let actualBurnRate = if (needsCycleTopup) {
+      reduced_burn_rate_percent  // 10% (or configured value)
+    } else {
+      swap_burn_rate_percent  // 20% (normal rate)
+    };
+    
+    log_debug(
+      "[Cycles] Cycle top-up needed: " # (if (needsCycleTopup) "true" else "false")
+      # ", using burn rate: " # Nat.toText(actualBurnRate) # "%"
+    );
+    
     // Get indexer's ICG balance
     let tokenSvc : Token = actor (Principal.toText(token));
     let indexerAccount : Account = {
@@ -1077,8 +1511,23 @@ shared persistent actor class Indexer () = this {
       return; // Not enough to swap
     };
     
-    // Calculate plan between burn, approval, and swap
-    let plan = switch (compute_icg_swap_plan(icgBalance)) {
+    // Calculate what we WOULD burn at normal rate (for comparison)
+    let normalPlan = switch (compute_icg_swap_plan(icgBalance, swap_burn_rate_percent)) {
+      case (#ok(p)) p;
+      case (#err(msg)) {
+        if (needsCycleTopup) {
+          log_event(
+            #Error({ message = "Normal plan calculation failed: " # msg }),
+            ?("ICG amount: " # Nat.toText(icgBalance)),
+            null
+          );
+        };
+        return; // Can't proceed without plan
+      };
+    };
+    
+    // Calculate actual plan with dynamic burn rate (10% or 20%)
+    let plan = switch (compute_icg_swap_plan(icgBalance, actualBurnRate)) {
       case (#ok(value)) value;
       case (#err(msg)) {
         log_event(
@@ -1093,6 +1542,21 @@ shared persistent actor class Indexer () = this {
     let swapNetAmount = plan.swapNetAmount;
     let burnAmountGross = plan.burnAmount;
     let burnNetAmount = plan.burnNetAmount;
+    
+    // Calculate extra ICG that went to swap instead of burn
+    let extraICGForCycles : Nat = if (needsCycleTopup) {
+      normalPlan.burnNetAmount - plan.burnNetAmount  // The 10% difference (net)
+    } else {
+      0
+    };
+    
+    if (needsCycleTopup) {
+      log_debug(
+        "[Cycles] Extra ICG for cycles: " # Nat.toText(extraICGForCycles)
+        # " (from reducing burn " # Nat.toText(normalPlan.burnNetAmount)
+        # " → " # Nat.toText(plan.burnNetAmount) # ")"
+      );
+    };
     
     if (swapNetAmount == 0) {
       log_event(
@@ -1306,6 +1770,42 @@ shared persistent actor class Indexer () = this {
                   ),
                   null
                 );
+                
+                // After successful swap: Convert ICP from extra swapped ICG to cycles
+                if (needsCycleTopup and extraICGForCycles > 0 and swapNetAmount > 0) {
+                  // Calculate ICP value of the extra 10% ICG we swapped instead of burning
+                  // Formula: (extraICG / totalSwapped) * totalICP
+                  let icpForCycles = (extraICGForCycles * icpReceived) / swapNetAmount;
+                  let icpForDistribution = icpReceived - icpForCycles;
+                  
+                  log_debug(
+                    "[Cycles] Converting " # Nat.toText(icpForCycles) # " e8s ICP to cycles"
+                    # " (" # Nat.toText(extraICGForCycles) # " ICG worth)"
+                    # ", keeping " # Nat.toText(icpForDistribution) # " e8s for distribution"
+                  );
+                  
+                  // Convert ICP to cycles immediately (non-blocking)
+                  ignore (async {
+                    try {
+                      let targetCanister = Principal.fromActor(this); // Always top up self
+                      
+                      let result = await topup_canister_with_icp(icpForCycles, targetCanister);
+                      switch (result) {
+                        case (#ok(r)) {
+                          log_debug(
+                            "[Cycles] Successfully converted " # Nat.toText(icpForCycles)
+                            # " ICP to " # Nat.toText(r.cyclesDeposited) # " cycles"
+                          );
+                        };
+                        case (#err(e)) {
+                          log_error("[Cycles] Conversion failed: " # e);
+                        };
+                      };
+                    } catch (e) {
+                      log_error("[Cycles] Cycle conversion error: " # Error.message(e));
+                    };
+                  });
+                };
               };
               case (#err(e)) {
                 let errorText = switch (e) {
@@ -1447,7 +1947,7 @@ shared persistent actor class Indexer () = this {
     var burnNetAmount : Nat = 0;
     
     if (direction == #ICGToICP) {
-      switch (compute_icg_swap_plan(grossSwapAmount)) {
+      switch (compute_icg_swap_plan(grossSwapAmount, swap_burn_rate_percent)) {
         case (#ok(plan)) {
           swapAmountGross := plan.swapAmount;
           swapNetAmount := plan.swapNetAmount;
@@ -1838,6 +2338,31 @@ shared persistent actor class Indexer () = this {
       minRewardThreshold = min_reward_threshold;
       lastDistributionTimestamp = last_distribution_timestamp;
       distributionRound = distribution_round;
+    }
+  };
+
+  // Query function for cycle management metrics
+  public shared query func cycle_status() : async {
+    autoTopupEnabled : Bool;
+    minCyclesThreshold : Nat;
+    topupAmountCycles : Nat;
+    minIcpReserve : Nat;
+    targetCanisterForTopup : ?Principal;
+    totalCyclesDeposited : Nat;
+    lastTopupTimestamp : Int;
+    cycleTopupCount : Nat;
+    reducedBurnRatePercent : Nat;
+  } {
+    {
+      autoTopupEnabled = auto_topup_enabled;
+      minCyclesThreshold = min_cycles_threshold;
+      topupAmountCycles = topup_amount_cycles;
+      minIcpReserve = min_icp_reserve;
+      targetCanisterForTopup = target_canister_for_topup;
+      totalCyclesDeposited = total_cycles_deposited;
+      lastTopupTimestamp = last_topup_timestamp;
+      cycleTopupCount = cycle_topup_count;
+      reducedBurnRatePercent = reduced_burn_rate_percent;
     }
   };
 
