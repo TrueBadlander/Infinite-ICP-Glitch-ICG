@@ -250,11 +250,14 @@ module Types {
     totalAccounts : Nat;            // Total accounts eligible
     successful : Nat;              // Successful transfers
     failed : Nat;                  // Failed transfers
-    availableICP : Nat;            // ICP available at start
+    availableICP : Nat;            // ICP available at start (before team fee)
     totalUserBalances : Nat;       // Total ICG token balances
-    distributedICP : Nat;          // Total ICP distributed (including fees)
+    distributedICP : Nat;          // Total ICP distributed to users (including fees)
     feePerTransfer : Nat;          // Fee charged per transfer
     topRecipients : [(Account, Nat)]; // Top 20 addresses and their rewards
+    teamFeeAmount : Nat;           // ICP sent to team (0 if disabled)
+    teamFeeRecipient : ?Account;   // Team address (snapshot)
+    teamFeePercentage : Nat;       // Percentage used (basis points)
   };
   
   // Event Logging System
