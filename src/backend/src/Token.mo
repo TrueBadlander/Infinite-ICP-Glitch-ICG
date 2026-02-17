@@ -1100,6 +1100,11 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
       assert (accepted == amount);
   };
 
+  // Get current cycle balance of this canister
+  public query func get_cycles_balance() : async Nat {
+      ExperimentalCycles.balance()
+  };
+
   system func postupgrade() {
     //re wire up the listener after upgrade
     //uncomment the following line to register the transfer_listener
