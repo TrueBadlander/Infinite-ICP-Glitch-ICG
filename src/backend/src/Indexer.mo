@@ -161,6 +161,12 @@ shared persistent actor class Indexer () = this {
   stable var distribution_snapshots : [DistributionSnapshot] = [];
   stable var max_snapshots : Nat = 100; // Keep last 100 snapshots
   
+  // Team Fee Records - Separate from distribution snapshots to avoid breaking stable memory
+  public type TeamFeeRecord = Types.TeamFeeRecord;
+  
+  stable var team_fee_records : [TeamFeeRecord] = [];
+  stable var max_team_fee_records : Nat = 100; // Keep last 100 team fee records
+  
   // === Event Logging System === - using Types from Types.mo
   public type EventType = Types.EventType;
   public type Event = Types.Event;
@@ -3110,7 +3116,7 @@ shared persistent actor class Indexer () = this {
       sortedRecipients[i]
     });
     
-    // Create distribution snapshot
+    // Create distribution snapshot (without team fee data to preserve compatibility)
     let snapshot : DistributionSnapshot = {
       round = distribution_round;
       startTimestamp = startTimestamp;
@@ -3118,14 +3124,22 @@ shared persistent actor class Indexer () = this {
       totalAccounts = totalAccounts;
       successful = successful;
       failed = failed;
-      availableICP = originalAvailableICP; // Original balance before team fee
+      availableICP = availableICP; // Available ICP after team fee deduction
       totalUserBalances = totalUserBalances;
-      distributedICP = distributedICP; // ICP distributed to users only
+      distributedICP = distributedICP;
       feePerTransfer = feePerTransfer;
       topRecipients = topRecipients;
-      teamFeeAmount = teamFeeAmount; // Team fee collected (0 if disabled)
-      teamFeeRecipient = team_fee_account; // Team account snapshot
-      teamFeePercentage = team_fee_percentage; // Percentage used
+    };
+    
+    // Create separate team fee record
+    let teamFeeRecord : TeamFeeRecord = {
+      round = distribution_round;
+      timestamp = endTimestamp;
+      teamFeeAmount = teamFeeAmount;
+      teamFeeRecipient = team_fee_account;
+      teamFeePercentage = team_fee_percentage;
+      availableICPBeforeFee = originalAvailableICP;
+      success = teamFeeAmount > 0; // Only true if we actually collected a fee
     };
     
     // Append snapshot to history (keep last max_snapshots)
@@ -3150,6 +3164,30 @@ shared persistent actor class Indexer () = this {
       distribution_snapshots := Buffer.toArray(toKeep);
     } else {
       distribution_snapshots := Buffer.toArray(newSnapshots);
+    };
+    
+    // Append team fee record to history (keep last max_team_fee_records)
+    let newTeamFeeRecords = Buffer.Buffer<TeamFeeRecord>(max_team_fee_records);
+    
+    // Add existing team fee records
+    for (tfr in team_fee_records.vals()) {
+      newTeamFeeRecords.add(tfr);
+    };
+    
+    // Add new team fee record
+    newTeamFeeRecords.add(teamFeeRecord);
+    
+    // Keep only last max_team_fee_records records
+    if (newTeamFeeRecords.size() > max_team_fee_records) {
+      let toKeepFees = Buffer.Buffer<TeamFeeRecord>(max_team_fee_records);
+      var j = newTeamFeeRecords.size() - max_team_fee_records;
+      while (j < newTeamFeeRecords.size()) {
+        toKeepFees.add(newTeamFeeRecords.get(j));
+        j += 1;
+      };
+      team_fee_records := Buffer.toArray(toKeepFees);
+    } else {
+      team_fee_records := Buffer.toArray(newTeamFeeRecords);
     };
     
     {
@@ -3271,6 +3309,36 @@ shared persistent actor class Indexer () = this {
       totalFeesCollected = total_team_fees_collected;
       isEnabled = team_fee_account != null and team_fee_percentage > 0;
     };
+  };
+  
+  // Get team fee record history
+  public query func get_team_fee_records() : async [TeamFeeRecord] {
+    team_fee_records
+  };
+  
+  // Get team fee record for specific round
+  public query func get_team_fee_record(round : Nat) : async ?TeamFeeRecord {
+    Array.find<TeamFeeRecord>(team_fee_records, func(tfr) { tfr.round == round })
+  };
+  
+  // Get recent team fee records
+  public query func get_recent_team_fee_records(limit : Nat) : async [TeamFeeRecord] {
+    let count = if (limit > team_fee_records.size()) {
+      team_fee_records.size()
+    } else {
+      limit
+    };
+    let result = Buffer.Buffer<TeamFeeRecord>(count);
+    var i = if (team_fee_records.size() > count) {
+      team_fee_records.size() - count
+    } else {
+      0
+    };
+    while (i < team_fee_records.size()) {
+      result.add(team_fee_records[i]);
+      i += 1;
+    };
+    Buffer.toArray(result);
   };
   
   // === Event Log Query Functions ===
