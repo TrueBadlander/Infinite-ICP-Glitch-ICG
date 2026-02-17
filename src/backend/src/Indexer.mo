@@ -16,6 +16,7 @@ import ICRC4 "mo:icrc4-mo/ICRC4";
 import Timer "mo:base/Timer";
 import Result "mo:base/Result";
 import Int "mo:base/Int";
+import ExperimentalCycles "mo:base/ExperimentalCycles";
 import Array "mo:base/Array";
 import Debug "mo:base/Debug";
 import Types "Types";
@@ -154,6 +155,22 @@ shared persistent actor class Indexer () = this {
   stable var last_topup_timestamp : Int = 0; // Last successful cycle top-up timestamp
   stable var cycle_topup_count : Nat = 0; // Number of successful top-ups performed
   stable var reduced_burn_rate_percent : Nat = 10; // Burn rate when cycles needed (vs normal 20%)
+  
+  // === Token Cycle Auto Top-up Configuration ===
+  stable var token_cycle_timer_running : Bool = false; // Token cycle monitoring timer state
+  transient var token_cycle_timer_id : ?Timer.TimerId = null; // Token cycle timer reference
+  
+  stable var token_auto_topup_enabled : Bool = false; // Enable automatic token cycle top-up
+  stable var token_canister_id : ?Principal = null; // ICG token canister ID for cycle monitoring
+  stable var token_min_cycles_threshold : Nat = 1_000_000_000_000; // 1T cycles minimum threshold
+  stable var token_topup_cycles_amount : Nat = 2_000_000_000_000; // 2T cycles per top-up
+  
+  // Token Cycle Tracking & Monitoring
+  stable var total_token_cycles_sent : Nat = 0; // Total cycles sent to token canister
+  stable var token_topup_count : Nat = 0; // Number of successful token top-ups
+  stable var last_token_topup_timestamp : Int = 0; // Last token top-up time
+  stable var last_token_cycle_check : Int = 0; // Last cycle check time (for monitoring)
+  stable var token_topup_failures : Nat = 0; // Failed token top-up attempts
   
   // Distribution Snapshot (comprehensive history) - using Types from Types.mo
   public type DistributionSnapshot = Types.DistributionSnapshot;
@@ -475,6 +492,115 @@ shared persistent actor class Indexer () = this {
     );
   };
 
+  // === Token Cycle Auto Top-up Admin Functions ===
+  
+  /// Start the token cycle monitoring timer (runs every 60 seconds)
+  public shared ({ caller }) func admin_start_token_cycle_timer() : async Text {
+    assert_owner(caller);
+    
+    if (token_cycle_timer_running) {
+      return "Token cycle timer already running";
+    };
+    
+    // Create recurring timer (60 seconds)
+    token_cycle_timer_id := ?Timer.recurringTimer<system>(
+      #seconds(60),
+      token_cycle_check_callback
+    );
+    token_cycle_timer_running := true;
+    
+    log_event(
+      #Info({ message = "Token cycle monitoring timer started" }),
+      null,
+      ?caller
+    );
+    "Token cycle timer started"
+  };
+
+  /// Stop the token cycle monitoring timer
+  public shared ({ caller }) func admin_stop_token_cycle_timer() : async Text {
+    assert_owner(caller);
+    
+    switch (token_cycle_timer_id) {
+      case (null) {};
+      case (?id) { Timer.cancelTimer(id) };
+    };
+    
+    token_cycle_timer_id := null;
+    token_cycle_timer_running := false;
+    
+    log_event(
+      #Info({ message = "Token cycle monitoring timer stopped" }),
+      null,
+      ?caller
+    );
+    "Token cycle timer stopped"
+  };
+
+  /// Enable or disable automatic token cycle top-up
+  public shared ({ caller }) func admin_set_token_auto_topup(enabled : Bool) : async () {
+    assert_owner(caller);
+    let oldValue = token_auto_topup_enabled;
+    token_auto_topup_enabled := enabled;
+    log_event(
+      #ConfigChanged({
+        setting = "token_auto_topup_enabled";
+        oldValue = if (oldValue) "true" else "false";
+        newValue = if (enabled) "true" else "false";
+      }),
+      null,
+      ?caller
+    );
+  };
+
+  /// Set the token canister ID for cycle monitoring
+  public shared ({ caller }) func admin_set_token_canister_id(canister_id : Principal) : async () {
+    assert_owner(caller);
+    let oldId = token_canister_id;
+    token_canister_id := ?canister_id;
+    log_event(
+      #ConfigChanged({
+        setting = "token_canister_id";
+        oldValue = switch (oldId) { case (?id) Principal.toText(id); case (null) "null" };
+        newValue = Principal.toText(canister_id);
+      }),
+      null,
+      ?caller
+    );
+  };
+
+  /// Set the minimum cycle threshold for token top-up
+  public shared ({ caller }) func admin_set_token_min_cycles(threshold : Nat) : async () {
+    assert_owner(caller);
+    let oldValue = token_min_cycles_threshold;
+    token_min_cycles_threshold := threshold;
+    log_event(
+      #ConfigChanged({
+        setting = "token_min_cycles_threshold";
+        oldValue = Nat.toText(oldValue);
+        newValue = Nat.toText(threshold);
+      }),
+      null,
+      ?caller
+    );
+  };
+
+  /// Set the amount of cycles to send in each top-up
+  public shared ({ caller }) func admin_set_token_topup_amount(amount : Nat) : async () {
+    assert_owner(caller);
+    let oldValue = token_topup_cycles_amount;
+    token_topup_cycles_amount := amount;
+    log_event(
+      #ConfigChanged({
+        setting = "token_topup_cycles_amount";
+        oldValue = Nat.toText(oldValue);
+        newValue = Nat.toText(amount);
+      }),
+      null,
+      ?caller
+    );
+  };
+
   // === Swap Configuration ===
   public shared ({ caller }) func admin_set_icp_canister(icp_canister : Principal) : async () {
     assert_owner(caller);
@@ -744,6 +870,65 @@ shared persistent actor class Indexer () = this {
         ?("Error details logged"),
         null
       );
+    };
+  };
+
+  // Internal callback for token cycle monitoring timer
+  private func token_cycle_check_callback() : async () {
+    if (not token_auto_topup_enabled) { return };
+    
+    last_token_cycle_check := Time.now();
+    
+    switch (token_canister_id) {
+      case (null) { return }; // No token configured
+      case (?tokenId) {
+        try {
+          // Query token's cycle balance
+          let token_actor = actor(Principal.toText(tokenId)) : actor {
+            get_cycles_balance : query () -> async Nat;
+            deposit_cycles : () -> async ();
+          };
+          
+          let token_balance = await token_actor.get_cycles_balance();
+          
+          // Check if below threshold
+          if (token_balance < token_min_cycles_threshold) {
+            // Check if we have enough cycles to send (keep 100B buffer)
+            let our_balance = ExperimentalCycles.balance();
+            
+            if (our_balance >= (token_topup_cycles_amount + 100_000_000_000)) {
+              // Send cycles directly to token (no ICP conversion needed)
+              ExperimentalCycles.add<system>(token_topup_cycles_amount);
+              await token_actor.deposit_cycles();
+              
+              // Update tracking
+              total_token_cycles_sent += token_topup_cycles_amount;
+              token_topup_count += 1;
+              last_token_topup_timestamp := Time.now();
+              
+              log_event(
+                #Info({ message = "Token topped up with " # Nat.toText(token_topup_cycles_amount) # " cycles (balance was " # Nat.toText(token_balance) # ")" }),
+                null,
+                null
+              );
+            } else {
+              log_event(
+                #Error({ message = "Insufficient cycles to top up token" }),
+                ?("Indexer balance: " # Nat.toText(our_balance)),
+                null
+              );
+              token_topup_failures += 1;
+            };
+          };
+        } catch (e) {
+          log_event(
+            #Error({ message = "Token cycle check failed: " # Error.message(e) }),
+            null,
+            null
+          );
+          token_topup_failures += 1;
+        };
+      };
     };
   };
 
@@ -3320,6 +3505,35 @@ shared persistent actor class Indexer () = this {
   public query func get_team_fee_record(round : Nat) : async ?TeamFeeRecord {
     Array.find<TeamFeeRecord>(team_fee_records, func(tfr) { tfr.round == round })
   };
+
+  // === Token Cycle Auto Top-up Query Functions ===
+  
+  /// Get token cycle auto top-up status and statistics
+  public query func get_token_cycle_status() : async {
+    timer_running : Bool;
+    auto_topup_enabled : Bool;
+    token_canister_id : ?Principal;
+    min_threshold : Nat;
+    topup_amount : Nat;
+    total_cycles_sent : Nat;
+    topup_count : Nat;
+    last_topup : Int;
+    last_check : Int;
+    failures : Nat;
+  } {
+    {
+      timer_running = token_cycle_timer_running;
+      auto_topup_enabled = token_auto_topup_enabled;
+      token_canister_id = token_canister_id;
+      min_threshold = token_min_cycles_threshold;
+      topup_amount = token_topup_cycles_amount;
+      total_cycles_sent = total_token_cycles_sent;
+      topup_count = token_topup_count;
+      last_topup = last_token_topup_timestamp;
+      last_check = last_token_cycle_check;
+      failures = token_topup_failures;
+    }
+  };
   
   // Get recent team fee records
   public query func get_recent_team_fee_records(limit : Nat) : async [TeamFeeRecord] {
@@ -3459,6 +3673,17 @@ shared persistent actor class Indexer () = this {
         });
       } else {
         swap_timer_running := false;
+      };
+    };
+    
+    // Restart token cycle monitoring timer if it was running before upgrade
+    if (token_cycle_timer_running) {
+      if (token_canister_id != null and token_auto_topup_enabled) {
+        token_cycle_timer_id := ?Timer.recurringTimer<system>(#seconds(60), func() : async () {
+          await token_cycle_check_callback();
+        });
+      } else {
+        token_cycle_timer_running := false;
       };
     };
   };
