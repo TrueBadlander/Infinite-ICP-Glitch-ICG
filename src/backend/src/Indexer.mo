@@ -919,6 +919,13 @@ shared persistent actor class Indexer () = this {
               );
               token_topup_failures += 1;
             };
+          } else {
+            // Balance is healthy, log successful check
+            log_event(
+              #Info({ message = "Token cycle check completed - balance healthy: " # Nat.toText(token_balance) # " cycles" }),
+              ?"Automatic check from timer",
+              null
+            );
           };
         } catch (e) {
           log_event(
