@@ -615,9 +615,9 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           return user_result;
         };
       } 
-      // STEP 3: SELL-SIDE TAX - When user transfers (user → pool)
-      else if (not is_registered_dex(caller) and treasury_account != null) {
-        // User pays ADDITIONAL 5% tax on top of transfer amount
+      // STEP 3: SELL-SIDE TAX - When user transfers TO a DEX (user → pool)
+      else if (not is_registered_dex(caller) and is_registered_dex(args.to.owner) and treasury_account != null) {
+        // User pays ADDITIONAL 5% tax on top of transfer amount when selling to DEX
         let transfer_fee = icrc1().fee();
         let tax_amount = calculate_tax(args.amount);
         let total_fees = 2 * transfer_fee;

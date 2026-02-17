@@ -139,6 +139,11 @@ shared persistent actor class Indexer () = this {
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_round : Nat = 0; // Track distribution rounds
   
+  // === Team Fee Configuration ===
+  stable var team_fee_account : ?Account = null; // Team's ICP receiving address for fees
+  stable var team_fee_percentage : Nat = 50; // Fee in basis points (50 = 0.5%, 100 = 1%)
+  stable var total_team_fees_collected : Nat = 0; // Track total fees collected for team
+  
   // === Cycle Management Configuration ===
   stable var auto_topup_enabled : Bool = false; // Enable automatic cycle topping
   stable var min_cycles_threshold : Nat = 500_000_000_000; // 500B cycles (minimum before top-up)
@@ -395,6 +400,69 @@ shared persistent actor class Indexer () = this {
         setting = "min_reward_threshold";
         oldValue = Nat.toText(oldThreshold);
         newValue = Nat.toText(threshold);
+      }),
+      null,
+      ?caller
+    );
+  };
+
+  // === Team Fee Configuration ===
+  
+  /// Set the team fee collection account
+  /// Team receives a percentage of ICP before user distribution
+  /// Set to null to disable team fee collection
+  public shared ({ caller }) func admin_set_team_fee_account(account : Account) : async () {
+    assert_owner(caller);
+    let oldAccount = team_fee_account;
+    team_fee_account := ?account;
+    log_event(
+      #ConfigChanged({
+        setting = "team_fee_account";
+        oldValue = switch (oldAccount) { 
+          case (?acc) Principal.toText(acc.owner); 
+          case (null) "null" 
+        };
+        newValue = Principal.toText(account.owner);
+      }),
+      null,
+      ?caller
+    );
+  };
+
+  /// Remove the team fee account (disables team fee collection)
+  public shared ({ caller }) func admin_remove_team_fee_account() : async () {
+    assert_owner(caller);
+    let oldAccount = team_fee_account;
+    team_fee_account := null;
+    log_event(
+      #ConfigChanged({
+        setting = "team_fee_account";
+        oldValue = switch (oldAccount) { 
+          case (?acc) Principal.toText(acc.owner); 
+          case (null) "null" 
+        };
+        newValue = "null";
+      }),
+      null,
+      ?caller
+    );
+  };
+
+  /// Set team fee percentage in basis points
+  /// Examples: 50 = 0.5%, 100 = 1%, 200 = 2%
+  /// Set to 0 to disable fees while keeping account configured
+  public shared ({ caller }) func admin_set_team_fee_percentage(basisPoints : Nat) : async () {
+    assert_owner(caller);
+    if (basisPoints > 1000) { 
+      D.trap("Team fee percentage too high (max 10% = 1000 basis points)"); 
+    };
+    let oldPercentage = team_fee_percentage;
+    team_fee_percentage := basisPoints;
+    log_event(
+      #ConfigChanged({
+        setting = "team_fee_percentage";
+        oldValue = Nat.toText(oldPercentage);
+        newValue = Nat.toText(basisPoints);
       }),
       null,
       ?caller
@@ -2686,6 +2754,71 @@ shared persistent actor class Indexer () = this {
       subaccount = null;
     };
     var availableICP = await icpLedger.icrc1_balance_of(indexerAccount);
+    
+    // Store original available ICP for snapshot
+    let originalAvailableICP = availableICP;
+    
+    // === TEAM FEE COLLECTION ===
+    // Transfer team fee BEFORE user distribution
+    var teamFeeAmount : Nat = 0;
+    
+    if (availableICP > 0 and team_fee_percentage > 0) {
+      switch (team_fee_account) {
+        case (?teamAccount) {
+          // Calculate team fee in basis points (50 = 0.5%, 100 = 1%)
+          let teamFeeGross = (availableICP * team_fee_percentage) / 10_000;
+          
+          // Check if fee is worth transferring (must cover transfer fee + threshold)
+          if (teamFeeGross > feePerTransfer + min_reward_threshold) {
+            let teamFeeNet = teamFeeGross - feePerTransfer;
+            
+            // Transfer fee to team
+            let teamTransferResult = await icpLedger.icrc1_transfer({
+              from_subaccount = null;
+              to = teamAccount;
+              amount = teamFeeNet;
+              fee = ?feePerTransfer;
+              memo = null;
+              created_at_time = null;
+            });
+            
+            switch (teamTransferResult) {
+              case (#Ok(_)) {
+                // Success - deduct from available ICP
+                teamFeeAmount := teamFeeGross; // Includes the fee
+                availableICP := availableICP - teamFeeGross;
+                total_team_fees_collected += teamFeeGross;
+                
+                log_event(
+                  #DistributionCompleted({
+                    round = distribution_round;
+                    totalAccounts = 1;
+                    successful = 1;
+                    failed = 0;
+                    distributedICP = teamFeeGross;
+                  }),
+                  ?("Team fee collected: " # Nat.toText(teamFeeNet) # " e8s (+" # Nat.toText(feePerTransfer) # " fee)"),
+                  null
+                );
+              };
+              case (#Err(err)) {
+                // Failed - log error but continue with full distribution to users
+                let errText = transfer_error_to_text(err);
+                log_event(
+                  #Error({ message = "Team fee transfer failed: " # errText }),
+                  ?("Attempted: " # Nat.toText(teamFeeNet) # " e8s to team"),
+                  null
+                );
+                // teamFeeAmount stays 0, availableICP unchanged
+              };
+            };
+          };
+        };
+        case (null) {
+          // Team account not set, skip fee collection
+        };
+      };
+    };
 
     if (availableICP == 0) {
       return {
@@ -2985,11 +3118,14 @@ shared persistent actor class Indexer () = this {
       totalAccounts = totalAccounts;
       successful = successful;
       failed = failed;
-      availableICP = availableICP;
+      availableICP = originalAvailableICP; // Original balance before team fee
       totalUserBalances = totalUserBalances;
-      distributedICP = distributedICP;
+      distributedICP = distributedICP; // ICP distributed to users only
       feePerTransfer = feePerTransfer;
       topRecipients = topRecipients;
+      teamFeeAmount = teamFeeAmount; // Team fee collected (0 if disabled)
+      teamFeeRecipient = team_fee_account; // Team account snapshot
+      teamFeePercentage = team_fee_percentage; // Percentage used
     };
     
     // Append snapshot to history (keep last max_snapshots)
@@ -3097,6 +3233,43 @@ shared persistent actor class Indexer () = this {
       distributionIntervalMinutes = distribution_interval_minutes;
       isTimerRunning = distribution_timer_running;
       lastDistributionTime = last_distribution_timestamp;
+    };
+  };
+  
+  // Get team fee configuration
+  public query func get_team_fee_config() : async {
+    teamFeeAccount : ?Account;
+    teamFeePercentage : Nat;
+    teamFeePercentageDecimal : Text; // Human-readable (e.g., "0.5%")
+    totalFeesCollected : Nat;
+    isEnabled : Bool;
+  } {
+    let percentageDecimal = if (team_fee_percentage == 0) {
+      "0%"
+    } else if (team_fee_percentage < 10) {
+      "0.0" # Nat.toText(team_fee_percentage) # "%"
+    } else if (team_fee_percentage < 100) {
+      let whole = team_fee_percentage / 10;
+      let decimal = team_fee_percentage % 10;
+      "0." # Nat.toText(whole) # Nat.toText(decimal) # "%"
+    } else {
+      let whole = team_fee_percentage / 100;
+      let remainder = team_fee_percentage % 100;
+      if (remainder == 0) {
+        Nat.toText(whole) # "%"
+      } else if (remainder < 10) {
+        Nat.toText(whole) # ".0" # Nat.toText(remainder) # "%"
+      } else {
+        Nat.toText(whole) # "." # Nat.toText(remainder) # "%"
+      };
+    };
+    
+    {
+      teamFeeAccount = team_fee_account;
+      teamFeePercentage = team_fee_percentage;
+      teamFeePercentageDecimal = percentageDecimal;
+      totalFeesCollected = total_team_fees_collected;
+      isEnabled = team_fee_account != null and team_fee_percentage > 0;
     };
   };
   
