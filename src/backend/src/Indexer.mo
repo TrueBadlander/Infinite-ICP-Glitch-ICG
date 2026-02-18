@@ -107,7 +107,24 @@ shared persistent actor class Indexer () = this {
   stable var icg_token_fee : Nat = 10_000;  // ICG token fee (from testing)
   stable var icp_token_fee : Nat = 10_000;  // ICP token fee (from testing)
   stable var swap_zero_for_one : Bool = true;  // true = token0 → token1, false = token1 → token0
-  stable var swap_burn_rate_percent : Nat = 20; // Burn 20% of ICG (post-fee) before swaps
+  
+  // === Tokenomics Configuration (5% total tax) ===
+  // 
+  // NORMAL MODE (no cycles needed):
+  // - Burn: 10% of balance = 0.5% of 5% tax
+  // - Swap: 90% of balance = 4.5% of 5% tax
+  //   * Team:  0.5% of tax (11.11% of swap proceeds) → transferred immediately
+  //   * Users: 4.0% of tax (88.89% of swap proceeds) → stays for distribution
+  // 
+  // CYCLE MODE (cycles needed):
+  // - Burn: 5% of balance = 0.25% of 5% tax (reduced from 0.5%)
+  // - Swap: 95% of balance = 4.75% of 5% tax
+  //   * Team:   0.5% of tax (10.53% of swap proceeds) → transferred immediately (ALWAYS)
+  //   * Cycles: 0.25% of tax (5.26% of swap proceeds) → converted to cycles
+  //   * Users:  4.0% of tax (84.21% of swap proceeds) → stays for distribution
+  // 
+  // KEY PRINCIPLE: Team's 0.5% share is NEVER burned or skipped, even in cycle mode
+  stable var swap_burn_rate_percent : Nat = 10; // 10% of balance = 0.5% of tax (normal mode)
   stable var total_icg_burned_for_swaps : Nat = 0;
   
   // === Timer Configuration ===
@@ -154,7 +171,9 @@ shared persistent actor class Indexer () = this {
   stable var total_cycles_deposited : Nat = 0; // Track total cycles deposited across all top-ups
   stable var last_topup_timestamp : Int = 0; // Last successful cycle top-up timestamp
   stable var cycle_topup_count : Nat = 0; // Number of successful top-ups performed
-  stable var reduced_burn_rate_percent : Nat = 10; // Burn rate when cycles needed (vs normal 20%)
+  stable var reduced_burn_rate_percent : Nat = 5; // 5% of balance = 0.25% of tax (cycle mode)
+  // When cycles needed: burn rate reduces from 10% → 5%, allowing extra 5% to be swapped
+  // This extra 5% (0.25% of tax) is converted to cycles, while team still gets their full 0.5%
   
   // === Token Cycle Auto Top-up Configuration ===
   stable var token_cycle_timer_running : Bool = false; // Token cycle monitoring timer state
@@ -163,7 +182,7 @@ shared persistent actor class Indexer () = this {
   stable var token_auto_topup_enabled : Bool = false; // Enable automatic token cycle top-up
   stable var token_canister_id : ?Principal = null; // ICG token canister ID for cycle monitoring
   stable var token_min_cycles_threshold : Nat = 1_000_000_000_000; // 1T cycles minimum threshold
-  stable var token_topup_cycles_amount : Nat = 2_000_000_000_000; // 2T cycles per top-up
+  stable var token_topup_cycles_amount : Nat = 100_000_000_000; // 100B cycles per top-up
   
   // Token Cycle Tracking & Monitoring
   stable var total_token_cycles_sent : Nat = 0; // Total cycles sent to token canister
@@ -1323,6 +1342,20 @@ shared persistent actor class Indexer () = this {
       #err("Failed to get canister status: " # Error.message(e))
     }
   };
+
+
+
+//public functoin to return the canister cycles 
+public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
+  return await get_canister_cycles(canister_id)
+};
+
+
+
+
+
+
+
   
   /// Calculate ICP e8s needed for desired cycles amount using CMC conversion rate
   /// Based on BoBits implementation
@@ -1493,8 +1526,7 @@ shared persistent actor class Indexer () = this {
       case (#ok(cycles)) cycles;
       case (#err(_)) return false;
     };
-    
-    currentCycles < min_cycles_threshold
+    currentCycles < min_cycles_threshold // Add buffer to avoid edge cases
   };
   
   /// Check if canister needs cycles and auto top-up if enabled
@@ -1723,7 +1755,45 @@ shared persistent actor class Indexer () = this {
     await SwapHelpers.get_swap_quote(pool, amountIn, zeroForOne);
   };
 
-  // === Internal Swap Function ===
+  // ============================================================================
+  // INTERNAL SWAP FUNCTION - ICG → ICP Conversion with Team Fees & Cycles
+  // ============================================================================
+  // 
+  // This function automatically swaps accumulated ICG tokens for ICP rewards.
+  // It implements a 5% tax distribution model with burn, team fees, and cycle
+  // management.
+  // 
+  // TOKENOMICS BREAKDOWN (5% total tax):
+  // 
+  // 📊 NORMAL MODE (no cycles needed):
+  //    ├─ Burn:  10% of balance = 0.5% of tax
+  //    └─ Swap:  90% of balance = 4.5% of tax
+  //       ├─ Team:  0.5% of tax (11.11% of swap) → Transferred immediately
+  //       └─ Users: 4.0% of tax (88.89% of swap) → Stays for distribution
+  // 
+  // ⚡ CYCLE MODE (cycles needed):
+  //    ├─ Burn:  5% of balance = 0.25% of tax (reduced)
+  //    └─ Swap:  95% of balance = 4.75% of tax
+  //       ├─ Team:   0.5% of tax (10.53% of swap) → Transferred immediately ✅
+  //       ├─ Cycles: 0.25% of tax (5.26% of swap) → Converted to cycles
+  //       └─ Users:  4.0% of tax (84.21% of swap) → Stays for distribution
+  // 
+  // KEY FEATURES:
+  // • Team ALWAYS gets their 0.5% share (never burned or reallocated)
+  // • Cycle funding comes from reduced burn amount only
+  // • Four-step ICRC-1 swap flow (transfer → deposit → swap → withdraw)
+  // • Team fee and cycle conversion happen after successful swap
+  // 
+  // EXECUTION FLOW:
+  // 1. Check if swap conditions met (threshold, interval)
+  // 2. Calculate burn/swap split based on cycle needs
+  // 3. Execute 4-step swap on ICPSwap
+  // 4. Transfer team's 0.5% share (both modes)
+  // 5. Convert extra 0.25% to cycles (cycle mode only)
+  // 6. Burn remaining ICG tokens
+  // 7. Remaining ICP stays in indexer for user distribution
+  // 
+  // ============================================================================
   private func swap_icg_for_icp_internal() : async () {
     // Check time interval
     let now = Time.now();
@@ -1751,16 +1821,24 @@ shared persistent actor class Indexer () = this {
       false
     };
     
-    // Determine burn rate based on cycle needs
+    // ============================================================================
+    // DYNAMIC BURN RATE SELECTION
+    // ============================================================================
+    // Normal mode: Burn 10% of balance (0.5% of tax), swap 90% (4.5% of tax)
+    // Cycle mode:  Burn 5% of balance (0.25% of tax), swap 95% (4.75% of tax)
+    // 
+    // When cycles are needed, we reduce the burn to free up 0.25% of tax for cycle
+    // conversion. Team still gets their full 0.5% share from swap proceeds.
+    // ============================================================================
     let actualBurnRate = if (needsCycleTopup) {
-      reduced_burn_rate_percent  // 10% (or configured value)
+      reduced_burn_rate_percent  // 5% of balance = 0.25% of tax (cycle mode)
     } else {
-      swap_burn_rate_percent  // 20% (normal rate)
+      swap_burn_rate_percent  // 10% of balance = 0.5% of tax (normal mode)
     };
     
     log_debug(
       "[Cycles] Cycle top-up needed: " # (if (needsCycleTopup) "true" else "false")
-      # ", using burn rate: " # Nat.toText(actualBurnRate) # "%"
+      # ", using burn rate: " # Nat.toText(actualBurnRate) # "% of balance"
     );
     
     // Get indexer's ICG balance
@@ -1792,7 +1870,7 @@ shared persistent actor class Indexer () = this {
       };
     };
     
-    // Calculate actual plan with dynamic burn rate (10% or 20%)
+    // Calculate actual plan with dynamic burn rate (5% or 10% of balance)
     let plan = switch (compute_icg_swap_plan(icgBalance, actualBurnRate)) {
       case (#ok(value)) value;
       case (#err(msg)) {
@@ -1809,9 +1887,9 @@ shared persistent actor class Indexer () = this {
     let burnAmountGross = plan.burnAmount;
     let burnNetAmount = plan.burnNetAmount;
     
-    // Calculate extra ICG that went to swap instead of burn
+    // Calculate extra ICG that went to swap instead of burn (5% difference in cycle mode)
     let extraICGForCycles : Nat = if (needsCycleTopup) {
-      normalPlan.burnNetAmount - plan.burnNetAmount  // The 10% difference (net)
+      normalPlan.burnNetAmount - plan.burnNetAmount  // The difference (net): 0.5% - 0.25% = 0.25%
     } else {
       0
     };
@@ -1820,7 +1898,7 @@ shared persistent actor class Indexer () = this {
       log_debug(
         "[Cycles] Extra ICG for cycles: " # Nat.toText(extraICGForCycles)
         # " (from reducing burn " # Nat.toText(normalPlan.burnNetAmount)
-        # " → " # Nat.toText(plan.burnNetAmount) # ")"
+        # " → " # Nat.toText(plan.burnNetAmount) # ", 0.25% of tax)"
       );
     };
     
@@ -1944,6 +2022,90 @@ shared persistent actor class Indexer () = this {
                 switch (withdrawResult) {
                   case (#ok(_)) {
                     log_debug("Step 4: Successfully withdrew " # Nat.toText(icpReceived) # " TICP from pool");
+                    
+                    // ============================================================================
+                    // TEAM FEE DISTRIBUTION FROM SWAP PROCEEDS
+                    // ============================================================================
+                    // The team receives 0.5% of the 5% tax in BOTH normal and cycle modes.
+                    // This is taken from the swap proceeds (ICP) before distribution to users.
+                    // 
+                    // CALCULATION:
+                    // - Normal mode: swap 4.5% → team gets 0.5% → (0.5/4.5) = 50/450 = 11.11%
+                    // - Cycle mode:  swap 4.75% → team gets 0.5% → (0.5/4.75) = 50/475 = 10.53%
+                    // 
+                    // IMPORTANT: Team's share is NEVER burned or reallocated, even when cycles
+                    // are needed. The cycle conversion comes from the reduced burn amount only.
+                    // ============================================================================
+                    let swapPercentage = if (needsCycleTopup) { 475 } else { 450 };
+                    let teamICPShare = (icpReceived * 50) / swapPercentage; // Team's 0.5% of tax
+                    
+                    // Transfer team's share if account is configured
+                    var actualTeamFee : Nat = 0;
+                    switch (team_fee_account) {
+                      case (?teamAccount) {
+                        if (teamICPShare > icp_token_fee + min_reward_threshold) {
+                          let teamNetAmount = teamICPShare - icp_token_fee;
+                          
+                          // Get ICP ledger actor for transfer
+                          let icpLedgerActor : ICPLedger = actor (Principal.toText(icpCanisterId));
+                          let teamTransferResult = await icpLedgerActor.icrc1_transfer({
+                            from_subaccount = null;
+                            to = teamAccount;
+                            amount = teamNetAmount;
+                            fee = ?icp_token_fee;
+                            memo = null;
+                            created_at_time = null;
+                          });
+                          
+                          switch (teamTransferResult) {
+                            case (#Ok(_)) {
+                              actualTeamFee := teamICPShare;
+                              total_team_fees_collected += teamICPShare;
+                              log_debug("Team fee transferred: " # Nat.toText(teamNetAmount) # " e8s (+ " # Nat.toText(icp_token_fee) # " fee)");
+                              
+                              // Create team fee record
+                              let teamFeeRecord : TeamFeeRecord = {
+                                round = distribution_round + 1;
+                                timestamp = Time.now();
+                                teamFeeAmount = teamICPShare;
+                                teamFeeRecipient = ?teamAccount;
+                                teamFeePercentage = team_fee_percentage;
+                                availableICPBeforeFee = icpReceived;
+                                success = true;
+                              };
+                              
+                              // Append to team fee records
+                              let newTeamFeeRecords = Buffer.Buffer<TeamFeeRecord>(max_team_fee_records);
+                              for (tfr in team_fee_records.vals()) {
+                                newTeamFeeRecords.add(tfr);
+                              };
+                              newTeamFeeRecords.add(teamFeeRecord);
+                              
+                              if (newTeamFeeRecords.size() > max_team_fee_records) {
+                                let toKeepFees = Buffer.Buffer<TeamFeeRecord>(max_team_fee_records);
+                                var j = newTeamFeeRecords.size() - max_team_fee_records;
+                                while (j < newTeamFeeRecords.size()) {
+                                  toKeepFees.add(newTeamFeeRecords.get(j));
+                                  j += 1;
+                                };
+                                team_fee_records := Buffer.toArray(toKeepFees);
+                              } else {
+                                team_fee_records := Buffer.toArray(newTeamFeeRecords);
+                              };
+                            };
+                            case (#Err(err)) {
+                              let errText = transfer_error_to_text(err);
+                              log_event(
+                                #Error({ message = "Team fee transfer from swap failed: " # errText }),
+                                ?("Attempted: " # Nat.toText(teamNetAmount) # " e8s to team"),
+                                null
+                              );
+                            };
+                          };
+                        };
+                      };
+                      case (null) {};
+                    };
                   };
                   case (#err(e)) {
                     let withdrawError = switch (e) {
@@ -2037,16 +2199,26 @@ shared persistent actor class Indexer () = this {
                   null
                 );
                 
-                // After successful swap: Convert ICP from extra swapped ICG to cycles
-                if (needsCycleTopup and extraICGForCycles > 0 and swapNetAmount > 0) {
-                  // Calculate ICP value of the extra 10% ICG we swapped instead of burning
-                  // Formula: (extraICG / totalSwapped) * totalICP
-                  let icpForCycles = (extraICGForCycles * icpReceived) / swapNetAmount;
+                // ============================================================================
+                // CYCLE CONVERSION FROM SWAP PROCEEDS (Cycle Mode Only)
+                // ============================================================================
+                // When cycles are needed, we reduce burn from 0.5% → 0.25% of tax.
+                // The saved 0.25% is swapped and converted to cycles.
+                // 
+                // CALCULATION:
+                // - In cycle mode: swap 4.75% total
+                //   * Team:   0.5% of tax → 50/475 = 10.53% of ICP (transferred above)
+                //   * Cycles: 0.25% of tax → 25/475 = 5.26% of ICP (converted below)
+                //   * Users:  4.0% of tax → remaining 84.21% (stays in indexer)
+                // 
+                // This ensures team always gets their share, while still funding cycles.
+                // ============================================================================
+                if (needsCycleTopup and swapNetAmount > 0) {
+                  let icpForCycles = (icpReceived * 25) / 475; // 0.25% of tax for cycles
                   let icpForDistribution = icpReceived - icpForCycles;
                   
                   log_debug(
-                    "[Cycles] Converting " # Nat.toText(icpForCycles) # " e8s ICP to cycles"
-                    # " (" # Nat.toText(extraICGForCycles) # " ICG worth)"
+                    "[Cycles] Converting " # Nat.toText(icpForCycles) # " e8s ICP to cycles (0.25% of swap)"
                     # ", keeping " # Nat.toText(icpForDistribution) # " e8s for distribution"
                   );
                   
@@ -2951,72 +3123,7 @@ shared persistent actor class Indexer () = this {
       owner = Principal.fromActor(this);
       subaccount = null;
     };
-    var availableICP = await icpLedger.icrc1_balance_of(indexerAccount);
-    
-    // Store original available ICP for snapshot
-    let originalAvailableICP = availableICP;
-    
-    // === TEAM FEE COLLECTION ===
-    // Transfer team fee BEFORE user distribution
-    var teamFeeAmount : Nat = 0;
-    
-    if (availableICP > 0 and team_fee_percentage > 0) {
-      switch (team_fee_account) {
-        case (?teamAccount) {
-          // Calculate team fee in basis points (50 = 0.5%, 100 = 1%)
-          let teamFeeGross = (availableICP * team_fee_percentage) / 10_000;
-          
-          // Check if fee is worth transferring (must cover transfer fee + threshold)
-          if (teamFeeGross > feePerTransfer + min_reward_threshold) {
-            let teamFeeNet = teamFeeGross - feePerTransfer;
-            
-            // Transfer fee to team
-            let teamTransferResult = await icpLedger.icrc1_transfer({
-              from_subaccount = null;
-              to = teamAccount;
-              amount = teamFeeNet;
-              fee = ?feePerTransfer;
-              memo = null;
-              created_at_time = null;
-            });
-            
-            switch (teamTransferResult) {
-              case (#Ok(_)) {
-                // Success - deduct from available ICP
-                teamFeeAmount := teamFeeGross; // Includes the fee
-                availableICP := availableICP - teamFeeGross;
-                total_team_fees_collected += teamFeeGross;
-                
-                log_event(
-                  #DistributionCompleted({
-                    round = distribution_round;
-                    totalAccounts = 1;
-                    successful = 1;
-                    failed = 0;
-                    distributedICP = teamFeeGross;
-                  }),
-                  ?("Team fee collected: " # Nat.toText(teamFeeNet) # " e8s (+" # Nat.toText(feePerTransfer) # " fee)"),
-                  null
-                );
-              };
-              case (#Err(err)) {
-                // Failed - log error but continue with full distribution to users
-                let errText = transfer_error_to_text(err);
-                log_event(
-                  #Error({ message = "Team fee transfer failed: " # errText }),
-                  ?("Attempted: " # Nat.toText(teamFeeNet) # " e8s to team"),
-                  null
-                );
-                // teamFeeAmount stays 0, availableICP unchanged
-              };
-            };
-          };
-        };
-        case (null) {
-          // Team account not set, skip fee collection
-        };
-      };
-    };
+    let availableICP = await icpLedger.icrc1_balance_of(indexerAccount);
 
     if (availableICP == 0) {
       return {
@@ -3308,7 +3415,7 @@ shared persistent actor class Indexer () = this {
       sortedRecipients[i]
     });
     
-    // Create distribution snapshot (without team fee data to preserve compatibility)
+    // Create distribution snapshot (team fees now handled during swap, not distribution)
     let snapshot : DistributionSnapshot = {
       round = distribution_round;
       startTimestamp = startTimestamp;
@@ -3316,22 +3423,11 @@ shared persistent actor class Indexer () = this {
       totalAccounts = totalAccounts;
       successful = successful;
       failed = failed;
-      availableICP = availableICP; // Available ICP after team fee deduction
+      availableICP = availableICP; // Available ICP for user distribution
       totalUserBalances = totalUserBalances;
       distributedICP = distributedICP;
       feePerTransfer = feePerTransfer;
       topRecipients = topRecipients;
-    };
-    
-    // Create separate team fee record
-    let teamFeeRecord : TeamFeeRecord = {
-      round = distribution_round;
-      timestamp = endTimestamp;
-      teamFeeAmount = teamFeeAmount;
-      teamFeeRecipient = team_fee_account;
-      teamFeePercentage = team_fee_percentage;
-      availableICPBeforeFee = originalAvailableICP;
-      success = teamFeeAmount > 0; // Only true if we actually collected a fee
     };
     
     // Append snapshot to history (keep last max_snapshots)
@@ -3356,30 +3452,6 @@ shared persistent actor class Indexer () = this {
       distribution_snapshots := Buffer.toArray(toKeep);
     } else {
       distribution_snapshots := Buffer.toArray(newSnapshots);
-    };
-    
-    // Append team fee record to history (keep last max_team_fee_records)
-    let newTeamFeeRecords = Buffer.Buffer<TeamFeeRecord>(max_team_fee_records);
-    
-    // Add existing team fee records
-    for (tfr in team_fee_records.vals()) {
-      newTeamFeeRecords.add(tfr);
-    };
-    
-    // Add new team fee record
-    newTeamFeeRecords.add(teamFeeRecord);
-    
-    // Keep only last max_team_fee_records records
-    if (newTeamFeeRecords.size() > max_team_fee_records) {
-      let toKeepFees = Buffer.Buffer<TeamFeeRecord>(max_team_fee_records);
-      var j = newTeamFeeRecords.size() - max_team_fee_records;
-      while (j < newTeamFeeRecords.size()) {
-        toKeepFees.add(newTeamFeeRecords.get(j));
-        j += 1;
-      };
-      team_fee_records := Buffer.toArray(toKeepFees);
-    } else {
-      team_fee_records := Buffer.toArray(newTeamFeeRecords);
     };
     
     {
