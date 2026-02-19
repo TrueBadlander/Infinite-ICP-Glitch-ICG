@@ -7,9 +7,9 @@ import { TopRecipientsCarousel } from "./TopRecipientsCarousel";
 import { getDistributionTimerInfo, getTotalBurnedICG } from "@/lib/canister";
 
 const bootLogs = [
-  "canister_status($ICG) = OK",
-  "neuron_locked = false | cycle_timer = LIVE",
-  "auto_distribute($ICP) :: ACTIVE [03:00]",
+  "canister_status($ICG) = RUNNING",
+  "neuron_locked = false | timer_tick = LIVE",
+  "auto_distribute($ICP) :: ACTIVE [05:00]",
 ];
 
 const navButtons = [

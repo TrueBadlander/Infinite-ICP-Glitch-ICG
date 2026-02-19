@@ -22,7 +22,7 @@ const features: Feature[] = [
   {
     icon: ">_",
     title: "5%_TAX_DISTRIBUTION",
-    description: "Every buy and sell transaction contributes to the ICP distribution pool",
+    description: "Every buy and sell swap contributes to the ICP distribution pool",
     borderChar: "#",
     titlePrefix: "## >",
   },

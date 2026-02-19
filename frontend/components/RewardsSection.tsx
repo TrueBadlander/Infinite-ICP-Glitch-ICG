@@ -8,11 +8,11 @@ const loopSections = [
     title: "HOW_IT_WORKS",
     titleHash: "## HOW_IT_WORKS ############",
     bullets: [
-      "5% tax is collected from every buy and sell transaction",
+      "5% tax is collected from every buy and sell swap",
       <span key="tax-split">
         Tax is split:{" "}
         <span className="text-green-500">
-          4% converted to ICP, 1% burned from supply
+          4.5% converted to ICP(4% rewards + 0.5% runtime), 0.5% burned from $ICG supply
         </span>
       </span>,
       <span key="icp-distribution">
@@ -30,7 +30,7 @@ const loopSections = [
       "No claiming required — rewards flow automatically",
       "Frequent 5-minute distribution cycles",
       "Higher trading volume drives higher rewards",
-      "Continuous 1% burn reduces supply with every swap",
+      "Continuous 0.5% burn reduces supply with every swap",
     ],
   },
 ];

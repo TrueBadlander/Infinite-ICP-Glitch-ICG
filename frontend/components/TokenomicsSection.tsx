@@ -184,7 +184,7 @@ export function TokenomicsSection() {
               {/* Content */}
               <div className="px-8 py-8 flex flex-col items-center justify-center min-h-[120px] gap-2">
                 <p className="text-white text-2xl sm:text-2xl md:text-3xl lg:text-4xl">5%</p>
-                <p className="text-green-500 text-xl sm:text-xl md:text-xl font-mono">4% Distribution · 1% Burn</p>
+                <p className="text-green-500 text-xl sm:text-xl md:text-xl font-mono">4% Holders · 0.5% Burn · 0.5% RUNTIME </p>
               </div>
             </div>
           </div>
@@ -226,7 +226,17 @@ export function TokenomicsSection() {
             
             <div className="px-4 sm:px-6 md:px-8 pt-8 pb-4 flex items-start justify-start h-full min-h-[140px] sm:min-h-[160px] md:min-h-[180px]">
               <p className="text-white text-left text-lg sm:text-xl md:text-lg lg:text-2xl leading-relaxed w-full">
-              100% of the supply was made available at launch, with no team allocation, no pre-sale, and no max wallet limits. LP is SneedLocked. LP went live at a publicly announced time, giving everyone the same entry window.
+              
+              
+              100% of the supply was made available at launch, with
+no team allocation, no pre-sale, and no max wallet
+limits. LP is SneedLocked. LP went live at a publicly
+announced time, giving everyone the same entry window.
+Additional safeguards were implemented to ensure fair access.
+
+             
+             
+             
               </p>
             </div>
           </div>
@@ -263,10 +273,12 @@ export function TokenomicsSection() {
               <Image src="/horizontal.png" alt="" width={400} height={20} className="h-4 w-full object-cover" />
             </div>
             
-            <div className="px-4 sm:px-6 md:px-8 pt-8 pb-4 flex items-start justify-start h-full min-h-[140px] sm:min-h-[160px] md:min-h-[180px]">
+            <div className="px-4 sm:px-6 md:px-8 pt-8 pb-4 flex-col flex items-start justify-start h-full min-h-[140px] sm:min-h-[160px] md:min-h-[180px]">
               <p className="text-white text-left text-lg sm:text-xl md:text-lg lg:text-2xl leading-relaxed w-full">
-              A 5% tax applies on every buy and sell swap. 4% is converted into ICP and automatically distributed to holder wallets every 5 minutes. 1% is permanently burned, reducing supply over time
-
+              A 5% tax applies on every buy and sell swap. 0.5% is burned directly from $ICG supply. The remaining 4.5% is converted into ICP. 4% is auto-distributed to  holder wallets every 5 minutes, and 0.5% covers runtime.
+              </p>
+              <p className="text-white text-left text-lg sm:text-xl md:text-lg lg:text-2xl leading-relaxed w-full">
+                HODL $ICG :: EARN ICP :: SUPPLY ↓
               </p>
             </div>
           </div>
