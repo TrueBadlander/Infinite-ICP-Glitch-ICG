@@ -23,6 +23,34 @@ body {
   min-height: 100vh;
 }
 
+/* Glowing text effect for tagline */
+.glow-text {
+  color: #00c8f8 !important;
+  text-shadow: 
+    0 0 10px rgba(0, 255, 255, 0.8),
+    0 0 20px rgba(0, 255, 255, 0.6),
+    0 0 30px rgba(0, 255, 255, 0.4),
+    0 0 40px rgba(0, 255, 255, 0.2) !important;
+  animation: glow-pulse 2s ease-in-out infinite !important;
+}
+
+@keyframes glow-pulse {
+  0%, 100% {
+    text-shadow: 
+      0 0 10px rgba(0, 255, 255, 0.8),
+      0 0 20px rgba(0, 255, 255, 0.6),
+      0 0 30px rgba(0, 255, 255, 0.4),
+      0 0 40px rgba(0, 255, 255, 0.2);
+  }
+  50% {
+    text-shadow: 
+      0 0 20px rgba(0, 255, 255, 1),
+      0 0 35px rgba(0, 255, 255, 0.8),
+      0 0 50px rgba(0, 255, 255, 0.6),
+      0 0 70px rgba(0, 255, 255, 0.4);
+  }
+}
+
 .hash-frame {
   border: 1px solid rgba(255, 255, 255, 0.4);
   background: rgba(3, 3, 3, 0.7);

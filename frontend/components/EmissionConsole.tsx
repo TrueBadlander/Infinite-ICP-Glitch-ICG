@@ -8,7 +8,7 @@ import { getDistributionTimerInfo, getTotalBurnedICG } from "@/lib/canister";
 
 const bootLogs = [
   "canister_status($ICG) = RUNNING",
-  "neuron_locked = false | timer_tick = LIVE",
+  "neuron_required = false | timer_tick = LIVE",
   "auto_distribute($ICP) :: ACTIVE [05:00]",
 ];
 

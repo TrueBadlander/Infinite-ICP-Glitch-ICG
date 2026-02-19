@@ -39,7 +39,7 @@ export function TokenomicsSection() {
             <h1 ref={titleGlitch.ref} className="flicker-gradient text-5xl sm:text-4xl md:text-5xl lg:text-6xl xl:text-8xl tracking-widest text-left pt-0 mt-0" data-text="TOKENOMICS">TOKENOMICS</h1>
             <p className="text-white mt-3 sm:mt-4 leading-relaxed text-base sm:text-xl md:text-xl text-left font-mono" style={{ fontFamily: "var(--font-geist-mono), monospace" }}>
             $ICG token is designed with a fair distribution model and sustainable reward mechanism.
-            </p>
+            </p>           
             
             {/* CONTRACT BOX */}
             <div className="bg-black/60 border-dashed border-2 border-cyan-300 rounded-lg px-4 py-3 my-4 w-fit max-w-full" style={{ fontFamily: 'monospace' }}>
@@ -277,8 +277,8 @@ Additional safeguards were implemented to ensure fair access.
               <p className="text-white text-left text-lg sm:text-xl md:text-lg lg:text-2xl leading-relaxed w-full">
               A 5% tax applies on every buy and sell swap. 0.5% is burned directly from $ICG supply. The remaining 4.5% is converted into ICP. 4% is auto-distributed to  holder wallets every 5 minutes, and 0.5% covers runtime.
               </p>
-              <p className="text-white text-left text-lg sm:text-xl md:text-lg lg:text-2xl leading-relaxed w-full">
-                HODL $ICG :: EARN ICP :: SUPPLY ↓
+              <p className="glow-text text-left text-lg sm:text-xl md:text-lg lg:text-2xl leading-relaxed w-full">
+                HODL $ICG :: <span className="text-green-500">EARN ICP</span> :: <span className="">SUPPLY ↓</span>
               </p>
             </div>
           </div>
