@@ -32,6 +32,11 @@
       "main": "src/backend/src/Token.mo",
       "args": "-v --incremental-gc"
     },
+    "masa": {
+      "type": "motoko",
+      "main": "src/backend/src/Token.mo",
+      "args": "-v --incremental-gc"
+    },
     "zolo": {
       "type": "motoko",
       "main": "src/backend/src/Zolo.mo",
