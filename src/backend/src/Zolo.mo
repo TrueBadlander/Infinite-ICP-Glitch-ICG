@@ -550,16 +550,18 @@ shared persistent actor class Zolo(
     // Users deposit tokens to pool subaccounts (both liquidity and swaps use this)
     // TAX UPFRONT: User pays 5% tax from their wallet before depositing to pool
     // To deposit 100 ZOLO, user needs 105 ZOLO (100 to pool + 5 to treasury)
-    if (treasury_configured and is_registered_dex(args.to.owner) and args.to.subaccount != null) {
-      // Check if indexer is depositing (should skip tax)
-      // FIXED: Pass caller instead of args.to.owner to properly check sender
-      if (should_skip_tax_for_dex_transfer(args, caller)) {
-        return await plain_transfer(caller, args);
-      };
-      
-      // Apply upfront tax: user pays 5% extra, pool receives full requested amount
-      return await transfer_with_tax(caller, args);
-    };
+    // ===== TAXATION DISABLED FOR TESTING =====
+    // if (treasury_configured and is_registered_dex(args.to.owner) and args.to.subaccount != null) {
+    //   // Check if indexer is depositing (should skip tax)
+    //   // FIXED: Pass caller instead of args.to.owner to properly check sender
+    //   if (should_skip_tax_for_dex_transfer(args, caller)) {
+    //     return await plain_transfer(caller, args);
+    //   };
+    //   
+    //   // Apply upfront tax: user pays 5% extra, pool receives full requested amount
+    //   return await transfer_with_tax(caller, args);
+    // };
+    // ===== END TAXATION DISABLED =====
 
     // STEP 4: Check if caller is a registered DEX pool
     let caller_is_pool = is_registered_dex(caller);
