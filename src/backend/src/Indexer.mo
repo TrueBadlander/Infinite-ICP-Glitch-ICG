@@ -18,6 +18,7 @@ import Result "mo:base/Result";
 import Int "mo:base/Int";
 import ExperimentalCycles "mo:base/ExperimentalCycles";
 import Array "mo:base/Array";
+import Trie "mo:base/Trie";
 import Debug "mo:base/Debug";
 import Types "Types";
 import AccountUtils "utils/AccountUtils";
@@ -156,7 +157,7 @@ shared persistent actor class Indexer () = this {
   stable var min_reward_threshold : Nat = 10_000; // Minimum reward amount (dust threshold)
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_round : Nat = 0; // Track distribution rounds
-  
+  stable var reward_blacklist : Trie.Trie<Principal, Bool> = Trie.empty(); // Principals to exclude from reward distribution (Bot Wallets)
   // === Team Fee Configuration ===
   stable var team_fee_account : ?Account = null; // Team's ICP receiving address for fees
   stable var team_fee_percentage : Nat = 50; // Fee in basis points (50 = 0.5%, 100 = 1%)
@@ -387,6 +388,72 @@ shared persistent actor class Indexer () = this {
     );
   };
 
+  public shared ({caller}) func admin_blacklist_add(principals: [Principal]): async() {
+    assert_owner(caller);
+    
+    if (is_blacklisted(principals)){
+      D.trap(Types.Errors.PRINCIPAL_ALREADY_BLACKLISTED);
+    };
+    
+    var addedAddresses = "";
+    
+    for (p in principals.vals()) {
+      
+      // formatting for human-readable logs
+      if (addedAddresses != "") { addedAddresses #= ", "; };
+      addedAddresses #= Principal.toText(p);
+
+      reward_blacklist := Trie.put<Principal, Bool>(
+        reward_blacklist, 
+        { key = p; hash = Principal.hash(p) }, 
+        Principal.equal, 
+        true
+      ).0;
+    };
+
+    log_event(
+      #ConfigChanged({
+        setting = "reward_blacklist";
+        oldValue = "updated";
+        newValue = addedAddresses; 
+      }),
+      null,
+      ?caller
+    );
+  };
+
+  public shared ({caller}) func admin_blacklist_remove(principals: [Principal]): async() {
+    assert_owner(caller);
+
+    if (not is_blacklisted(principals)){
+      D.trap(Types.Errors.PRINCIPAL_NOT_BLACKLISTED);
+    };
+    
+    var removedAddresses = "";
+    
+    for (p in principals.vals()) {
+      if (removedAddresses != "") { removedAddresses #= ", "; };
+      removedAddresses #= Principal.toText(p);
+
+      reward_blacklist := Trie.remove<Principal, Bool>(
+        reward_blacklist, 
+        { key = p; hash = Principal.hash(p) }, 
+        Principal.equal
+      ).0;
+    };
+
+    log_event(
+      #ConfigChanged({
+        setting = "reward_blacklist_removal";
+        oldValue = "Prior Blacklist State"; 
+        newValue = removedAddresses; 
+      }),
+      null,
+      ?caller
+    );
+  };
+
+
   // === Reward Distribution Configuration ===
   public shared ({ caller }) func admin_set_distribution_batch_size(size : Nat) : async () {
     assert_owner(caller);
@@ -403,6 +470,19 @@ shared persistent actor class Indexer () = this {
       ?caller
     );
   };
+
+  // === Reward Blacklist Helpers ===
+  // Checks if any principal from the input array exists in the blacklist Trie  
+  private func is_blacklisted(principals: [Principal]) : Bool {
+    for (p in principals.vals()) {
+      let key = { key = p; hash = Principal.hash(p) };
+      if (Trie.find<Principal, Bool>(reward_blacklist, key, Principal.equal) != null) {
+        return true; 
+      };
+    };
+    false;
+  };
+
 
   /// Configure the maximum number of parallel ICP transfers per batch
   /// 
@@ -3013,6 +3093,10 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
         };
       };
       case (null) {};
+    };
+
+    if (is_blacklisted([account.owner])){
+      return false;
     };
     
     // Allow user principals (29 bytes)
