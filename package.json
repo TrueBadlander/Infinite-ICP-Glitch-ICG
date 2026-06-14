@@ -11,5 +11,8 @@
     "start": "npm start --workspaces --if-present",
     "test": "npm test --workspaces --if-present"
   },
-  "type": "module"
+  "type": "module",
+  "devDependencies": {
+    "ic-mops": "^0.45.3"
+  }
 }
