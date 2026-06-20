@@ -26,3 +26,4 @@ dist/
 # environment variables
 .env
 .env*.local
+.pem

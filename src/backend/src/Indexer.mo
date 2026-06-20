@@ -102,7 +102,7 @@ shared persistent actor class Indexer () = this {
   stable var dex_canister_id : ?Principal = null;  // DEPRECATED: Kept for backward compatibility only. Use pool_canister_id instead.
   stable var pool_canister_id : ?Principal = null;  // ICPSwap pool canister
   stable var icp_canister_id : ?Principal = null;
-  stable var swap_threshold_amount : Nat = 10_000_000_000; // 10 ICG default (with 8 decimals)
+  stable var swap_threshold_amount : Nat = 10_000_000_000; // 100 ICG default (with 8 decimals)
   stable var swap_interval_minutes : Nat = 3;
   stable var last_swap_timestamp : Int = 0;
   stable var icg_token_fee : Nat = 10_000;  // ICG token fee (from testing)
@@ -3889,6 +3889,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     // Step 2: Convert tax USD to ICP amount
     // Formula: ICP amount = USD amount / ICP price
     // Both values are in e8s (8 decimals)
+    let taxCollectedICP = (taxCollectedUSD * 100_000_000) / icpPriceUSD;
 
     // Step 3: Get total ICG held by all users
     let totalUserBalances = calculate_total_user_balances();
@@ -3903,7 +3904,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     };
 
     let userDailyRewardICP = if (totalUserBalances > 0) {
-      (userBalanceICG * taxCollectedUSD) / totalUserBalances
+      (userBalanceICG * taxCollectedICP) / totalUserBalances
     } else {
       0
     };
