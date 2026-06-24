@@ -273,7 +273,7 @@ module Types {
     #DistributionStarted;
     #DistributionCompleted : { round : Nat; totalAccounts : Nat; successful : Nat; failed : Nat; distributedICP : Nat };
     #DistributionFailed : { error : Text };
-    #BalanceSyncCompleted : { accountsSynced : Nat; transactionsProcessed : Nat };
+    #BalanceSyncCompleted : { accountsSynced : Nat; transactionsProcessed : Nat; lastIndex : ?Nat };
     #BalanceSyncFailed : { error : Text };
     #SwapExecuted : { icgAmount : Nat; icpReceived : Nat };
     #SwapFailed : { error : Text };

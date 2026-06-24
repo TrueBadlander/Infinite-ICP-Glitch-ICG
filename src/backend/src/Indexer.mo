@@ -927,9 +927,9 @@ shared persistent actor class Indexer () = this {
 
   // Internal callback for balance sync timer
   private func balance_sync_timer_callback() : async () {
-    ignore await admin_tick();
+    let result = await step(max_per_tick);
     // Log successful sync (transaction count would need to be tracked separately)
-    log_event(#BalanceSyncCompleted({ accountsSynced = 0; transactionsProcessed = 0 }), ?"Automatic sync from timer", null);
+    log_event(#BalanceSyncCompleted({ accountsSynced = result.accountsSynced; transactionsProcessed = result.transactionsProcessed; lastIndex = lastProcessedIndex; }), ?"Automatic sync from timer", null);
   };
 
   // === Distribution Timer (backward compatibility wrappers) ===
@@ -2367,7 +2367,15 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
   };
 
   // Manual tick (call from a scheduler every minute)
-  public shared func admin_tick() : async () { ignore step(max_per_tick) };
+  public shared ({caller}) func admin_tick() : async () {
+    let result = await step(max_per_tick);
+    
+    log_event(#BalanceSyncCompleted({ 
+      accountsSynced = result.accountsSynced; 
+      transactionsProcessed = result.transactionsProcessed;
+      lastIndex = lastProcessedIndex 
+    }), ?"Manual sync from admin_tick", ?caller);
+  };
 
   // === Unified Manual Swap Implementation ===
   
@@ -2768,11 +2776,11 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
   };
 
   // One indexing step
-  private func step(maxPerTick : Nat) : async () {
-    let token = switch (token_canister) { case (?t) t; case (null) return };
+  private func step(maxPerTick : Nat) : async { accountsSynced : Nat; transactionsProcessed : Nat } {
+    let token = switch (token_canister) { case (?t) t; case (null) return { accountsSynced = 0; transactionsProcessed = 0 } };
     let svc : Token = actor (Principal.toText(token));
     let start : Nat = switch (lastProcessedIndex) { case (null) 0; case (?i) i + 1 };
-    if (maxPerTick == 0) return;
+    if (maxPerTick == 0) return { accountsSynced = 0; transactionsProcessed = 0 };
     let resp = await svc.get_transactions({ start = start; length = maxPerTick });
 
     let touched = Buffer.Buffer<Account>(16);
@@ -2796,6 +2804,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       lastProcessedIndex := ?(start + (resp.transactions.size() - 1));
       last_updated_at_nanos := Time.now();
     };
+    let syncedCount = touched.size();
+    let processedCount = resp.transactions.size();
+    return { accountsSynced = syncedCount; transactionsProcessed = processedCount };
   };
 
   // === Read APIs ===

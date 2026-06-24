@@ -708,7 +708,7 @@ shared persistent actor class Indexer () = this {
   private func balance_sync_timer_callback() : async () {
     ignore await admin_tick();
     // Log successful sync (transaction count would need to be tracked separately)
-    log_event(#BalanceSyncCompleted({ accountsSynced = 0; transactionsProcessed = 0 }), ?"Automatic sync from timer", null);
+    log_event(#BalanceSyncCompleted({ accountsSynced = 0; transactionsProcessed = 0; lastIndex=null; }), ?"Automatic sync from timer", null);
   };
 
   // === Distribution Timer (backward compatibility wrappers) ===
