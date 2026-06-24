@@ -2812,12 +2812,12 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
 
     if (touched.size() > 0) {
       let accounts = Buffer.toArray(touched);
-      let balancesArr = await svc.icrc4_balance_of_batch({ accounts = accounts });
-      var i : Nat = 0;
-      while (i < accounts.size()) {
+        let balancesArr = await svc.icrc4_balance_of_batch({ accounts = accounts });   
+        var i : Nat = 0;
+        while (i < accounts.size()) {
         ignore balances.put(accounts[i], balancesArr[i]);
-        i += 1;
-      };
+          i += 1;
+        };
     };
 
     if (resp.transactions.size() > 0) {
@@ -3661,24 +3661,24 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     totalFeesCollected : Nat;
     isEnabled : Bool;
   } {
-    let percentageDecimal = if (team_fee_percentage == 0) {
-      "0%"
-    } else if (team_fee_percentage < 10) {
-      "0.0" # Nat.toText(team_fee_percentage) # "%"
-    } else if (team_fee_percentage < 100) {
-      let whole = team_fee_percentage / 10;
-      let decimal = team_fee_percentage % 10;
-      "0." # Nat.toText(whole) # Nat.toText(decimal) # "%"
+    // Note on formatting: We divide by 100 so that 100 is treated as 1%.
+    // Instead of using multiple 'if' statements for small numbers, 
+    // we rely on simple integer division. Motoko naturally handles 
+    // things like 15 / 100 by safely returning 0, which perfectly 
+    // formats as "0.15%" without any extra logic.
+    // Quick examples: 
+    // - 150 -> whole = 1, remainder = 50 -> "1.50%"
+    // - 15  -> whole = 0, remainder = 15 -> "0.15%" (No extra 'if' needed)
+    // - 5   -> whole = 0, remainder = 5  -> "0.05%"
+    // - 0   -> whole = 0, remainder = 0  -> "0%"
+    let whole = team_fee_percentage / 100;
+    let remainder = team_fee_percentage % 100;
+    let percentageDecimal = if (remainder == 0) {
+      Nat.toText(whole) # "%"
+    } else if (remainder < 10) {
+      Nat.toText(whole) # ".0" # Nat.toText(remainder) # "%"
     } else {
-      let whole = team_fee_percentage / 100;
-      let remainder = team_fee_percentage % 100;
-      if (remainder == 0) {
-        Nat.toText(whole) # "%"
-      } else if (remainder < 10) {
-        Nat.toText(whole) # ".0" # Nat.toText(remainder) # "%"
-      } else {
-        Nat.toText(whole) # "." # Nat.toText(remainder) # "%"
-      };
+      Nat.toText(whole) # "." # Nat.toText(remainder) # "%"
     };
     
     {
