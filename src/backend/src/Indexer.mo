@@ -390,18 +390,18 @@ shared persistent actor class Indexer () = this {
 
   public shared ({caller}) func admin_blacklist_add(principals: [Principal]): async() {
     assert_owner(caller);
-    
-    if (is_blacklisted(principals)){
-      D.trap(Types.Errors.PRINCIPAL_ALREADY_BLACKLISTED);
-    };
-    
+
     var addedAddresses = "";
-    
+    var skippedAddresses = ""; 
+
     for (p in principals.vals()) {
-      
-      // formatting for human-readable logs
-      if (addedAddresses != "") { addedAddresses #= ", "; };
-      addedAddresses #= Principal.toText(p);
+      if (is_blacklisted([p])) {
+        if (skippedAddresses != "") { skippedAddresses #= ", "; };
+        skippedAddresses #= Principal.toText(p);
+      } else {
+        if (addedAddresses != "") { addedAddresses #= ", "; };
+        addedAddresses #= Principal.toText(p);
+      };
 
       reward_blacklist := Trie.put<Principal, Bool>(
         reward_blacklist, 
@@ -411,46 +411,66 @@ shared persistent actor class Indexer () = this {
       ).0;
     };
 
-    log_event(
-      #ConfigChanged({
-        setting = "reward_blacklist";
-        oldValue = "updated";
-        newValue = addedAddresses; 
-      }),
-      null,
-      ?caller
-    );
+    if (addedAddresses != "") {
+      log_event(
+        #ConfigChanged({
+          setting = "reward_blacklist";
+          oldValue = "updated";
+          newValue = addedAddresses; 
+        }),
+        null,
+        ?caller
+      );
+    };
+    if (skippedAddresses != "") {
+      log_event(
+        #Info({ message = Types.Errors.PRINCIPAL_ALREADY_BLACKLISTED }),
+        ?skippedAddresses, 
+        ?caller
+      );
+    };
   };
 
   public shared ({caller}) func admin_blacklist_remove(principals: [Principal]): async() {
     assert_owner(caller);
 
-    if (not is_blacklisted(principals)){
-      D.trap(Types.Errors.PRINCIPAL_NOT_BLACKLISTED);
-    };
-    
     var removedAddresses = "";
-    
+    var skippedAddresses = ""; 
+
     for (p in principals.vals()) {
-      if (removedAddresses != "") { removedAddresses #= ", "; };
-      removedAddresses #= Principal.toText(p);
+      if (not is_blacklisted([p])) {
+        if (skippedAddresses != "") { skippedAddresses #= ", "; };
+        skippedAddresses #= Principal.toText(p);
+      } else {
+        if (removedAddresses != "") { removedAddresses #= ", "; };
+        removedAddresses #= Principal.toText(p);
+      };
 
       reward_blacklist := Trie.remove<Principal, Bool>(
         reward_blacklist, 
         { key = p; hash = Principal.hash(p) }, 
         Principal.equal
       ).0;
-    };
 
-    log_event(
-      #ConfigChanged({
-        setting = "reward_blacklist_removal";
-        oldValue = "Prior Blacklist State"; 
-        newValue = removedAddresses; 
-      }),
-      null,
-      ?caller
-    );
+    };
+    if(removedAddresses!="") {
+      log_event(
+        #ConfigChanged({
+          setting = "reward_blacklist_removal";
+          oldValue = "Prior Blacklist State"; 
+          newValue = removedAddresses; 
+        }),
+        null,
+        ?caller
+      );
+    };
+    if (skippedAddresses != "") {
+      log_event(
+        #Info({ message = Types.Errors.PRINCIPAL_NOT_BLACKLISTED}),
+        ?skippedAddresses, 
+        ?caller
+      );
+    };
   };
 
 
@@ -926,7 +946,7 @@ shared persistent actor class Indexer () = this {
   };
 
   // Internal callback for balance sync timer
-  private func balance_sync_timer_callback() : async () {
+   private func balance_sync_timer_callback() : async () {
     let result = await step(max_per_tick);
     // Log successful sync (transaction count would need to be tracked separately)
     log_event(#BalanceSyncCompleted({ accountsSynced = result.accountsSynced; transactionsProcessed = result.transactionsProcessed; lastIndex = lastProcessedIndex; }), ?"Automatic sync from timer", null);
