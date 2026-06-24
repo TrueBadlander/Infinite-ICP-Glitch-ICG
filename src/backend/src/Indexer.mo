@@ -2803,6 +2803,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     if (maxPerTick == 0) return { accountsSynced = 0; transactionsProcessed = 0 };
     let resp = await svc.get_transactions({ start = start; length = maxPerTick });
 
+    // Deduplicate accounts in this batch to minimize downstream balance queries
     let touched = Buffer.Buffer<Account>(16);
     for (t in resp.transactions.vals()) {
       switch (t.mint) { case (?m) { addUnique(touched, m.to) }; case (null) {} };
@@ -2812,14 +2813,38 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
 
     if (touched.size() > 0) {
       let accounts = Buffer.toArray(touched);
+      // ICRC-4 limit safeguard
+      // Token canister trap if we request > 200 balances at once, so we chunk if there's heavy traffic
+      let batchSize : Nat = 200; 
+
+      if (accounts.size() <= batchSize) {
         let balancesArr = await svc.icrc4_balance_of_batch({ accounts = accounts });   
         var i : Nat = 0;
         while (i < accounts.size()) {
-        ignore balances.put(accounts[i], balancesArr[i]);
+          balances.put(accounts[i], balancesArr[i]);
           i += 1;
         };
+      } else {
+        // Heavy traffic: chunk accounts to avoid exceeding canister limits and prevent traps
+        var offset : Nat = 0;
+        while (offset < accounts.size()) {
+          let end = if (offset + batchSize > accounts.size()) accounts.size() else (offset + batchSize);
+          let currentBatchSize = if (end > offset) end - offset else 0;
+          let chunk = Array.tabulate<Account>(currentBatchSize, func(i) { accounts[offset + i] });
+          
+          log_debug("Fetching chunk of " # Nat.toText(currentBatchSize) # " accounts...");
+          let balancesArr = await svc.icrc4_balance_of_batch({ accounts = chunk });
+          
+          var i : Nat = 0;
+          while (i < chunk.size()) {
+            balances.put(chunk[i], balancesArr[i]);
+            i += 1;
+          };
+          offset += batchSize;
+        };
+      };
     };
-
+    // Update cursors if we actually processed anything
     if (resp.transactions.size() > 0) {
       lastProcessedIndex := ?(start + (resp.transactions.size() - 1));
       last_updated_at_nanos := Time.now();
