@@ -401,7 +401,6 @@ shared persistent actor class Indexer () = this {
       } else {
         if (addedAddresses != "") { addedAddresses #= ", "; };
         addedAddresses #= Principal.toText(p);
-      };
 
       reward_blacklist := Trie.put<Principal, Bool>(
         reward_blacklist, 
@@ -409,6 +408,7 @@ shared persistent actor class Indexer () = this {
         Principal.equal, 
         true
       ).0;
+      };
     };
 
     if (addedAddresses != "") {
@@ -444,14 +444,13 @@ shared persistent actor class Indexer () = this {
       } else {
         if (removedAddresses != "") { removedAddresses #= ", "; };
         removedAddresses #= Principal.toText(p);
-      };
 
       reward_blacklist := Trie.remove<Principal, Bool>(
         reward_blacklist, 
         { key = p; hash = Principal.hash(p) }, 
         Principal.equal
       ).0;
-
+      };
     };
     if(removedAddresses!="") {
       log_event(
@@ -3366,6 +3365,8 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     // - Parallel: fire all 9 → wait once → process results (0.49s total)
     // ============================================================================
     
+// Increment early(BEFORE the batch loop, NOT after) to ensure batch logs and snapshots share the exact same round number
+    distribution_round += 1;
     var batchNumber : Nat = 0;
     label BatchLoop while (offset < totalAccounts) {
       batchNumber += 1;
@@ -3389,6 +3390,8 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
         offset + parallel_transfer_limit;
       };
       
+      // Track failed transfers specifically for this batch to log them accurately
+      var batchFailed : Nat = 0;
       let batchSize = batchEnd - offset;
       
       // === PARALLEL EXECUTION: Fire all transfers in batch without awaiting ===
@@ -3451,6 +3454,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
         } else {
           // Skip this transfer due to insufficient balance
           failed += 1;
+          batchFailed += 1;
         };
         
         i += 1;
@@ -3460,9 +3464,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       // Now that all transfers are fired concurrently, we await their results.
       // The IC processes them in parallel on the ICP ledger, so this is much
       // faster than waiting after each individual transfer.
-      let batchTransferCount = batchPromises.size();
       var batchSuccessful : Nat = 0;
-      var batchFailed : Nat = 0;
       
       for (promiseInfo in batchPromises.vals()) {
         // This await happens after all transfers are already in flight
@@ -3496,13 +3498,13 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       log_event(
         #DistributionCompleted({
           round = distribution_round;
-          totalAccounts = batchTransferCount;
+          totalAccounts = batchSize;
           successful = batchSuccessful;
           failed = batchFailed;
           distributedICP = 0; // Individual batch tracking
         }),
         ?("Batch " # Nat.toText(batchNumber) # "/" # Nat.toText((totalAccounts + parallel_transfer_limit - 1) / parallel_transfer_limit) 
-          # ": " # Nat.toText(batchTransferCount) # " transfers in " # Nat.toText(batchDurationSeconds) # "s"
+          # ": " # Nat.toText(batchSize) # " transfers in " # Nat.toText(batchDurationSeconds) # "s"
           # " (Success: " # Nat.toText(batchSuccessful) # ", Failed: " # Nat.toText(batchFailed) # ")"),
         null
       );
@@ -3514,17 +3516,34 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     let endTimestamp = Time.now();
     
     // Update distribution tracking
-    distribution_round += 1;
     last_distribution_timestamp := endTimestamp;
     
     // Log distribution completion or failure
-    if (failed > 0 and successful == 0) {
+    // Use 'totalAccounts' instead of 'transferResults.size()'.
+    // 'transferResults' ignores skipped users (like those with 0 rewards), 'totalAccounts' is the true total.
+    
+    // if no users have reward or their rewards = transfer fee
+    if (successful == 0 and failed == 0) {
       log_event(
-        #DistributionFailed({ error = "All transfers failed" }),
+        #DistributionCompleted({ 
+          round = distribution_round;
+          totalAccounts = totalAccounts;
+          successful = successful;
+          failed = failed;
+          distributedICP = distributedICP; 
+        }),
+        ?("Empty Batch: No users qualified for rewards (Zero/Dust balances)."),
+        null
+      );
+    } else if (successful == 0 and failed > 0) {
+      // Complete Failure (All attempted transfers failed)
+      log_event(
+        #DistributionFailed({ error = "All attempted transfers failed" }),
         ?("Total accounts: " # Nat.toText(totalAccounts) # ", Failed: " # Nat.toText(failed)),
         null
       );
-    } else {
+    } else if (failed > 0){
+      // Partial Failure (Some transfers succeeded, some failed)
       log_event(
         #DistributionCompleted({
           round = distribution_round;
@@ -3533,7 +3552,20 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           failed = failed;
           distributedICP = distributedICP;
         }),
-        ?("Available ICP: " # Nat.toText(availableICP) # ", Total user balances: " # Nat.toText(totalUserBalances)),
+        ?("WARNING: Partial Failure! ⚠️ " # Nat.toText(failed) # " transfers failed out of " # Nat.toText(totalAccounts) # " accounts."),
+        null
+      );
+    } else {
+      // Complete Success (All transfers processed perfectly)
+      log_event(
+        #DistributionCompleted({
+          round = distribution_round;
+          totalAccounts = totalAccounts;
+          successful = successful;
+          failed = failed;
+          distributedICP = distributedICP;
+        }),
+        ?("All transfers succeeded. Available ICP: " # Nat.toText(availableICP) # ", Total user balances: " # Nat.toText(totalUserBalances)),
         null
       );
     };
@@ -3595,7 +3627,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     };
     
     {
-      totalAccounts = transferResults.size();
+      totalAccounts = totalAccounts; //'transferResults' ignores skipped users, 'totalAccounts' is the true total.
       successful = successful;
       failed = failed;
       availableICP = availableICP;
