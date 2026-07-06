@@ -232,6 +232,15 @@ shared persistent actor class Indexer () = this {
     accountHash
   );
 
+  // Pending Rewards Ledger
+  stable var pending_rewards_snapshot : [(Types.Account, Nat)] = [];
+  transient var pending_rewards : HashMap.HashMap<Types.Account, Nat> = HashMap.fromIter<Types.Account, Nat>(
+    Iter.fromArray(pending_rewards_snapshot),
+    Iter.size(Iter.fromArray(pending_rewards_snapshot)),
+    accountEq,
+    accountHash
+  );
+
   // All types are now imported from Types.mo module
   // Type aliases for convenience (using Types from Types.mo)
   type Account = Types.Account;
@@ -402,12 +411,12 @@ shared persistent actor class Indexer () = this {
         if (addedAddresses != "") { addedAddresses #= ", "; };
         addedAddresses #= Principal.toText(p);
 
-      reward_blacklist := Trie.put<Principal, Bool>(
-        reward_blacklist, 
-        { key = p; hash = Principal.hash(p) }, 
-        Principal.equal, 
-        true
-      ).0;
+        reward_blacklist := Trie.put<Principal, Bool>(
+          reward_blacklist, 
+          { key = p; hash = Principal.hash(p) }, 
+          Principal.equal, 
+          true
+        ).0;
       };
     };
 
@@ -445,11 +454,11 @@ shared persistent actor class Indexer () = this {
         if (removedAddresses != "") { removedAddresses #= ", "; };
         removedAddresses #= Principal.toText(p);
 
-      reward_blacklist := Trie.remove<Principal, Bool>(
-        reward_blacklist, 
-        { key = p; hash = Principal.hash(p) }, 
-        Principal.equal
-      ).0;
+        reward_blacklist := Trie.remove<Principal, Bool>(
+          reward_blacklist, 
+          { key = p; hash = Principal.hash(p) }, 
+          Principal.equal
+        ).0;
       };
     };
     if(removedAddresses!="") {
@@ -3201,6 +3210,23 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     assert_owner(caller);
     await distribute_rewards_impl();
   };
+  
+  // Put: Adds a new failed reward to any existing pending reward.
+  // This automatically handles the scenario where a user fails for MULTIPLE rounds.
+  private func save_pending_reward(acc : Account, amount : Nat) {
+    let currentPending = switch (pending_rewards.get(acc)) { case (?v) v; case (null) 0 };
+    pending_rewards.put(acc, currentPending + amount);
+  };
+
+  // Read: Returns the user's pending reward safely (0 if none).
+  private func get_pending_reward(acc : Account) : Nat {
+    switch (pending_rewards.get(acc)) { case (?v) v; case (null) 0 }
+  };
+
+  // Delete: Safely removes the user's debt once it has been processed.
+  private func clear_pending_reward(acc : Account) {
+    pending_rewards.delete(acc);
+  };
 
   // Implementation shared by both public and internal functions
   /// Core distribution implementation with parallel transfer execution
@@ -3299,20 +3325,45 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     // Fee is charged to users (deducted from their reward), so we don't pay fees
     // User's net reward = calculated_reward - feePerTransfer
     let accountsWithRewards = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
-    
+    let accountsToRemoveFromPending = Buffer.Buffer<Account>(16);
+
     for ((account, balance) in balances.entries()) {
       if (should_track_account(account) and balance > 0) {
         // Calculate proportional ICP reward: (user_balance / total_balances) * available_ICP
         let icpReward = (balance * availableICP) / totalUserBalances;
         
+        // Add any previously failed/pending rewards for this account
+        let previousPending = get_pending_reward(account);
+        let totalIcpReward = icpReward + previousPending;
+
         // Deduct fee from user's reward (they pay the fee, not us)
         // Only include rewards that are above threshold + fee (so user gets something after fee)
-        if (icpReward > feePerTransfer + min_reward_threshold) {
+        if (totalIcpReward > feePerTransfer + min_reward_threshold) {
           // User's net reward after fee deduction
-          let userNetReward = icpReward - feePerTransfer;
+          let userNetReward = totalIcpReward - feePerTransfer;
           accountsWithRewards.add({ account = account; balance = balance; reward = userNetReward });
+          
+          if (previousPending > 0) { accountsToRemoveFromPending.add(account) };          
         };
       };
+    };
+
+    // Process "Ghost Users": Accounts that sold their tokens (balance=0) but still have pending rewards
+    for ((account, pendingAmount) in pending_rewards.entries()) {
+      let balance = switch (balances.get(account)) { case (?b) b; case (null) 0 };
+
+      if (balance == 0 and pendingAmount > feePerTransfer + min_reward_threshold) {
+        let userNetReward = pendingAmount - feePerTransfer;
+        accountsWithRewards.add({ account = account; balance = 0; reward = userNetReward });
+        
+        // Queue the account for safe removal later to avoid Concurrent Modification Trap
+        accountsToRemoveFromPending.add(account);
+      };
+    };
+
+    for (acc in accountsToRemoveFromPending.vals()) {
+      // Safely clear the pending reward now that it's queued for distribution
+      clear_pending_reward(acc);
     };
 
     if (accountsWithRewards.size() == 0) {
@@ -3365,9 +3416,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     // - Parallel: fire all 9 → wait once → process results (0.49s total)
     // ============================================================================
     
-// Increment early(BEFORE the batch loop, NOT after) to ensure batch logs and snapshots share the exact same round number
+    // Increment early(BEFORE the batch loop, NOT after) to ensure batch logs and snapshots share the exact same round number
     distribution_round += 1;
-    var batchNumber : Nat = 0;
+    var batchNumber : Nat = 0; 
     label BatchLoop while (offset < totalAccounts) {
       batchNumber += 1;
       let batchStartTime = Time.now();
@@ -3375,6 +3426,14 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       // OPTIMIZATION: Use cached balance instead of checking each batch
       // We track balance locally after each transfer
       if (currentBalance < feePerTransfer) {
+        // Abort early: Insufficient funds. Queue remaining users as pending debts
+        var j = offset;
+        while (j < totalAccounts) {
+          let remainingItem = accountsWithRewards.get(j);
+          save_pending_reward(remainingItem.account, remainingItem.reward + feePerTransfer);
+          j += 1;
+        };
+
         log_event(
           #DistributionFailed({ error = "Insufficient balance to continue" }),
           ?("Batch " # Nat.toText(batchNumber) # ": Remaining balance too low"),
@@ -3450,11 +3509,12 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           
           // OPTIMIZATION: Track balance locally instead of querying ledger
           // We know exactly how much each transfer costs, so we can cache it
-          currentBalance := currentBalance - (actualReward + feePerTransfer);
+          currentBalance -= actualReward + feePerTransfer;
         } else {
-          // Skip this transfer due to insufficient balance
+          // Transfer skipped due to insufficient balance. Save total amount (reward + fee) as pending debt.
           failed += 1;
           batchFailed += 1;
+          save_pending_reward(item.account, item.reward + feePerTransfer);
         };
         
         i += 1;
@@ -3484,8 +3544,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           case (#Err(_)) { 
             failed += 1;
             batchFailed += 1;
-            // Refund balance on failure
-            currentBalance := currentBalance + (promiseInfo.actualReward + feePerTransfer);
+            currentBalance += promiseInfo.actualReward + feePerTransfer;
+            // Ledger transfer failed. Save total amount (reward + fee) as pending to retry next round
+            save_pending_reward(promiseInfo.item.account, promiseInfo.actualReward + feePerTransfer);
           };
         };
       };
@@ -3874,12 +3935,20 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
   system func preupgrade() {
     // snapshot all balances
     let tmp = Buffer.Buffer<(Account, Nat)>(32);
+    let tmpPending = Buffer.Buffer<(Account, Nat)>(32);
+    
     for ((k, v) in balances.entries()) {
       if (should_track_account(k)) {
         tmp.add((k, v));
       };
     };
+
+    for ((k, v) in pending_rewards.entries()) {
+      if (v > 0) { tmpPending.add((k, v)) };
+    };
+
     balances_snapshot := Buffer.toArray(tmp);
+    pending_rewards_snapshot := Buffer.toArray(tmpPending);
   };
 
   system func postupgrade() {
