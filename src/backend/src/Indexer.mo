@@ -2803,6 +2803,24 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     };
   };
 
+  // Generic utility to process any array in chunks (prevents canister call limits)
+  private func process_in_chunks<T>(
+    items : [T],
+    chunkSize : Nat,
+    process : ([T]) -> async ()
+  ) : async () {
+    var offset : Nat = 0;
+    while (offset < items.size()) {
+      let end = if (offset + chunkSize > items.size()) items.size() else (offset + chunkSize);
+      let currentChunkSize = if (end > offset) end - offset else 0;
+      let chunk = Array.tabulate<T>(currentChunkSize, func(i) { items[offset + i] });
+      
+      await process(chunk);
+      
+      offset += chunkSize;
+    };
+  };
+
   // One indexing step
   private func step(maxPerTick : Nat) : async { accountsSynced : Nat; transactionsProcessed : Nat } {
     let token = switch (token_canister) { case (?t) t; case (null) return { accountsSynced = 0; transactionsProcessed = 0 } };
@@ -2822,35 +2840,17 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     if (touched.size() > 0) {
       let accounts = Buffer.toArray(touched);
       // ICRC-4 limit safeguard
-      // Token canister trap if we request > 200 balances at once, so we chunk if there's heavy traffic
+      // Heavy traffic: Token canister trap if we request > 200 balances at once, so we chunk accounts to avoid exceeding canister limits and prevent traps
       let batchSize : Nat = 200; 
-
-      if (accounts.size() <= batchSize) {
-        let balancesArr = await svc.icrc4_balance_of_batch({ accounts = accounts });   
+      // Use our generic chunking utility to fetch balances safely (max 200 per call)
+      await process_in_chunks<Account>(accounts, batchSize, func(chunk: [Account]) : async() {
+        let balancesArr = await svc.icrc4_balance_of_batch({ accounts = chunk });
         var i : Nat = 0;
-        while (i < accounts.size()) {
-          balances.put(accounts[i], balancesArr[i]);
+        while (i < chunk.size()) {
+          balances.put(chunk[i], balancesArr[i]);
           i += 1;
         };
-      } else {
-        // Heavy traffic: chunk accounts to avoid exceeding canister limits and prevent traps
-        var offset : Nat = 0;
-        while (offset < accounts.size()) {
-          let end = if (offset + batchSize > accounts.size()) accounts.size() else (offset + batchSize);
-          let currentBatchSize = if (end > offset) end - offset else 0;
-          let chunk = Array.tabulate<Account>(currentBatchSize, func(i) { accounts[offset + i] });
-          
-          log_debug("Fetching chunk of " # Nat.toText(currentBatchSize) # " accounts...");
-          let balancesArr = await svc.icrc4_balance_of_batch({ accounts = chunk });
-          
-          var i : Nat = 0;
-          while (i < chunk.size()) {
-            balances.put(chunk[i], balancesArr[i]);
-            i += 1;
-          };
-          offset += batchSize;
-        };
-      };
+      });
     };
     // Update cursors if we actually processed anything
     if (resp.transactions.size() > 0) {
