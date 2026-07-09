@@ -158,6 +158,7 @@ shared persistent actor class Indexer () = this {
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_round : Nat = 0; // Track distribution rounds
   stable var reward_blacklist : Trie.Trie<Principal, Bool> = Trie.empty(); // Principals to exclude from reward distribution (Bot Wallets)
+  stable var sync_fail_streak : Nat = 0; // Track consecutive balance sync failures for auto-pause safety mechanism
   // === Team Fee Configuration ===
   stable var team_fee_account : ?Account = null; // Team's ICP receiving address for fees
   stable var team_fee_percentage : Nat = 50; // Fee in basis points (50 = 0.5%, 100 = 1%)
@@ -313,55 +314,38 @@ shared persistent actor class Indexer () = this {
     next_event_id := new_state.next_id;
   };
 
-  // Fetch all transactions, extract involved accounts, and return balances
-  public shared func fetch_and_analyze(token : Principal) : async {
+  // Fetches latest missing transactions (with fallback), then returns all valid accounts and balances
+  public shared func fetch_and_analyze() : async {
     firstIndex : Nat;
     logLength : Nat;
     accounts : [{ account : Account; balance : Nat }];
   } {
-    let svc : Token = actor (Principal.toText(token));
-    
-    // First, get a small batch to determine total log length
-    let initialResp = await svc.get_transactions({ start = 0; length = 1 });
-    let totalLogLength = initialResp.log_length;
-    
-    // Now fetch all transactions
-    let resp = await svc.get_transactions({ start = 0; length = totalLogLength });
-
-    // Collect involved accounts (initialize with larger capacity for all transactions)
-    let accBuf = Buffer.Buffer<Account>(16);
-
-    for (t in resp.transactions.vals()) {
-      switch (t.mint) { case (?m) { addUnique(accBuf, m.to) }; case (null) {} };
-      switch (t.transfer) { case (?x) {
-        addUnique(accBuf, x.from);
-        addUnique(accBuf, x.to);
-      }; case (null) {} };
-      switch (t.burn) { case (?b) { addUnique(accBuf, b.from) }; case (null) {} };
-      // approvals are optional; include the from and spender if desired
-      switch (t.approve) { case (?a) {
-        addUnique(accBuf, a.from);
-        addUnique(accBuf, a.spender);
-      }; case (null) {} };
+    // 1. Safe Force Sync: Try to get latest data, but don't crash if network is down
+    try {
+      ignore await step(max_per_tick);
+    } catch (e) {
+      // Log the failure so Admin knows the returned data is from the last successful timer sync
+      log_event(
+        #Error({ message = "Force sync failed in fetch_and_analyze, returning cached memory. Error: " # Error.message(e) }),
+        ?("Falling back to live cached balances"),
+        null
+      );
     };
-
-    let accounts = Buffer.toArray(accBuf);
-    let balances = await svc.icrc4_balance_of_batch({ accounts = accounts });
-
-    // Zip accounts with balances (filter non-zero balances)
-    let out = Buffer.Buffer<{ account : Account; balance : Nat }>(accounts.size());
-    var i : Nat = 0;
-    while (i < accounts.size()) {
-      let bal = balances[i];
-      if (bal > 0) {
-        out.add({ account = accounts[i]; balance = bal });
+    
+    // 2. Prepare buffer for Candid-compatible Array
+    let out = Buffer.Buffer<{ account : Account; balance : Nat }>(balances.size());
+    
+    // 3. Filter and format the data directly from our perfectly synced memory
+    for ((account, balance) in balances.entries()) {
+      // should_track_account hides blacklisted bots and the indexer itself
+      if (should_track_account(account) and balance > 0) {
+        out.add({ account = account; balance = balance });
       };
-      i += 1;
     };
 
     {
-      firstIndex = resp.first_index;
-      logLength = resp.log_length;
+      firstIndex = 0;
+      logLength = switch(lastProcessedIndex) { case null 0; case (?i) i };
       accounts = Buffer.toArray(out);
     }
   };
@@ -954,10 +938,42 @@ shared persistent actor class Indexer () = this {
   };
 
   // Internal callback for balance sync timer
-   private func balance_sync_timer_callback() : async () {
-    let result = await step(max_per_tick);
-    // Log successful sync (transaction count would need to be tracked separately)
-    log_event(#BalanceSyncCompleted({ accountsSynced = result.accountsSynced; transactionsProcessed = result.transactionsProcessed; lastIndex = lastProcessedIndex; }), ?"Automatic sync from timer", null);
+  private func balance_sync_timer_callback() : async () {
+    try {
+      let result = await step(max_per_tick);
+      
+      // Reset failure counter on successful sync
+      sync_fail_streak := 0; 
+      
+      log_event(
+        #BalanceSyncCompleted({ 
+          accountsSynced = result.accountsSynced; 
+          transactionsProcessed = result.transactionsProcessed; 
+          lastIndex = lastProcessedIndex; 
+        }), 
+        ?"Automatic sync from timer", 
+        null
+      );
+    } catch (e) {
+      sync_fail_streak += 1;
+      
+      log_event(
+        #Error({ message = "Balance sync failed: " # Error.message(e) }),
+        ?("Consecutive failures: " # Nat.toText(sync_fail_streak)),
+        null
+      );
+      
+      // Auto-pause mechanism: Halt reward distribution if balances are severely out of sync.
+      // Prevents distributing rewards based on stale account balances after 3 consecutive failures.
+      if (sync_fail_streak >= 3) {
+        ignore stop_timer_internal(#Distribution, Principal.fromActor(this));
+        log_event(
+          #Error({ message = "Distribution AUTO-PAUSED: sync failed 3 consecutive times" }),
+          null,
+          null
+        );
+      };
+    };
   };
 
   // === Distribution Timer (backward compatibility wrappers) ===
@@ -2888,6 +2904,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     minRewardThreshold : Nat;
     lastDistributionTimestamp : Int;
     distributionRound : Nat;
+    streakSyncFails : Nat;
   } {
     var count : Nat = 0; 
     for ((account, _) in balances.entries()) { 
@@ -2920,6 +2937,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       minRewardThreshold = min_reward_threshold;
       lastDistributionTimestamp = last_distribution_timestamp;
       distributionRound = distribution_round;
+      streakSyncFails = sync_fail_streak;
     }
   };
 
