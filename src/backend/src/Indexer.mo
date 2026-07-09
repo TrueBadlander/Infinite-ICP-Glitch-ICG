@@ -3030,14 +3030,18 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       };
     };
 
+    let feePerTransfer : Nat = 10_000;
     // Collect all accounts with balances and calculate ICP rewards
     let tmp = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
     
     for ((account, balance) in balances.entries()) {
       if (should_track_account(account) and balance > 0 and totalUserBalances > 0) {
         // Calculate proportional ICP reward using DistributionCalculations module
-        let icpReward = DistributionCalculations.calculate_reward(balance, totalUserBalances, availableICP);
-        tmp.add({ account = account; balance = balance; reward = icpReward });
+        let icpReward = get_user_total_icp_reward(account, balance, totalUserBalances, availableICP);
+        if (icpReward.total > feePerTransfer + min_reward_threshold) {
+          let netReward = icpReward.total - feePerTransfer;
+          tmp.add({ account = account; balance = balance; reward = netReward });
+        };
       };
     };
 
@@ -3223,6 +3227,12 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     switch (pending_rewards.get(acc)) { case (?v) v; case (null) 0 }
   };
 
+  private func get_user_total_icp_reward(account : Account, balance : Nat, totalUserBalances : Nat, availableICP : Nat) : { total : Nat; pending : Nat } {
+    let icpReward = DistributionCalculations.calculate_reward(balance, totalUserBalances, availableICP);
+    let previousPending = get_pending_reward(account);
+    return { total = icpReward + previousPending; pending = previousPending };
+  };
+
   // Delete: Safely removes the user's debt once it has been processed.
   private func clear_pending_reward(acc : Account) {
     pending_rewards.delete(acc);
@@ -3330,20 +3340,16 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     for ((account, balance) in balances.entries()) {
       if (should_track_account(account) and balance > 0) {
         // Calculate proportional ICP reward: (user_balance / total_balances) * available_ICP
-        let icpReward = (balance * availableICP) / totalUserBalances;
-        
         // Add any previously failed/pending rewards for this account
-        let previousPending = get_pending_reward(account);
-        let totalIcpReward = icpReward + previousPending;
-
+        let icpReward= get_user_total_icp_reward(account, balance, totalUserBalances, availableICP);        
         // Deduct fee from user's reward (they pay the fee, not us)
         // Only include rewards that are above threshold + fee (so user gets something after fee)
-        if (totalIcpReward > feePerTransfer + min_reward_threshold) {
+        if (icpReward.total > feePerTransfer + min_reward_threshold) {
           // User's net reward after fee deduction
-          let userNetReward = totalIcpReward - feePerTransfer;
+          let userNetReward = icpReward.total - feePerTransfer;
           accountsWithRewards.add({ account = account; balance = balance; reward = userNetReward });
           
-          if (previousPending > 0) { accountsToRemoveFromPending.add(account) };          
+          if (icpReward.pending > 0) { accountsToRemoveFromPending.add(account) };          
         };
       };
     };
