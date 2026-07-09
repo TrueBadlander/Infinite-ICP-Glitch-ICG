@@ -18,6 +18,7 @@ import Result "mo:base/Result";
 import Int "mo:base/Int";
 import ExperimentalCycles "mo:base/ExperimentalCycles";
 import Array "mo:base/Array";
+import Trie "mo:base/Trie";
 import Debug "mo:base/Debug";
 import Types "Types";
 import AccountUtils "utils/AccountUtils";
@@ -101,7 +102,7 @@ shared persistent actor class Indexer () = this {
   stable var dex_canister_id : ?Principal = null;  // DEPRECATED: Kept for backward compatibility only. Use pool_canister_id instead.
   stable var pool_canister_id : ?Principal = null;  // ICPSwap pool canister
   stable var icp_canister_id : ?Principal = null;
-  stable var swap_threshold_amount : Nat = 10_000_000_000; // 10 ICG default (with 8 decimals)
+  stable var swap_threshold_amount : Nat = 10_000_000_000; // 100 ICG default (with 8 decimals)
   stable var swap_interval_minutes : Nat = 3;
   stable var last_swap_timestamp : Int = 0;
   stable var icg_token_fee : Nat = 10_000;  // ICG token fee (from testing)
@@ -156,7 +157,8 @@ shared persistent actor class Indexer () = this {
   stable var min_reward_threshold : Nat = 10_000; // Minimum reward amount (dust threshold)
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_round : Nat = 0; // Track distribution rounds
-  
+  stable var reward_blacklist : Trie.Trie<Principal, Bool> = Trie.empty(); // Principals to exclude from reward distribution (Bot Wallets)
+  stable var sync_fail_streak : Nat = 0; // Track consecutive balance sync failures for auto-pause safety mechanism
   // === Team Fee Configuration ===
   stable var team_fee_account : ?Account = null; // Team's ICP receiving address for fees
   stable var team_fee_percentage : Nat = 50; // Fee in basis points (50 = 0.5%, 100 = 1%)
@@ -227,6 +229,15 @@ shared persistent actor class Indexer () = this {
   transient var balances : HashMap.HashMap<Types.Account, Nat> = HashMap.fromIter<Types.Account, Nat>(
     Iter.fromArray(balances_snapshot),
     Iter.size(Iter.fromArray(balances_snapshot)),
+    accountEq,
+    accountHash
+  );
+
+  // Pending Rewards Ledger
+  stable var pending_rewards_snapshot : [(Types.Account, Nat)] = [];
+  transient var pending_rewards : HashMap.HashMap<Types.Account, Nat> = HashMap.fromIter<Types.Account, Nat>(
+    Iter.fromArray(pending_rewards_snapshot),
+    Iter.size(Iter.fromArray(pending_rewards_snapshot)),
     accountEq,
     accountHash
   );
@@ -303,55 +314,38 @@ shared persistent actor class Indexer () = this {
     next_event_id := new_state.next_id;
   };
 
-  // Fetch all transactions, extract involved accounts, and return balances
-  public shared func fetch_and_analyze(token : Principal) : async {
+  // Fetches latest missing transactions (with fallback), then returns all valid accounts and balances
+  public shared func fetch_and_analyze() : async {
     firstIndex : Nat;
     logLength : Nat;
     accounts : [{ account : Account; balance : Nat }];
   } {
-    let svc : Token = actor (Principal.toText(token));
-    
-    // First, get a small batch to determine total log length
-    let initialResp = await svc.get_transactions({ start = 0; length = 1 });
-    let totalLogLength = initialResp.log_length;
-    
-    // Now fetch all transactions
-    let resp = await svc.get_transactions({ start = 0; length = totalLogLength });
-
-    // Collect involved accounts (initialize with larger capacity for all transactions)
-    let accBuf = Buffer.Buffer<Account>(16);
-
-    for (t in resp.transactions.vals()) {
-      switch (t.mint) { case (?m) { addUnique(accBuf, m.to) }; case (null) {} };
-      switch (t.transfer) { case (?x) {
-        addUnique(accBuf, x.from);
-        addUnique(accBuf, x.to);
-      }; case (null) {} };
-      switch (t.burn) { case (?b) { addUnique(accBuf, b.from) }; case (null) {} };
-      // approvals are optional; include the from and spender if desired
-      switch (t.approve) { case (?a) {
-        addUnique(accBuf, a.from);
-        addUnique(accBuf, a.spender);
-      }; case (null) {} };
+    // 1. Safe Force Sync: Try to get latest data, but don't crash if network is down
+    try {
+      ignore await step(max_per_tick);
+    } catch (e) {
+      // Log the failure so Admin knows the returned data is from the last successful timer sync
+      log_event(
+        #Error({ message = "Force sync failed in fetch_and_analyze, returning cached memory. Error: " # Error.message(e) }),
+        ?("Falling back to live cached balances"),
+        null
+      );
     };
-
-    let accounts = Buffer.toArray(accBuf);
-    let balances = await svc.icrc4_balance_of_batch({ accounts = accounts });
-
-    // Zip accounts with balances (filter non-zero balances)
-    let out = Buffer.Buffer<{ account : Account; balance : Nat }>(accounts.size());
-    var i : Nat = 0;
-    while (i < accounts.size()) {
-      let bal = balances[i];
-      if (bal > 0) {
-        out.add({ account = accounts[i]; balance = bal });
+    
+    // 2. Prepare buffer for Candid-compatible Array
+    let out = Buffer.Buffer<{ account : Account; balance : Nat }>(balances.size());
+    
+    // 3. Filter and format the data directly from our perfectly synced memory
+    for ((account, balance) in balances.entries()) {
+      // should_track_account hides blacklisted bots and the indexer itself
+      if (should_track_account(account) and balance > 0) {
+        out.add({ account = account; balance = balance });
       };
-      i += 1;
     };
 
     {
-      firstIndex = resp.first_index;
-      logLength = resp.log_length;
+      firstIndex = 0;
+      logLength = switch(lastProcessedIndex) { case null 0; case (?i) i };
       accounts = Buffer.toArray(out);
     }
   };
@@ -387,6 +381,91 @@ shared persistent actor class Indexer () = this {
     );
   };
 
+  public shared ({caller}) func admin_blacklist_add(principals: [Principal]): async() {
+    assert_owner(caller);
+
+    var addedAddresses = "";
+    var skippedAddresses = ""; 
+
+    for (p in principals.vals()) {
+      if (is_blacklisted([p])) {
+        if (skippedAddresses != "") { skippedAddresses #= ", "; };
+        skippedAddresses #= Principal.toText(p);
+      } else {
+        if (addedAddresses != "") { addedAddresses #= ", "; };
+        addedAddresses #= Principal.toText(p);
+
+        reward_blacklist := Trie.put<Principal, Bool>(
+          reward_blacklist, 
+          { key = p; hash = Principal.hash(p) }, 
+          Principal.equal, 
+          true
+        ).0;
+      };
+    };
+
+    if (addedAddresses != "") {
+      log_event(
+        #ConfigChanged({
+          setting = "reward_blacklist";
+          oldValue = "updated";
+          newValue = addedAddresses; 
+        }),
+        null,
+        ?caller
+      );
+    };
+    if (skippedAddresses != "") {
+      log_event(
+        #Info({ message = Types.Errors.PRINCIPAL_ALREADY_BLACKLISTED }),
+        ?skippedAddresses, 
+        ?caller
+      );
+    };
+  };
+
+  public shared ({caller}) func admin_blacklist_remove(principals: [Principal]): async() {
+    assert_owner(caller);
+
+    var removedAddresses = "";
+    var skippedAddresses = ""; 
+
+    for (p in principals.vals()) {
+      if (not is_blacklisted([p])) {
+        if (skippedAddresses != "") { skippedAddresses #= ", "; };
+        skippedAddresses #= Principal.toText(p);
+      } else {
+        if (removedAddresses != "") { removedAddresses #= ", "; };
+        removedAddresses #= Principal.toText(p);
+
+        reward_blacklist := Trie.remove<Principal, Bool>(
+          reward_blacklist, 
+          { key = p; hash = Principal.hash(p) }, 
+          Principal.equal
+        ).0;
+      };
+    };
+    if(removedAddresses!="") {
+      log_event(
+        #ConfigChanged({
+          setting = "reward_blacklist_removal";
+          oldValue = "Prior Blacklist State"; 
+          newValue = removedAddresses; 
+        }),
+        null,
+        ?caller
+      );
+    };
+    if (skippedAddresses != "") {
+      log_event(
+        #Info({ message = Types.Errors.PRINCIPAL_NOT_BLACKLISTED}),
+        ?skippedAddresses, 
+        ?caller
+      );
+    };
+  };
+
+
   // === Reward Distribution Configuration ===
   public shared ({ caller }) func admin_set_distribution_batch_size(size : Nat) : async () {
     assert_owner(caller);
@@ -403,6 +482,19 @@ shared persistent actor class Indexer () = this {
       ?caller
     );
   };
+
+  // === Reward Blacklist Helpers ===
+  // Checks if any principal from the input array exists in the blacklist Trie  
+  private func is_blacklisted(principals: [Principal]) : Bool {
+    for (p in principals.vals()) {
+      let key = { key = p; hash = Principal.hash(p) };
+      if (Trie.find<Principal, Bool>(reward_blacklist, key, Principal.equal) != null) {
+        return true; 
+      };
+    };
+    false;
+  };
+
 
   /// Configure the maximum number of parallel ICP transfers per batch
   /// 
@@ -847,9 +939,41 @@ shared persistent actor class Indexer () = this {
 
   // Internal callback for balance sync timer
   private func balance_sync_timer_callback() : async () {
-    ignore await admin_tick();
-    // Log successful sync (transaction count would need to be tracked separately)
-    log_event(#BalanceSyncCompleted({ accountsSynced = 0; transactionsProcessed = 0 }), ?"Automatic sync from timer", null);
+    try {
+      let result = await step(max_per_tick);
+      
+      // Reset failure counter on successful sync
+      sync_fail_streak := 0; 
+      
+      log_event(
+        #BalanceSyncCompleted({ 
+          accountsSynced = result.accountsSynced; 
+          transactionsProcessed = result.transactionsProcessed; 
+          lastIndex = lastProcessedIndex; 
+        }), 
+        ?"Automatic sync from timer", 
+        null
+      );
+    } catch (e) {
+      sync_fail_streak += 1;
+      
+      log_event(
+        #Error({ message = "Balance sync failed: " # Error.message(e) }),
+        ?("Consecutive failures: " # Nat.toText(sync_fail_streak)),
+        null
+      );
+      
+      // Auto-pause mechanism: Halt reward distribution if balances are severely out of sync.
+      // Prevents distributing rewards based on stale account balances after 3 consecutive failures.
+      if (sync_fail_streak >= 3) {
+        ignore stop_timer_internal(#Distribution, Principal.fromActor(this));
+        log_event(
+          #Error({ message = "Distribution AUTO-PAUSED: sync failed 3 consecutive times" }),
+          null,
+          null
+        );
+      };
+    };
   };
 
   // === Distribution Timer (backward compatibility wrappers) ===
@@ -2287,7 +2411,15 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
   };
 
   // Manual tick (call from a scheduler every minute)
-  public shared func admin_tick() : async () { ignore step(max_per_tick) };
+  public shared ({caller}) func admin_tick() : async () {
+    let result = await step(max_per_tick);
+    
+    log_event(#BalanceSyncCompleted({ 
+      accountsSynced = result.accountsSynced; 
+      transactionsProcessed = result.transactionsProcessed;
+      lastIndex = lastProcessedIndex 
+    }), ?"Manual sync from admin_tick", ?caller);
+  };
 
   // === Unified Manual Swap Implementation ===
   
@@ -2687,14 +2819,33 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     };
   };
 
+  // Generic utility to process any array in chunks (prevents canister call limits)
+  private func process_in_chunks<T>(
+    items : [T],
+    chunkSize : Nat,
+    process : ([T]) -> async ()
+  ) : async () {
+    var offset : Nat = 0;
+    while (offset < items.size()) {
+      let end = if (offset + chunkSize > items.size()) items.size() else (offset + chunkSize);
+      let currentChunkSize = if (end > offset) end - offset else 0;
+      let chunk = Array.tabulate<T>(currentChunkSize, func(i) { items[offset + i] });
+      
+      await process(chunk);
+      
+      offset += chunkSize;
+    };
+  };
+
   // One indexing step
-  private func step(maxPerTick : Nat) : async () {
-    let token = switch (token_canister) { case (?t) t; case (null) return };
+  private func step(maxPerTick : Nat) : async { accountsSynced : Nat; transactionsProcessed : Nat } {
+    let token = switch (token_canister) { case (?t) t; case (null) return { accountsSynced = 0; transactionsProcessed = 0 } };
     let svc : Token = actor (Principal.toText(token));
     let start : Nat = switch (lastProcessedIndex) { case (null) 0; case (?i) i + 1 };
-    if (maxPerTick == 0) return;
+    if (maxPerTick == 0) return { accountsSynced = 0; transactionsProcessed = 0 };
     let resp = await svc.get_transactions({ start = start; length = maxPerTick });
 
+    // Deduplicate accounts in this batch to minimize downstream balance queries
     let touched = Buffer.Buffer<Account>(16);
     for (t in resp.transactions.vals()) {
       switch (t.mint) { case (?m) { addUnique(touched, m.to) }; case (null) {} };
@@ -2704,18 +2855,27 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
 
     if (touched.size() > 0) {
       let accounts = Buffer.toArray(touched);
-      let balancesArr = await svc.icrc4_balance_of_batch({ accounts = accounts });
-      var i : Nat = 0;
-      while (i < accounts.size()) {
-        ignore balances.put(accounts[i], balancesArr[i]);
-        i += 1;
-      };
+      // ICRC-4 limit safeguard
+      // Heavy traffic: Token canister trap if we request > 200 balances at once, so we chunk accounts to avoid exceeding canister limits and prevent traps
+      let batchSize : Nat = 200; 
+      // Use our generic chunking utility to fetch balances safely (max 200 per call)
+      await process_in_chunks<Account>(accounts, batchSize, func(chunk: [Account]) : async() {
+        let balancesArr = await svc.icrc4_balance_of_batch({ accounts = chunk });
+        var i : Nat = 0;
+        while (i < chunk.size()) {
+          balances.put(chunk[i], balancesArr[i]);
+          i += 1;
+        };
+      });
     };
-
+    // Update cursors if we actually processed anything
     if (resp.transactions.size() > 0) {
       lastProcessedIndex := ?(start + (resp.transactions.size() - 1));
       last_updated_at_nanos := Time.now();
     };
+    let syncedCount = touched.size();
+    let processedCount = resp.transactions.size();
+    return { accountsSynced = syncedCount; transactionsProcessed = processedCount };
   };
 
   // === Read APIs ===
@@ -2744,6 +2904,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     minRewardThreshold : Nat;
     lastDistributionTimestamp : Int;
     distributionRound : Nat;
+    streakSyncFails : Nat;
   } {
     var count : Nat = 0; 
     for ((account, _) in balances.entries()) { 
@@ -2776,6 +2937,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       minRewardThreshold = min_reward_threshold;
       lastDistributionTimestamp = last_distribution_timestamp;
       distributionRound = distribution_round;
+      streakSyncFails = sync_fail_streak;
     }
   };
 
@@ -2886,14 +3048,18 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       };
     };
 
+    let feePerTransfer : Nat = 10_000;
     // Collect all accounts with balances and calculate ICP rewards
     let tmp = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
     
     for ((account, balance) in balances.entries()) {
       if (should_track_account(account) and balance > 0 and totalUserBalances > 0) {
         // Calculate proportional ICP reward using DistributionCalculations module
-        let icpReward = DistributionCalculations.calculate_reward(balance, totalUserBalances, availableICP);
-        tmp.add({ account = account; balance = balance; reward = icpReward });
+        let icpReward = get_user_total_icp_reward(account, balance, totalUserBalances, availableICP);
+        if (icpReward.total > feePerTransfer + min_reward_threshold) {
+          let netReward = icpReward.total - feePerTransfer;
+          tmp.add({ account = account; balance = balance; reward = netReward });
+        };
       };
     };
 
@@ -3014,6 +3180,10 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       };
       case (null) {};
     };
+
+    if (is_blacklisted([account.owner])){
+      return false;
+    };
     
     // Allow user principals (29 bytes)
     true;
@@ -3061,6 +3231,29 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     //assert if the callet is the owner
     assert_owner(caller);
     await distribute_rewards_impl();
+  };
+  
+  // Put: Adds a new failed reward to any existing pending reward.
+  // This automatically handles the scenario where a user fails for MULTIPLE rounds.
+  private func save_pending_reward(acc : Account, amount : Nat) {
+    let currentPending = switch (pending_rewards.get(acc)) { case (?v) v; case (null) 0 };
+    pending_rewards.put(acc, currentPending + amount);
+  };
+
+  // Read: Returns the user's pending reward safely (0 if none).
+  private func get_pending_reward(acc : Account) : Nat {
+    switch (pending_rewards.get(acc)) { case (?v) v; case (null) 0 }
+  };
+
+  private func get_user_total_icp_reward(account : Account, balance : Nat, totalUserBalances : Nat, availableICP : Nat) : { total : Nat; pending : Nat } {
+    let icpReward = DistributionCalculations.calculate_reward(balance, totalUserBalances, availableICP);
+    let previousPending = get_pending_reward(account);
+    return { total = icpReward + previousPending; pending = previousPending };
+  };
+
+  // Delete: Safely removes the user's debt once it has been processed.
+  private func clear_pending_reward(acc : Account) {
+    pending_rewards.delete(acc);
   };
 
   // Implementation shared by both public and internal functions
@@ -3160,20 +3353,41 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     // Fee is charged to users (deducted from their reward), so we don't pay fees
     // User's net reward = calculated_reward - feePerTransfer
     let accountsWithRewards = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
-    
+    let accountsToRemoveFromPending = Buffer.Buffer<Account>(16);
+
     for ((account, balance) in balances.entries()) {
       if (should_track_account(account) and balance > 0) {
         // Calculate proportional ICP reward: (user_balance / total_balances) * available_ICP
-        let icpReward = (balance * availableICP) / totalUserBalances;
-        
+        // Add any previously failed/pending rewards for this account
+        let icpReward= get_user_total_icp_reward(account, balance, totalUserBalances, availableICP);        
         // Deduct fee from user's reward (they pay the fee, not us)
         // Only include rewards that are above threshold + fee (so user gets something after fee)
-        if (icpReward > feePerTransfer + min_reward_threshold) {
+        if (icpReward.total > feePerTransfer + min_reward_threshold) {
           // User's net reward after fee deduction
-          let userNetReward = icpReward - feePerTransfer;
+          let userNetReward = icpReward.total - feePerTransfer;
           accountsWithRewards.add({ account = account; balance = balance; reward = userNetReward });
+          
+          if (icpReward.pending > 0) { accountsToRemoveFromPending.add(account) };          
         };
       };
+    };
+
+    // Process "Ghost Users": Accounts that sold their tokens (balance=0) but still have pending rewards
+    for ((account, pendingAmount) in pending_rewards.entries()) {
+      let balance = switch (balances.get(account)) { case (?b) b; case (null) 0 };
+
+      if (balance == 0 and pendingAmount > feePerTransfer + min_reward_threshold) {
+        let userNetReward = pendingAmount - feePerTransfer;
+        accountsWithRewards.add({ account = account; balance = 0; reward = userNetReward });
+        
+        // Queue the account for safe removal later to avoid Concurrent Modification Trap
+        accountsToRemoveFromPending.add(account);
+      };
+    };
+
+    for (acc in accountsToRemoveFromPending.vals()) {
+      // Safely clear the pending reward now that it's queued for distribution
+      clear_pending_reward(acc);
     };
 
     if (accountsWithRewards.size() == 0) {
@@ -3226,7 +3440,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     // - Parallel: fire all 9 → wait once → process results (0.49s total)
     // ============================================================================
     
-    var batchNumber : Nat = 0;
+    // Increment early(BEFORE the batch loop, NOT after) to ensure batch logs and snapshots share the exact same round number
+    distribution_round += 1;
+    var batchNumber : Nat = 0; 
     label BatchLoop while (offset < totalAccounts) {
       batchNumber += 1;
       let batchStartTime = Time.now();
@@ -3234,6 +3450,14 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       // OPTIMIZATION: Use cached balance instead of checking each batch
       // We track balance locally after each transfer
       if (currentBalance < feePerTransfer) {
+        // Abort early: Insufficient funds. Queue remaining users as pending debts
+        var j = offset;
+        while (j < totalAccounts) {
+          let remainingItem = accountsWithRewards.get(j);
+          save_pending_reward(remainingItem.account, remainingItem.reward + feePerTransfer);
+          j += 1;
+        };
+
         log_event(
           #DistributionFailed({ error = "Insufficient balance to continue" }),
           ?("Batch " # Nat.toText(batchNumber) # ": Remaining balance too low"),
@@ -3249,6 +3473,8 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
         offset + parallel_transfer_limit;
       };
       
+      // Track failed transfers specifically for this batch to log them accurately
+      var batchFailed : Nat = 0;
       let batchSize = batchEnd - offset;
       
       // === PARALLEL EXECUTION: Fire all transfers in batch without awaiting ===
@@ -3307,10 +3533,12 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           
           // OPTIMIZATION: Track balance locally instead of querying ledger
           // We know exactly how much each transfer costs, so we can cache it
-          currentBalance := currentBalance - (actualReward + feePerTransfer);
+          currentBalance -= actualReward + feePerTransfer;
         } else {
-          // Skip this transfer due to insufficient balance
+          // Transfer skipped due to insufficient balance. Save total amount (reward + fee) as pending debt.
           failed += 1;
+          batchFailed += 1;
+          save_pending_reward(item.account, item.reward + feePerTransfer);
         };
         
         i += 1;
@@ -3320,9 +3548,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       // Now that all transfers are fired concurrently, we await their results.
       // The IC processes them in parallel on the ICP ledger, so this is much
       // faster than waiting after each individual transfer.
-      let batchTransferCount = batchPromises.size();
       var batchSuccessful : Nat = 0;
-      var batchFailed : Nat = 0;
       
       for (promiseInfo in batchPromises.vals()) {
         // This await happens after all transfers are already in flight
@@ -3342,8 +3568,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           case (#Err(_)) { 
             failed += 1;
             batchFailed += 1;
-            // Refund balance on failure
-            currentBalance := currentBalance + (promiseInfo.actualReward + feePerTransfer);
+            currentBalance += promiseInfo.actualReward + feePerTransfer;
+            // Ledger transfer failed. Save total amount (reward + fee) as pending to retry next round
+            save_pending_reward(promiseInfo.item.account, promiseInfo.actualReward + feePerTransfer);
           };
         };
       };
@@ -3356,13 +3583,13 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       log_event(
         #DistributionCompleted({
           round = distribution_round;
-          totalAccounts = batchTransferCount;
+          totalAccounts = batchSize;
           successful = batchSuccessful;
           failed = batchFailed;
           distributedICP = 0; // Individual batch tracking
         }),
         ?("Batch " # Nat.toText(batchNumber) # "/" # Nat.toText((totalAccounts + parallel_transfer_limit - 1) / parallel_transfer_limit) 
-          # ": " # Nat.toText(batchTransferCount) # " transfers in " # Nat.toText(batchDurationSeconds) # "s"
+          # ": " # Nat.toText(batchSize) # " transfers in " # Nat.toText(batchDurationSeconds) # "s"
           # " (Success: " # Nat.toText(batchSuccessful) # ", Failed: " # Nat.toText(batchFailed) # ")"),
         null
       );
@@ -3374,17 +3601,34 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     let endTimestamp = Time.now();
     
     // Update distribution tracking
-    distribution_round += 1;
     last_distribution_timestamp := endTimestamp;
     
     // Log distribution completion or failure
-    if (failed > 0 and successful == 0) {
+    // Use 'totalAccounts' instead of 'transferResults.size()'.
+    // 'transferResults' ignores skipped users (like those with 0 rewards), 'totalAccounts' is the true total.
+    
+    // if no users have reward or their rewards = transfer fee
+    if (successful == 0 and failed == 0) {
       log_event(
-        #DistributionFailed({ error = "All transfers failed" }),
+        #DistributionCompleted({ 
+          round = distribution_round;
+          totalAccounts = totalAccounts;
+          successful = successful;
+          failed = failed;
+          distributedICP = distributedICP; 
+        }),
+        ?("Empty Batch: No users qualified for rewards (Zero/Dust balances)."),
+        null
+      );
+    } else if (successful == 0 and failed > 0) {
+      // Complete Failure (All attempted transfers failed)
+      log_event(
+        #DistributionFailed({ error = "All attempted transfers failed" }),
         ?("Total accounts: " # Nat.toText(totalAccounts) # ", Failed: " # Nat.toText(failed)),
         null
       );
-    } else {
+    } else if (failed > 0){
+      // Partial Failure (Some transfers succeeded, some failed)
       log_event(
         #DistributionCompleted({
           round = distribution_round;
@@ -3393,7 +3637,20 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           failed = failed;
           distributedICP = distributedICP;
         }),
-        ?("Available ICP: " # Nat.toText(availableICP) # ", Total user balances: " # Nat.toText(totalUserBalances)),
+        ?("WARNING: Partial Failure! ⚠️ " # Nat.toText(failed) # " transfers failed out of " # Nat.toText(totalAccounts) # " accounts."),
+        null
+      );
+    } else {
+      // Complete Success (All transfers processed perfectly)
+      log_event(
+        #DistributionCompleted({
+          round = distribution_round;
+          totalAccounts = totalAccounts;
+          successful = successful;
+          failed = failed;
+          distributedICP = distributedICP;
+        }),
+        ?("All transfers succeeded. Available ICP: " # Nat.toText(availableICP) # ", Total user balances: " # Nat.toText(totalUserBalances)),
         null
       );
     };
@@ -3455,7 +3712,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     };
     
     {
-      totalAccounts = transferResults.size();
+      totalAccounts = totalAccounts; //'transferResults' ignores skipped users, 'totalAccounts' is the true total.
       successful = successful;
       failed = failed;
       availableICP = availableICP;
@@ -3546,24 +3803,24 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     totalFeesCollected : Nat;
     isEnabled : Bool;
   } {
-    let percentageDecimal = if (team_fee_percentage == 0) {
-      "0%"
-    } else if (team_fee_percentage < 10) {
-      "0.0" # Nat.toText(team_fee_percentage) # "%"
-    } else if (team_fee_percentage < 100) {
-      let whole = team_fee_percentage / 10;
-      let decimal = team_fee_percentage % 10;
-      "0." # Nat.toText(whole) # Nat.toText(decimal) # "%"
+    // Note on formatting: We divide by 100 so that 100 is treated as 1%.
+    // Instead of using multiple 'if' statements for small numbers, 
+    // we rely on simple integer division. Motoko naturally handles 
+    // things like 15 / 100 by safely returning 0, which perfectly 
+    // formats as "0.15%" without any extra logic.
+    // Quick examples: 
+    // - 150 -> whole = 1, remainder = 50 -> "1.50%"
+    // - 15  -> whole = 0, remainder = 15 -> "0.15%" (No extra 'if' needed)
+    // - 5   -> whole = 0, remainder = 5  -> "0.05%"
+    // - 0   -> whole = 0, remainder = 0  -> "0%"
+    let whole = team_fee_percentage / 100;
+    let remainder = team_fee_percentage % 100;
+    let percentageDecimal = if (remainder == 0) {
+      Nat.toText(whole) # "%"
+    } else if (remainder < 10) {
+      Nat.toText(whole) # ".0" # Nat.toText(remainder) # "%"
     } else {
-      let whole = team_fee_percentage / 100;
-      let remainder = team_fee_percentage % 100;
-      if (remainder == 0) {
-        Nat.toText(whole) # "%"
-      } else if (remainder < 10) {
-        Nat.toText(whole) # ".0" # Nat.toText(remainder) # "%"
-      } else {
-        Nat.toText(whole) # "." # Nat.toText(remainder) # "%"
-      };
+      Nat.toText(whole) # "." # Nat.toText(remainder) # "%"
     };
     
     {
@@ -3702,12 +3959,20 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
   system func preupgrade() {
     // snapshot all balances
     let tmp = Buffer.Buffer<(Account, Nat)>(32);
+    let tmpPending = Buffer.Buffer<(Account, Nat)>(32);
+    
     for ((k, v) in balances.entries()) {
       if (should_track_account(k)) {
         tmp.add((k, v));
       };
     };
+
+    for ((k, v) in pending_rewards.entries()) {
+      if (v > 0) { tmpPending.add((k, v)) };
+    };
+
     balances_snapshot := Buffer.toArray(tmp);
+    pending_rewards_snapshot := Buffer.toArray(tmpPending);
   };
 
   system func postupgrade() {
@@ -3805,6 +4070,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     // Step 2: Convert tax USD to ICP amount
     // Formula: ICP amount = USD amount / ICP price
     // Both values are in e8s (8 decimals)
+    let taxCollectedICP = (taxCollectedUSD * 100_000_000) / icpPriceUSD;
 
     // Step 3: Get total ICG held by all users
     let totalUserBalances = calculate_total_user_balances();
@@ -3819,7 +4085,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     };
 
     let userDailyRewardICP = if (totalUserBalances > 0) {
-      (userBalanceICG * taxCollectedUSD) / totalUserBalances
+      (userBalanceICG * taxCollectedICP) / totalUserBalances
     } else {
       0
     };
