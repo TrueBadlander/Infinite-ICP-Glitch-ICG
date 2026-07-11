@@ -2116,7 +2116,6 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
             
             switch (swapResult) {
               case (#ok(txIdOrAmount)) {
-                last_swap_timestamp := now;
                 log_debug("Step 3: Swap executed successfully");
                 // Fix: Avoid using the estimated quote to prevent slippage issues.
                 // If the market price changed during the swap, withdrawing the estimated quote would fail.
@@ -2146,7 +2145,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                 switch (withdrawResult) {
                   case (#ok(_)) {
                     log_debug("Step 4: Successfully withdrew " # Nat.toText(icpReceived) # " TICP from pool");
-                    
+                    // [BUG FIX]: Update the swap timestamp only after a fully successful withdrawal.
+                    // This prevents the scheduler from sleeping if funds get stranded in the pool.
+                    last_swap_timestamp := now;
                     // ============================================================================
                     // TEAM FEE DISTRIBUTION FROM SWAP PROCEEDS
                     // ============================================================================
@@ -2786,7 +2787,11 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           let amountInText = Nat.toText(swapNetAmount);
           let amountOutMinText = Nat.toText(minAmountOut);
           
-          log_debug("Swap params - tokenInFee: " # Nat.toText(tokenInFee) # ", amountIn: " # amountInText # ", zeroForOne: " # (if (zeroForOne) "true" else "false") # ", amountOutMin: " # amountOutMinText # ", tokenOutFee: " # Nat.toText(tokenOutFee));
+          log_debug("Swap params - tokenInFee: " # Nat.toText(tokenInFee) 
+          # ", amountIn: " # amountInText 
+          # ", zeroForOne: " # (if (zeroForOne) "true" else "false") 
+          # ", amountOutMin: " # amountOutMinText 
+          # ", tokenOutFee: " # Nat.toText(tokenOutFee));
           
           let swapResult = await poolSvc.depositFromAndSwap({
             tokenInFee = tokenInFee;
@@ -2800,6 +2805,13 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           switch (swapResult) {
             case (#ok(txIdOrAmount)) {
               log_debug("Swap SUCCESS! TxID/Amount: " # Nat.toText(txIdOrAmount));
+              let withdrawResult = await poolSvc.withdraw({
+                fee = tokenOutFee;
+                token = Principal.toText(canisterIds.token);
+                amount = txIdOrAmount;
+              }); 
+              switch (withdrawResult) {
+                case (#ok(_)) {
               last_swap_timestamp := Time.now();
               
               log_event(
@@ -2817,6 +2829,12 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                 icpReceived = swapNetAmount;
                 transactionId = txIdOrAmount;
               } : ManualSwapOk);
+                };
+                case (#err(e)) {
+                  await execute_swap_rollback(canisterIds.pool, canisterIds.token, txIdOrAmount, tokenOutFee);
+                  #err("Withdraw failed: " # format_swap_error(e));
+                };
+              };
             };
             case (#err(e)) {
               let errorText = format_swap_error(e);
@@ -2826,6 +2844,8 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                 ?("Manual swap " # directionName # " failed, net amount: " # Nat.toText(swapNetAmount)),
                 ?caller
               );
+              // [FIX]: Rollback stranded ICP funds if the swap fails after deposit
+              await execute_swap_rollback(canisterIds.pool, tokenInCanister, swapNetAmount, tokenInFee);
               log_debug("=== swap [" # directionName # "] FAILED ===");
               #err(errorText);
             };
