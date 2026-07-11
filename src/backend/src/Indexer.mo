@@ -2231,21 +2231,6 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                       };
                       case (null) {};
                     };
-                  };
-                  case (#err(e)) {
-                    let withdrawError = switch (e) {
-                      case (#CommonError) "Common error";
-                      case (#InternalError(msg)) "Internal error: " # msg;
-                      case (#UnsupportedToken(msg)) "Unsupported token: " # msg;
-                      case (#InsufficientFunds) "Insufficient funds";
-                    };
-                    log_event(
-                      #Error({ message = "Step 4 withdraw failed: " # withdrawError }),
-                      ?("TICP amount: " # Nat.toText(icpReceived)),
-                      null
-                    );
-                  };
-                };
                 
                 // Fix: Avoid checking the live balance to prevent a race condition.
                 // Any new incoming taxes during the swap process would get burned by mistake.
@@ -2333,7 +2318,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                 // ============================================================================
                 if (needsCycleTopup and swapNetAmount > 0) {
                   let icpForCycles = (icpReceived * 25) / 475; // 0.25% of tax for cycles
-                  let icpForDistribution = icpReceived - icpForCycles;
+                  let icpForDistribution = icpReceived - actualTeamFee - icpForCycles;
                   
                   log_debug(
                     "[Cycles] Converting " # Nat.toText(icpForCycles) # " e8s ICP to cycles (0.25% of swap)"
@@ -2362,6 +2347,21 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                     };
                   });
                 };
+              };
+                case (#err(e)) {
+                  let withdrawError = switch (e) {
+                    case (#CommonError) "Common error";
+                    case (#InternalError(msg)) "Internal error: " # msg;
+                    case (#UnsupportedToken(msg)) "Unsupported token: " # msg;
+                    case (#InsufficientFunds) "Insufficient funds";
+                  };
+                  log_event(
+                    #Error({ message = "Step 4 withdraw failed: " # withdrawError }),
+                    ?("TICP amount: " # Nat.toText(icpReceived)),
+                    null
+                  );
+                };
+              };
               };
               case (#err(e)) {
                 let errorText = switch (e) {
