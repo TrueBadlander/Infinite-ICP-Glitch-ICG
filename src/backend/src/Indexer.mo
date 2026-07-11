@@ -2056,7 +2056,10 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
         quote * 90 / 100;
       };
       case (null) {
-        0;  // No slippage protection if quote failed
+        // [SECURITY FIX]: Abort to prevent Sandwich Attacks
+        log_event(#SwapFailed({ error = "Slippage protection failed (Quote returned null)" }), null, null);
+        return; 
+        //0;  // No slippage protection if quote failed
       };
     };
     
@@ -2115,13 +2118,10 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
               case (#ok(txIdOrAmount)) {
                 last_swap_timestamp := now;
                 log_debug("Step 3: Swap executed successfully");
-                
-                // Try to get actual ICP received by checking balance difference
-                // Or use quoteAmount if available
-                let icpReceived = switch (quoteAmount) {
-                  case (?quote) quote;
-                  case (null) txIdOrAmount;  // Fallback to returned value
-                };
+                // Fix: Avoid using the estimated quote to prevent slippage issues.
+                // If the market price changed during the swap, withdrawing the estimated quote would fail.
+                // Just use the exact actual amount the swap returned to us.
+                let icpReceived = txIdOrAmount;
                 
                 // Step 4: Withdraw TICP from pool internal balance to indexer wallet
                 log_debug("Step 4: Withdrawing TICP from pool internal balance...");
@@ -2246,18 +2246,11 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                   };
                 };
                 
-                // After swap, check actual balance and burn whatever remains
-                let actualBalance = await tokenSvc.icrc1_balance_of({
-                  owner = Principal.fromActor(this);
-                  subaccount = null;
-                });
-                
-                let actualBurnGross = actualBalance;
-                let actualBurnNet = if (actualBurnGross > icg_token_fee) {
-                  actualBurnGross - icg_token_fee;
-                } else {
-                  0;
-                };
+                // Fix: Avoid checking the live balance to prevent a race condition.
+                // Any new incoming taxes during the swap process would get burned by mistake.
+                // Just burn the exact amount we snapshotted at the start.
+                let actualBurnGross = burnAmountGross;
+                let actualBurnNet = burnNetAmount;
                 
                 var burnNote : Text =
                   if (actualBurnNet == 0) {
@@ -2381,6 +2374,8 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                   ?("ICG amount: " # Nat.toText(swapNetAmount) # ", Pool: " # Principal.toText(pool)),
                   null
                 );
+                // [FIX]: Rollback stranded funds
+                await execute_swap_rollback(pool, token, swapNetAmount, icg_token_fee);
               };
             };
           };
@@ -2406,6 +2401,27 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           ?("ICG amount: " # Nat.toText(swapAmountGross)),
           null
         );
+      };
+    };
+  };
+
+  // Helper function to recover stranded funds that are stuck in the ICP Pool if a swap fails
+  private func execute_swap_rollback(pool: Principal, token: Principal, amount: Nat, fee: Nat) : async () {
+    log_debug("Initiating Rollback: withdrawing " # Nat.toText(amount) # " stranded tokens...");
+    let poolSvc : SwapPool = actor (Principal.toText(pool));
+    
+    let rollbackResult = await poolSvc.withdraw({
+      fee = fee;
+      token = Principal.toText(token);
+      amount = amount;
+    });
+    
+    switch (rollbackResult) {
+      case (#ok(_)) {
+        log_debug("Rollback successful: Tokens safely returned to wallet.");
+      };
+      case (#err(_)) {
+        log_event(#Error({ message = "CRITICAL: Rollback failed. Funds are stranded in pool!" }), null, null);
       };
     };
   };
@@ -2544,8 +2560,16 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     };
     
     // Get quote for slippage protection (optional)
-    let minAmountOut = 0; // No slippage protection for testing
-    let quoteAmount : ?Nat = null;
+    //let minAmountOut = 0; // No slippage protection for testing
+    //let quoteAmount : ?Nat = null;
+    // [FIX]: Get real quote and enforce slippage protection
+    let quoteAmount = await get_swap_quote(canisterIds.pool, swapNetAmount, zeroForOne);
+    let minAmountOut = switch (quoteAmount) {
+      case (?quote) quote * 90 / 100; // 10% Slippage tolerance
+      case (null) {
+        return #err("Swap aborted: Slippage protection failed (Quote returned null)");
+      };
+    };
     log_debug(
       "Swap amount (net): "
       # Nat.toText(swapNetAmount)
@@ -2705,6 +2729,8 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                     ?("Manual swap " # directionName # " failed at swap step, net amount: " # Nat.toText(swapNetAmount)),
                     ?caller
                   );
+                  // [FIX]: Rollback stranded funds
+                  await execute_swap_rollback(canisterIds.pool, tokenInCanister, swapNetAmount, tokenInFee);
                   log_debug("=== swap [" # directionName # "] FAILED (Swap) ===");
                   #err(errorText);
                 };
