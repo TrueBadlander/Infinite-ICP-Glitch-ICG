@@ -180,7 +180,8 @@ shared persistent actor class Indexer () = this {
   // === Token Cycle Auto Top-up Configuration ===
   stable var token_cycle_timer_running : Bool = false; // Token cycle monitoring timer state
   transient var token_cycle_timer_id : ?Timer.TimerId = null; // Token cycle timer reference
-  
+  transient var token_topup_in_progress : Bool = false; // Lock to prevent concurrent top-up checks
+
   stable var token_auto_topup_enabled : Bool = false; // Enable automatic token cycle top-up
   stable var token_canister_id : ?Principal = null; // ICG token canister ID for cycle monitoring
   stable var token_min_cycles_threshold : Nat = 1_000_000_000_000; // 1T cycles minimum threshold
@@ -1019,11 +1020,16 @@ shared persistent actor class Indexer () = this {
   // Internal callback for token cycle monitoring timer
   private func token_cycle_check_callback() : async () {
     if (not token_auto_topup_enabled) { return };
+    if (token_topup_in_progress) { return };
     
+    token_topup_in_progress := true;
     last_token_cycle_check := Time.now();
     
     switch (token_canister_id) {
-      case (null) { return }; // No token configured
+      case (null) { 
+        token_topup_in_progress := false;
+        return 
+      }; // No token configured
       case (?tokenId) {
         try {
           // Query token's cycle balance
@@ -1043,32 +1049,37 @@ shared persistent actor class Indexer () = this {
               // Send cycles directly to token (no ICP conversion needed)
               ExperimentalCycles.add<system>(token_topup_cycles_amount);
               await token_actor.deposit_cycles();
+              let refunded = ExperimentalCycles.refunded();
+
+              if (refunded < token_topup_cycles_amount) {
+                let actualSent = token_topup_cycles_amount - refunded;
               
-              // Update tracking
-              total_token_cycles_sent += token_topup_cycles_amount;
-              token_topup_count += 1;
-              last_token_topup_timestamp := Time.now();
-              
-              log_event(
-                #Info({ message = "Token topped up with " # Nat.toText(token_topup_cycles_amount) # " cycles (balance was " # Nat.toText(token_balance) # ")" }),
-                null,
-                null
-              );
+                // Update tracking
+                total_token_cycles_sent += actualSent;
+                token_topup_count += 1;
+                last_token_topup_timestamp := Time.now();
+                
+                log_event(
+                  #Info({ message = "Token topped up with " # Nat.toText(token_topup_cycles_amount) # " cycles (balance was " # Nat.toText(token_balance) # ")" }),
+                  null,
+                  null
+                );
+              } else {
+                log_event(
+                  #Error({ message = "Insufficient cycles to top up token" }),
+                  ?("Indexer balance: " # Nat.toText(our_balance)),
+                  null
+                );
+                token_topup_failures += 1;
+              };
             } else {
+              // Balance is healthy, log successful check
               log_event(
-                #Error({ message = "Insufficient cycles to top up token" }),
-                ?("Indexer balance: " # Nat.toText(our_balance)),
+                #Info({ message = "Token cycle check completed - balance healthy: " # Nat.toText(token_balance) # " cycles" }),
+                ?"Automatic check from timer",
                 null
               );
-              token_topup_failures += 1;
             };
-          } else {
-            // Balance is healthy, log successful check
-            log_event(
-              #Info({ message = "Token cycle check completed - balance healthy: " # Nat.toText(token_balance) # " cycles" }),
-              ?"Automatic check from timer",
-              null
-            );
           };
         } catch (e) {
           log_event(
@@ -1078,6 +1089,7 @@ shared persistent actor class Indexer () = this {
           );
           token_topup_failures += 1;
         };
+        token_topup_in_progress := false;
       };
     };
   };
@@ -1474,13 +1486,6 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
   return await get_canister_cycles(canister_id)
 };
 
-
-
-
-
-
-
-  
   /// Calculate ICP e8s needed for desired cycles amount using CMC conversion rate
   /// Based on BoBits implementation
   private func calculate_icp_for_cycles(cyclesWanted : Nat) : async Result.Result<Nat, Text> {
@@ -1500,7 +1505,14 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       let numerator = cyclesWanted * 10000 * e8s_per_icp;
       let denominator = Nat64.toNat(xdr_permyriad_per_icp) * cycles_per_xdr;
       
-      let icpNeeded = numerator / denominator;
+      // Use ceiling division (A + B - 1) / B to round up fractions.
+      // This prevents the calculated ICP from rounding down (truncating), which would cause
+      // the Cycles Minting Canister (CMC) to reject the minting request due to under-funding.
+      let icpNeeded = if (denominator > 0) {
+        (numerator + denominator - 1) / denominator
+      } else {
+        0
+      };
       
       log_debug(
         "[Cycles] ICP calculation - Cycles wanted: " # Nat.toText(cyclesWanted) 
@@ -1655,14 +1667,17 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
   
   /// Check if canister needs cycles and auto top-up if enabled
   /// Called automatically after swap completion
-  public shared func check_and_topup_cycles() : async Result.Result<{
+  public shared ({caller}) func check_and_topup_cycles() : async Result.Result<{
     canisterCycles : Nat;
     needsTopup : Bool;
     toppedUp : Bool;
     cyclesDeposited : Nat;
     icpUsed : Nat;
   }, Text> {
-    
+    // Restrict access to the canister owner only.
+    // This prevents unauthorized callers from triggering cycle checks and top-ups,
+    // protecting the canister's ICP resources and preventing Wasm execution spam.
+    assert_owner(caller);
     log_debug("[Cycles] === check_and_topup_cycles START ===");
     
     if (not auto_topup_enabled) {
@@ -2812,23 +2827,23 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
               }); 
               switch (withdrawResult) {
                 case (#ok(_)) {
-              last_swap_timestamp := Time.now();
+                  last_swap_timestamp := Time.now();
               
-              log_event(
-                #SwapExecuted({
-                  icgAmount = txIdOrAmount;
-                  icpReceived = swapNetAmount;
-                }),
-                ?("Manual swap " # directionName # " via ICPSwap depositFromAndSwap, TxID: " # Nat.toText(txIdOrAmount)),
-                ?caller
-              );
-              
-              log_debug("=== swap [" # directionName # "] SUCCESS ===");
-              #ok({
-                icgAmount = txIdOrAmount;
-                icpReceived = swapNetAmount;
-                transactionId = txIdOrAmount;
-              } : ManualSwapOk);
+                  log_event(
+                    #SwapExecuted({
+                      icgAmount = txIdOrAmount;
+                      icpReceived = swapNetAmount;
+                    }),
+                    ?("Manual swap " # directionName # " via ICPSwap depositFromAndSwap, TxID: " # Nat.toText(txIdOrAmount)),
+                    ?caller
+                  );
+                
+                  log_debug("=== swap [" # directionName # "] SUCCESS ===");
+                  #ok({
+                    icgAmount = txIdOrAmount;
+                    icpReceived = swapNetAmount;
+                    transactionId = txIdOrAmount;
+                  } : ManualSwapOk);
                 };
                 case (#err(e)) {
                   await execute_swap_rollback(canisterIds.pool, canisterIds.token, txIdOrAmount, tokenOutFee);
@@ -3812,14 +3827,12 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     let now = Time.now();
     let intervalNanos = Int.abs(distribution_interval_minutes * 60 * 1_000_000_000);
     
-    // Calculate next distribution time
-    let nextDistTime = if (last_distribution_timestamp > 0) {
-      // If next distribution time is in the past, add intervals until we're in the future
-      var calculatedNext = last_distribution_timestamp + intervalNanos;
-      while (calculatedNext <= now) {
-        calculatedNext += intervalNanos;
-      };
-      calculatedNext
+    // Optimization: Calculate next distribution time using O(1) division to prevent CPU instruction limit traps (DoS)
+    // that sequentially occur in while-loops if the canister was stopped/paused for long periods
+    let nextDistTime = if (last_distribution_timestamp > 0 and intervalNanos > 0) { 
+      let elapsedNat = Int.abs(now - last_distribution_timestamp);
+      let missedIntervals = elapsedNat / intervalNanos;
+      last_distribution_timestamp + ((missedIntervals + 1) * intervalNanos)
     } else {
       now // If never distributed, next is now
     };
