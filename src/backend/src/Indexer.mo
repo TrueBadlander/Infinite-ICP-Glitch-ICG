@@ -180,7 +180,10 @@ shared persistent actor class Indexer () = this {
   // === Token Cycle Auto Top-up Configuration ===
   stable var token_cycle_timer_running : Bool = false; // Token cycle monitoring timer state
   transient var token_cycle_timer_id : ?Timer.TimerId = null; // Token cycle timer reference
-  
+  transient var token_topup_in_progress : Bool = false; // Lock to prevent concurrent top-up checks
+  stable var pending_topup_block_index : ?Nat = null; // Block index of ICP transferred to CMC awaiting notification
+  stable var pending_topup_target : ?Principal = null; // The target canister for the pending top-up
+
   stable var token_auto_topup_enabled : Bool = false; // Enable automatic token cycle top-up
   stable var token_canister_id : ?Principal = null; // ICG token canister ID for cycle monitoring
   stable var token_min_cycles_threshold : Nat = 1_000_000_000_000; // 1T cycles minimum threshold
@@ -192,6 +195,12 @@ shared persistent actor class Indexer () = this {
   stable var last_token_topup_timestamp : Int = 0; // Last token top-up time
   stable var last_token_cycle_check : Int = 0; // Last cycle check time (for monitoring)
   stable var token_topup_failures : Nat = 0; // Failed token top-up attempts
+
+  // === Pending Swap Rollback for recovery ===
+  stable var pending_rollback_pool : ?Principal = null; // Pool canister with stranded funds
+  stable var pending_rollback_token : ?Principal = null; // Token type to withdraw
+  stable var pending_rollback_amount : ?Nat = null; // Amount stranded in pool
+  stable var pending_rollback_fee : ?Nat = null; // Fee for withdrawal
   
   // Distribution Snapshot (comprehensive history) - using Types from Types.mo
   public type DistributionSnapshot = Types.DistributionSnapshot;
@@ -974,6 +983,7 @@ shared persistent actor class Indexer () = this {
         );
       };
     };
+    purge_untracked_balances();
   };
 
   // === Distribution Timer (backward compatibility wrappers) ===
@@ -1005,7 +1015,7 @@ shared persistent actor class Indexer () = this {
   private func distribution_timer_callback() : async () {
     // Call internal distribution function with error handling
     try {
-      ignore await distribute_rewards_internal();
+      ignore await distribute_rewards_impl();
     } catch (e) {
       // Log error and continue - don't let callback trap
       log_event(
@@ -1019,11 +1029,16 @@ shared persistent actor class Indexer () = this {
   // Internal callback for token cycle monitoring timer
   private func token_cycle_check_callback() : async () {
     if (not token_auto_topup_enabled) { return };
+    if (token_topup_in_progress) { return };
     
+    token_topup_in_progress := true;
     last_token_cycle_check := Time.now();
     
     switch (token_canister_id) {
-      case (null) { return }; // No token configured
+      case (null) { 
+        token_topup_in_progress := false;
+        return 
+      }; // No token configured
       case (?tokenId) {
         try {
           // Query token's cycle balance
@@ -1043,32 +1058,37 @@ shared persistent actor class Indexer () = this {
               // Send cycles directly to token (no ICP conversion needed)
               ExperimentalCycles.add<system>(token_topup_cycles_amount);
               await token_actor.deposit_cycles();
+              let refunded = ExperimentalCycles.refunded();
+
+              if (refunded < token_topup_cycles_amount) {
+                let actualSent = token_topup_cycles_amount - refunded;
               
-              // Update tracking
-              total_token_cycles_sent += token_topup_cycles_amount;
-              token_topup_count += 1;
-              last_token_topup_timestamp := Time.now();
-              
-              log_event(
-                #Info({ message = "Token topped up with " # Nat.toText(token_topup_cycles_amount) # " cycles (balance was " # Nat.toText(token_balance) # ")" }),
-                null,
-                null
-              );
+                // Update tracking
+                total_token_cycles_sent += actualSent;
+                token_topup_count += 1;
+                last_token_topup_timestamp := Time.now();
+                
+                log_event(
+                  #Info({ message = "Token topped up with " # Nat.toText(token_topup_cycles_amount) # " cycles (balance was " # Nat.toText(token_balance) # ")" }),
+                  null,
+                  null
+                );
+              } else {
+                log_event(
+                  #Error({ message = "Insufficient cycles to top up token" }),
+                  ?("Indexer balance: " # Nat.toText(our_balance)),
+                  null
+                );
+                token_topup_failures += 1;
+              };
             } else {
+              // Balance is healthy, log successful check
               log_event(
-                #Error({ message = "Insufficient cycles to top up token" }),
-                ?("Indexer balance: " # Nat.toText(our_balance)),
+                #Info({ message = "Token cycle check completed - balance healthy: " # Nat.toText(token_balance) # " cycles" }),
+                ?"Automatic check from timer",
                 null
               );
-              token_topup_failures += 1;
             };
-          } else {
-            // Balance is healthy, log successful check
-            log_event(
-              #Info({ message = "Token cycle check completed - balance healthy: " # Nat.toText(token_balance) # " cycles" }),
-              ?"Automatic check from timer",
-              null
-            );
           };
         } catch (e) {
           log_event(
@@ -1078,6 +1098,7 @@ shared persistent actor class Indexer () = this {
           );
           token_topup_failures += 1;
         };
+        token_topup_in_progress := false;
       };
     };
   };
@@ -1470,17 +1491,11 @@ shared persistent actor class Indexer () = this {
 
 
 //public functoin to return the canister cycles 
-public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
+  public shared ({ caller }) func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
+    assert_owner(caller);
   return await get_canister_cycles(canister_id)
 };
 
-
-
-
-
-
-
-  
   /// Calculate ICP e8s needed for desired cycles amount using CMC conversion rate
   /// Based on BoBits implementation
   private func calculate_icp_for_cycles(cyclesWanted : Nat) : async Result.Result<Nat, Text> {
@@ -1500,7 +1515,14 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       let numerator = cyclesWanted * 10000 * e8s_per_icp;
       let denominator = Nat64.toNat(xdr_permyriad_per_icp) * cycles_per_xdr;
       
-      let icpNeeded = numerator / denominator;
+      // Use ceiling division (A + B - 1) / B to round up fractions.
+      // This prevents the calculated ICP from rounding down (truncating), which would cause
+      // the Cycles Minting Canister (CMC) to reject the minting request due to under-funding.
+      let icpNeeded = if (denominator > 0) {
+        (numerator + denominator - 1) / denominator
+      } else {
+        0
+      };
       
       log_debug(
         "[Cycles] ICP calculation - Cycles wanted: " # Nat.toText(cyclesWanted) 
@@ -1589,6 +1611,10 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     let blockIndex = switch (transferResult) {
       case (#Ok(blockIdx)) {
         let idx = Nat64.toNat(blockIdx);
+        // [FIX]: Persist block index before the notify await to prevent loss on traps
+        pending_topup_block_index := ?idx;
+        pending_topup_target := ?targetCanister;
+
         log_debug("[Cycles] ICP transfer successful. Block: " # Nat.toText(idx));
         idx;
       };
@@ -1610,6 +1636,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     
     switch (notifyResult) {
       case (#Ok(cycles)) {
+        // [FIX]: Clear pending states on success
+        pending_topup_block_index := null;
+        pending_topup_target := null;
         // Result is just the cycles amount (Nat), not a record
         log_debug("[Cycles] SUCCESS! Cycles deposited: " # Nat.toText(cycles));
         
@@ -1627,7 +1656,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
         #ok({ cyclesDeposited = cycles; blockIndex = blockIndex });
       };
       case (#Err(e)) {
-        let errMsg = "CMC notify_top_up failed: " # debug_show(e);
+        // The ICP was already sent to CMC. Admin can retry notify_top_up
+        // using the saved pending_topup_block_index.
+        let errMsg = "CMC notify_top_up failed - ICP held by CMC! Retry with block " # Nat.toText(blockIndex) # ": " # debug_show(e);
         log_error(errMsg);
         log_event(
           #Error({ message = "Cycle top-up failed" }),
@@ -1635,6 +1666,38 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           null
         );
         #err(errMsg);
+      };
+    };
+  };
+  // Admin function to retry a failed notify_top_up using saved block index
+  public shared ({ caller }) func admin_retry_pending_topup() : async Result.Result<Nat, Text> {
+    assert_owner(caller);
+    let blockIdx = switch (pending_topup_block_index) {
+      case (null) return #err("No pending top-up to retry");
+      case (?idx) idx;
+    };
+    let target = switch (pending_topup_target) {
+      case (null) return #err("No pending target canister");
+      case (?t) t;
+    };
+    
+    let cmc : Types.CyclesManagementCanister = actor(Types.CMC_CANISTER_ID);
+    
+    // Attempt notify_top_up again
+    let result = await cmc.notify_top_up({
+      block_index = Nat64.fromNat(blockIdx);
+      canister_id = target;
+    });
+    
+    switch (result) {
+      case (#Ok(cycles)) {
+        pending_topup_block_index := null;
+        pending_topup_target := null;
+        total_cycles_deposited += cycles;
+        #ok(cycles);
+      };
+      case (#Err(e)) {
+        #err("Retry failed: " # debug_show(e));
       };
     };
   };
@@ -1655,14 +1718,17 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
   
   /// Check if canister needs cycles and auto top-up if enabled
   /// Called automatically after swap completion
-  public shared func check_and_topup_cycles() : async Result.Result<{
+  public shared ({caller}) func check_and_topup_cycles() : async Result.Result<{
     canisterCycles : Nat;
     needsTopup : Bool;
     toppedUp : Bool;
     cyclesDeposited : Nat;
     icpUsed : Nat;
   }, Text> {
-    
+    // Restrict access to the canister owner only.
+    // This prevents unauthorized callers from triggering cycle checks and top-ups,
+    // protecting the canister's ICP resources and preventing Wasm execution spam.
+    assert_owner(caller);
     log_debug("[Cycles] === check_and_topup_cycles START ===");
     
     if (not auto_topup_enabled) {
@@ -2056,7 +2122,10 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
         quote * 90 / 100;
       };
       case (null) {
-        0;  // No slippage protection if quote failed
+        // [SECURITY FIX]: Abort to prevent Sandwich Attacks
+        log_event(#SwapFailed({ error = "Slippage protection failed (Quote returned null)" }), null, null);
+        return; 
+        //0;  // No slippage protection if quote failed
       };
     };
     
@@ -2113,15 +2182,11 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
             
             switch (swapResult) {
               case (#ok(txIdOrAmount)) {
-                last_swap_timestamp := now;
                 log_debug("Step 3: Swap executed successfully");
-                
-                // Try to get actual ICP received by checking balance difference
-                // Or use quoteAmount if available
-                let icpReceived = switch (quoteAmount) {
-                  case (?quote) quote;
-                  case (null) txIdOrAmount;  // Fallback to returned value
-                };
+                // Fix: Avoid using the estimated quote to prevent slippage issues.
+                // If the market price changed during the swap, withdrawing the estimated quote would fail.
+                // Just use the exact actual amount the swap returned to us.
+                let icpReceived = txIdOrAmount;
                 
                 // Step 4: Withdraw TICP from pool internal balance to indexer wallet
                 log_debug("Step 4: Withdrawing TICP from pool internal balance...");
@@ -2146,7 +2211,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                 switch (withdrawResult) {
                   case (#ok(_)) {
                     log_debug("Step 4: Successfully withdrew " # Nat.toText(icpReceived) # " TICP from pool");
-                    
+                    // [BUG FIX]: Update the swap timestamp only after a fully successful withdrawal.
+                    // This prevents the scheduler from sleeping if funds get stranded in the pool.
+                    last_swap_timestamp := now;
                     // ============================================================================
                     // TEAM FEE DISTRIBUTION FROM SWAP PROCEEDS
                     // ============================================================================
@@ -2230,34 +2297,12 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                       };
                       case (null) {};
                     };
-                  };
-                  case (#err(e)) {
-                    let withdrawError = switch (e) {
-                      case (#CommonError) "Common error";
-                      case (#InternalError(msg)) "Internal error: " # msg;
-                      case (#UnsupportedToken(msg)) "Unsupported token: " # msg;
-                      case (#InsufficientFunds) "Insufficient funds";
-                    };
-                    log_event(
-                      #Error({ message = "Step 4 withdraw failed: " # withdrawError }),
-                      ?("TICP amount: " # Nat.toText(icpReceived)),
-                      null
-                    );
-                  };
-                };
                 
-                // After swap, check actual balance and burn whatever remains
-                let actualBalance = await tokenSvc.icrc1_balance_of({
-                  owner = Principal.fromActor(this);
-                  subaccount = null;
-                });
-                
-                let actualBurnGross = actualBalance;
-                let actualBurnNet = if (actualBurnGross > icg_token_fee) {
-                  actualBurnGross - icg_token_fee;
-                } else {
-                  0;
-                };
+                // Fix: Avoid checking the live balance to prevent a race condition.
+                // Any new incoming taxes during the swap process would get burned by mistake.
+                // Just burn the exact amount we snapshotted at the start.
+                let actualBurnGross = burnAmountGross;
+                let actualBurnNet = burnNetAmount;
                 
                 var burnNote : Text =
                   if (actualBurnNet == 0) {
@@ -2339,7 +2384,7 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                 // ============================================================================
                 if (needsCycleTopup and swapNetAmount > 0) {
                   let icpForCycles = (icpReceived * 25) / 475; // 0.25% of tax for cycles
-                  let icpForDistribution = icpReceived - icpForCycles;
+                  let icpForDistribution = icpReceived - actualTeamFee - icpForCycles;
                   
                   log_debug(
                     "[Cycles] Converting " # Nat.toText(icpForCycles) # " e8s ICP to cycles (0.25% of swap)"
@@ -2369,6 +2414,21 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                   });
                 };
               };
+                case (#err(e)) {
+                  let withdrawError = switch (e) {
+                    case (#CommonError) "Common error";
+                    case (#InternalError(msg)) "Internal error: " # msg;
+                    case (#UnsupportedToken(msg)) "Unsupported token: " # msg;
+                    case (#InsufficientFunds) "Insufficient funds";
+                  };
+                  log_event(
+                    #Error({ message = "Step 4 withdraw failed: " # withdrawError }),
+                    ?("TICP amount: " # Nat.toText(icpReceived)),
+                    null
+                  );
+                };
+              };
+              };
               case (#err(e)) {
                 let errorText = switch (e) {
                   case (#CommonError) "Common error";
@@ -2381,6 +2441,8 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                   ?("ICG amount: " # Nat.toText(swapNetAmount) # ", Pool: " # Principal.toText(pool)),
                   null
                 );
+                // [FIX]: Rollback stranded funds
+                await execute_swap_rollback(pool, token, swapNetAmount, icg_token_fee);
               };
             };
           };
@@ -2407,6 +2469,70 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           null
         );
       };
+    };
+  };
+
+  // Helper function to recover stranded funds that are stuck in the ICP Pool if a swap fails
+  private func execute_swap_rollback(pool: Principal, token: Principal, amount: Nat, fee: Nat) : async () {
+    log_debug("Initiating Rollback: withdrawing " # Nat.toText(amount) # " stranded tokens...");
+    let poolSvc : SwapPool = actor (Principal.toText(pool));
+    
+    let rollbackResult = await poolSvc.withdraw({
+      fee = fee;
+      token = Principal.toText(token);
+      amount = amount;
+    });
+    
+    switch (rollbackResult) {
+      case (#ok(_)) {
+        // [FIX]: Clear pending rollback state on success
+        pending_rollback_pool := null;
+        pending_rollback_token := null;
+        pending_rollback_amount := null;
+        pending_rollback_fee := null;
+        log_debug("Rollback successful: Tokens safely returned to wallet.");
+      };
+      case (#err(_)) {
+        // [FIX]: Persist rollback state so Admin can retry via admin_retry_rollback()
+        pending_rollback_pool := ?pool;
+        pending_rollback_token := ?token;
+        pending_rollback_amount := ?amount;
+        pending_rollback_fee := ?fee;
+        log_event(#Error({ message = "CRITICAL: Rollback failed. Funds are stranded in pool! Use admin_retry_rollback() to recover." }), null, null);
+      };
+    };
+  };
+
+  // Admin function to manually retry a failed swap rollback
+  public shared ({ caller }) func admin_retry_rollback() : async Result.Result<Text, Text> {
+    assert_owner(caller);
+    
+    let pool = switch (pending_rollback_pool) {
+      case (null) return #err("No pending rollback to retry");
+      case (?p) p;
+    };
+
+    let token = switch (pending_rollback_token) {
+      case (null) return #err("No pending rollback token");
+      case (?t) t;
+    };
+
+    let amount = switch (pending_rollback_amount) {
+      case (null) return #err("No pending rollback amount");
+      case (?a) a;
+    };
+    
+    let fee = switch (pending_rollback_fee) {
+      case (null) return #err("No pending rollback fee");
+      case (?f) f;
+    };
+    
+    await execute_swap_rollback(pool, token, amount, fee);
+    
+    if (pending_rollback_pool == null) {
+      #ok("Rollback retry successful: funds recovered.")
+    } else {
+      #err("Rollback retry failed again. Funds still stranded in pool: " # Principal.toText(pool))
     };
   };
 
@@ -2544,8 +2670,16 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     };
     
     // Get quote for slippage protection (optional)
-    let minAmountOut = 0; // No slippage protection for testing
-    let quoteAmount : ?Nat = null;
+    //let minAmountOut = 0; // No slippage protection for testing
+    //let quoteAmount : ?Nat = null;
+    // [FIX]: Get real quote and enforce slippage protection
+    let quoteAmount = await get_swap_quote(canisterIds.pool, swapNetAmount, zeroForOne);
+    let minAmountOut = switch (quoteAmount) {
+      case (?quote) quote * 90 / 100; // 10% Slippage tolerance
+      case (null) {
+        return #err("Swap aborted: Slippage protection failed (Quote returned null)");
+      };
+    };
     log_debug(
       "Swap amount (net): "
       # Nat.toText(swapNetAmount)
@@ -2705,6 +2839,8 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                     ?("Manual swap " # directionName # " failed at swap step, net amount: " # Nat.toText(swapNetAmount)),
                     ?caller
                   );
+                  // [FIX]: Rollback stranded funds
+                  await execute_swap_rollback(canisterIds.pool, tokenInCanister, swapNetAmount, tokenInFee);
                   log_debug("=== swap [" # directionName # "] FAILED (Swap) ===");
                   #err(errorText);
                 };
@@ -2760,7 +2896,11 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           let amountInText = Nat.toText(swapNetAmount);
           let amountOutMinText = Nat.toText(minAmountOut);
           
-          log_debug("Swap params - tokenInFee: " # Nat.toText(tokenInFee) # ", amountIn: " # amountInText # ", zeroForOne: " # (if (zeroForOne) "true" else "false") # ", amountOutMin: " # amountOutMinText # ", tokenOutFee: " # Nat.toText(tokenOutFee));
+          log_debug("Swap params - tokenInFee: " # Nat.toText(tokenInFee) 
+          # ", amountIn: " # amountInText 
+          # ", zeroForOne: " # (if (zeroForOne) "true" else "false") 
+          # ", amountOutMin: " # amountOutMinText 
+          # ", tokenOutFee: " # Nat.toText(tokenOutFee));
           
           let swapResult = await poolSvc.depositFromAndSwap({
             tokenInFee = tokenInFee;
@@ -2774,23 +2914,36 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           switch (swapResult) {
             case (#ok(txIdOrAmount)) {
               log_debug("Swap SUCCESS! TxID/Amount: " # Nat.toText(txIdOrAmount));
-              last_swap_timestamp := Time.now();
+              let withdrawResult = await poolSvc.withdraw({
+                fee = tokenOutFee;
+                token = Principal.toText(canisterIds.token);
+                amount = txIdOrAmount;
+              }); 
+              switch (withdrawResult) {
+                case (#ok(_)) {
+                  last_swap_timestamp := Time.now();
               
-              log_event(
-                #SwapExecuted({
-                  icgAmount = txIdOrAmount;
-                  icpReceived = swapNetAmount;
-                }),
-                ?("Manual swap " # directionName # " via ICPSwap depositFromAndSwap, TxID: " # Nat.toText(txIdOrAmount)),
-                ?caller
-              );
-              
-              log_debug("=== swap [" # directionName # "] SUCCESS ===");
-              #ok({
-                icgAmount = txIdOrAmount;
-                icpReceived = swapNetAmount;
-                transactionId = txIdOrAmount;
-              } : ManualSwapOk);
+                  log_event(
+                    #SwapExecuted({
+                      icgAmount = txIdOrAmount;
+                      icpReceived = swapNetAmount;
+                    }),
+                    ?("Manual swap " # directionName # " via ICPSwap depositFromAndSwap, TxID: " # Nat.toText(txIdOrAmount)),
+                    ?caller
+                  );
+                
+                  log_debug("=== swap [" # directionName # "] SUCCESS ===");
+                  #ok({
+                    icgAmount = txIdOrAmount;
+                    icpReceived = swapNetAmount;
+                    transactionId = txIdOrAmount;
+                  } : ManualSwapOk);
+                };
+                case (#err(e)) {
+                  await execute_swap_rollback(canisterIds.pool, canisterIds.token, txIdOrAmount, tokenOutFee);
+                  #err("Withdraw failed: " # format_swap_error(e));
+                };
+              };
             };
             case (#err(e)) {
               let errorText = format_swap_error(e);
@@ -2800,6 +2953,8 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
                 ?("Manual swap " # directionName # " failed, net amount: " # Nat.toText(swapNetAmount)),
                 ?caller
               );
+              // [FIX]: Rollback stranded ICP funds if the swap fails after deposit
+              await execute_swap_rollback(canisterIds.pool, tokenInCanister, swapNetAmount, tokenInFee);
               log_debug("=== swap [" # directionName # "] FAILED ===");
               #err(errorText);
             };
@@ -3191,29 +3346,29 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
 
   private func purge_untracked_balances() : () {
     let toRemove = Buffer.Buffer<Account>(8);
-    for ((account, _) in balances.entries()) {
+    for ((account, balance) in balances.entries()) {
       if (not should_track_account(account)) {
+        // Always remove untracked accounts (canisters, blacklisted, self)
         toRemove.add(account);
+      } else if (balance == 0) {
+        // [FIX]: Only purge zero-balance user accounts if they have NO pending rewards.
+        // A zero-balance account with pending rewards is a "ghost user" (sold their tokens
+        // but still owed a reward from a previous round). Removing it from balances is safe
+        // because distribute_rewards_impl handles pending_rewards separately, but keeping
+        // the explicit check here prevents misleading design and avoids removing accounts
+        // that a concurrent balance_sync may be about to update.
+        let hasPending = switch (pending_rewards.get(account)) {
+          case (?amount) amount > 0;
+          case (null) false;
+        };
+        if (not hasPending) {
+          toRemove.add(account);
+        };
       };
     };
     for (account in toRemove.vals()) {
       ignore balances.remove(account);
     };
-  };
-
-  // Internal distribution function (called by timer, no caller check)
-  private func distribute_rewards_internal() : async {
-    totalAccounts : Nat;
-    successful : Nat;
-    failed : Nat;
-    availableICP : Nat;
-    totalUserBalances : Nat;
-    distributedICP : Nat;
-    feePerTransfer : Nat;
-    results : [TransferResult];
-    distributionRound : Nat;
-  } {
-    await distribute_rewards_impl();
   };
 
   // Distribute ICP rewards proportionally based on user ICG balances (chunked implementation)
@@ -3308,8 +3463,6 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     // This value is consistent across ICP ledger and doesn't change
     // Savings: 1 async call (~200ms)
     let feePerTransfer : Nat = 10_000;
-
-    purge_untracked_balances();
 
     // Get indexer canister's ICP balance (accumulated from swaps)
     let indexerAccount : Account = {
@@ -3766,14 +3919,12 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     let now = Time.now();
     let intervalNanos = Int.abs(distribution_interval_minutes * 60 * 1_000_000_000);
     
-    // Calculate next distribution time
-    let nextDistTime = if (last_distribution_timestamp > 0) {
-      // If next distribution time is in the past, add intervals until we're in the future
-      var calculatedNext = last_distribution_timestamp + intervalNanos;
-      while (calculatedNext <= now) {
-        calculatedNext += intervalNanos;
-      };
-      calculatedNext
+    // Optimization: Calculate next distribution time using O(1) division to prevent CPU instruction limit traps (DoS)
+    // that sequentially occur in while-loops if the canister was stopped/paused for long periods
+    let nextDistTime = if (last_distribution_timestamp > 0 and intervalNanos > 0) { 
+      let elapsedNat = Int.abs(now - last_distribution_timestamp);
+      let missedIntervals = elapsedNat / intervalNanos;
+      last_distribution_timestamp + ((missedIntervals + 1) * intervalNanos)
     } else {
       now // If never distributed, next is now
     };
@@ -3978,11 +4129,24 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
   system func postupgrade() {
     balances := HashMap.fromIter<Account, Nat>(
       Iter.fromArray(balances_snapshot),
-      Iter.size(Iter.fromArray(balances_snapshot)),
+      balances_snapshot.size(),
       accountEq,
       accountHash
     );
-    purge_untracked_balances();
+
+    // Restore pending rewards from snapshot
+    // Without this, all pending rewards are lost on every upgrade
+    pending_rewards := HashMap.fromIter<Account, Nat>(
+      Iter.fromArray(pending_rewards_snapshot),
+      pending_rewards_snapshot.size(),
+      accountEq,
+      accountHash
+    );
+
+    // Removed purge_untracked_balances() from here
+    // Purging immediately after upgrade is dangerous — a bug in should_track_account
+    // would wipe all user balances instantly with no rollback mechanism
+    // Purge now runs safely inside balance_sync_timer_callback after each sync
     
     // Restart balance sync timer if it was running before upgrade
     if (balance_sync_timer_running) {
