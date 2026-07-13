@@ -1015,7 +1015,7 @@ shared persistent actor class Indexer () = this {
   private func distribution_timer_callback() : async () {
     // Call internal distribution function with error handling
     try {
-      ignore await distribute_rewards_internal();
+      ignore await distribute_rewards_impl();
     } catch (e) {
       // Log error and continue - don't let callback trap
       log_event(
@@ -1491,7 +1491,8 @@ shared persistent actor class Indexer () = this {
 
 
 //public functoin to return the canister cycles 
-public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
+  public shared ({ caller }) func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
+    assert_owner(caller);
   return await get_canister_cycles(canister_id)
 };
 
@@ -3368,21 +3369,6 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     for (account in toRemove.vals()) {
       ignore balances.remove(account);
     };
-  };
-
-  // Internal distribution function (called by timer, no caller check)
-  private func distribute_rewards_internal() : async {
-    totalAccounts : Nat;
-    successful : Nat;
-    failed : Nat;
-    availableICP : Nat;
-    totalUserBalances : Nat;
-    distributedICP : Nat;
-    feePerTransfer : Nat;
-    results : [TransferResult];
-    distributionRound : Nat;
-  } {
-    await distribute_rewards_impl();
   };
 
   // Distribute ICP rewards proportionally based on user ICG balances (chunked implementation)
