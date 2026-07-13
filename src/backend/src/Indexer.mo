@@ -195,6 +195,12 @@ shared persistent actor class Indexer () = this {
   stable var last_token_topup_timestamp : Int = 0; // Last token top-up time
   stable var last_token_cycle_check : Int = 0; // Last cycle check time (for monitoring)
   stable var token_topup_failures : Nat = 0; // Failed token top-up attempts
+
+  // === Pending Swap Rollback for recovery ===
+  stable var pending_rollback_pool : ?Principal = null; // Pool canister with stranded funds
+  stable var pending_rollback_token : ?Principal = null; // Token type to withdraw
+  stable var pending_rollback_amount : ?Nat = null; // Amount stranded in pool
+  stable var pending_rollback_fee : ?Nat = null; // Fee for withdrawal
   
   // Distribution Snapshot (comprehensive history) - using Types from Types.mo
   public type DistributionSnapshot = Types.DistributionSnapshot;
@@ -2478,11 +2484,54 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     
     switch (rollbackResult) {
       case (#ok(_)) {
+        // [FIX]: Clear pending rollback state on success
+        pending_rollback_pool := null;
+        pending_rollback_token := null;
+        pending_rollback_amount := null;
+        pending_rollback_fee := null;
         log_debug("Rollback successful: Tokens safely returned to wallet.");
       };
       case (#err(_)) {
-        log_event(#Error({ message = "CRITICAL: Rollback failed. Funds are stranded in pool!" }), null, null);
+        // [FIX]: Persist rollback state so Admin can retry via admin_retry_rollback()
+        pending_rollback_pool := ?pool;
+        pending_rollback_token := ?token;
+        pending_rollback_amount := ?amount;
+        pending_rollback_fee := ?fee;
+        log_event(#Error({ message = "CRITICAL: Rollback failed. Funds are stranded in pool! Use admin_retry_rollback() to recover." }), null, null);
       };
+    };
+  };
+
+  // Admin function to manually retry a failed swap rollback
+  public shared ({ caller }) func admin_retry_rollback() : async Result.Result<Text, Text> {
+    assert_owner(caller);
+    
+    let pool = switch (pending_rollback_pool) {
+      case (null) return #err("No pending rollback to retry");
+      case (?p) p;
+    };
+
+    let token = switch (pending_rollback_token) {
+      case (null) return #err("No pending rollback token");
+      case (?t) t;
+    };
+
+    let amount = switch (pending_rollback_amount) {
+      case (null) return #err("No pending rollback amount");
+      case (?a) a;
+    };
+    
+    let fee = switch (pending_rollback_fee) {
+      case (null) return #err("No pending rollback fee");
+      case (?f) f;
+    };
+    
+    await execute_swap_rollback(pool, token, amount, fee);
+    
+    if (pending_rollback_pool == null) {
+      #ok("Rollback retry successful: funds recovered.")
+    } else {
+      #err("Rollback retry failed again. Funds still stranded in pool: " # Principal.toText(pool))
     };
   };
 
