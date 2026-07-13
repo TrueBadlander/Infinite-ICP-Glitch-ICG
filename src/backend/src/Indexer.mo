@@ -1668,7 +1668,6 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
       };
     };
   };
-  
   // Admin function to retry a failed notify_top_up using saved block index
   public shared ({ caller }) func admin_retry_pending_topup() : async Result.Result<Nat, Text> {
     assert_owner(caller);
@@ -4144,11 +4143,24 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
   system func postupgrade() {
     balances := HashMap.fromIter<Account, Nat>(
       Iter.fromArray(balances_snapshot),
-      Iter.size(Iter.fromArray(balances_snapshot)),
+      balances_snapshot.size(),
       accountEq,
       accountHash
     );
-    purge_untracked_balances();
+
+    // Restore pending rewards from snapshot
+    // Without this, all pending rewards are lost on every upgrade
+    pending_rewards := HashMap.fromIter<Account, Nat>(
+      Iter.fromArray(pending_rewards_snapshot),
+      pending_rewards_snapshot.size(),
+      accountEq,
+      accountHash
+    );
+
+    // Removed purge_untracked_balances() from here
+    // Purging immediately after upgrade is dangerous — a bug in should_track_account
+    // would wipe all user balances instantly with no rollback mechanism
+    // Purge now runs safely inside balance_sync_timer_callback after each sync
     
     // Restart balance sync timer if it was running before upgrade
     if (balance_sync_timer_running) {
