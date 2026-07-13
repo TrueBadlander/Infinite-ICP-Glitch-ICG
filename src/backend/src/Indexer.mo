@@ -181,6 +181,8 @@ shared persistent actor class Indexer () = this {
   stable var token_cycle_timer_running : Bool = false; // Token cycle monitoring timer state
   transient var token_cycle_timer_id : ?Timer.TimerId = null; // Token cycle timer reference
   transient var token_topup_in_progress : Bool = false; // Lock to prevent concurrent top-up checks
+  stable var pending_topup_block_index : ?Nat = null; // Block index of ICP transferred to CMC awaiting notification
+  stable var pending_topup_target : ?Principal = null; // The target canister for the pending top-up
 
   stable var token_auto_topup_enabled : Bool = false; // Enable automatic token cycle top-up
   stable var token_canister_id : ?Principal = null; // ICG token canister ID for cycle monitoring
@@ -1601,6 +1603,10 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     let blockIndex = switch (transferResult) {
       case (#Ok(blockIdx)) {
         let idx = Nat64.toNat(blockIdx);
+        // [FIX]: Persist block index before the notify await to prevent loss on traps
+        pending_topup_block_index := ?idx;
+        pending_topup_target := ?targetCanister;
+
         log_debug("[Cycles] ICP transfer successful. Block: " # Nat.toText(idx));
         idx;
       };
@@ -1622,6 +1628,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     
     switch (notifyResult) {
       case (#Ok(cycles)) {
+        // [FIX]: Clear pending states on success
+        pending_topup_block_index := null;
+        pending_topup_target := null;
         // Result is just the cycles amount (Nat), not a record
         log_debug("[Cycles] SUCCESS! Cycles deposited: " # Nat.toText(cycles));
         
@@ -1639,7 +1648,9 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
         #ok({ cyclesDeposited = cycles; blockIndex = blockIndex });
       };
       case (#Err(e)) {
-        let errMsg = "CMC notify_top_up failed: " # debug_show(e);
+        // The ICP was already sent to CMC. Admin can retry notify_top_up
+        // using the saved pending_topup_block_index.
+        let errMsg = "CMC notify_top_up failed - ICP held by CMC! Retry with block " # Nat.toText(blockIndex) # ": " # debug_show(e);
         log_error(errMsg);
         log_event(
           #Error({ message = "Cycle top-up failed" }),
@@ -1647,6 +1658,39 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
           null
         );
         #err(errMsg);
+      };
+    };
+  };
+  
+  // Admin function to retry a failed notify_top_up using saved block index
+  public shared ({ caller }) func admin_retry_pending_topup() : async Result.Result<Nat, Text> {
+    assert_owner(caller);
+    let blockIdx = switch (pending_topup_block_index) {
+      case (null) return #err("No pending top-up to retry");
+      case (?idx) idx;
+    };
+    let target = switch (pending_topup_target) {
+      case (null) return #err("No pending target canister");
+      case (?t) t;
+    };
+    
+    let cmc : Types.CyclesManagementCanister = actor(Types.CMC_CANISTER_ID);
+    
+    // Attempt notify_top_up again
+    let result = await cmc.notify_top_up({
+      block_index = Nat64.fromNat(blockIdx);
+      canister_id = target;
+    });
+    
+    switch (result) {
+      case (#Ok(cycles)) {
+        pending_topup_block_index := null;
+        pending_topup_target := null;
+        total_cycles_deposited += cycles;
+        #ok(cycles);
+      };
+      case (#Err(e)) {
+        #err("Retry failed: " # debug_show(e));
       };
     };
   };
