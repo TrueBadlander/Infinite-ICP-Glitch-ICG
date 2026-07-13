@@ -983,6 +983,7 @@ shared persistent actor class Indexer () = this {
         );
       };
     };
+    purge_untracked_balances();
   };
 
   // === Distribution Timer (backward compatibility wrappers) ===
@@ -3345,9 +3346,24 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
 
   private func purge_untracked_balances() : () {
     let toRemove = Buffer.Buffer<Account>(8);
-    for ((account, _) in balances.entries()) {
+    for ((account, balance) in balances.entries()) {
       if (not should_track_account(account)) {
+        // Always remove untracked accounts (canisters, blacklisted, self)
         toRemove.add(account);
+      } else if (balance == 0) {
+        // [FIX]: Only purge zero-balance user accounts if they have NO pending rewards.
+        // A zero-balance account with pending rewards is a "ghost user" (sold their tokens
+        // but still owed a reward from a previous round). Removing it from balances is safe
+        // because distribute_rewards_impl handles pending_rewards separately, but keeping
+        // the explicit check here prevents misleading design and avoids removing accounts
+        // that a concurrent balance_sync may be about to update.
+        let hasPending = switch (pending_rewards.get(account)) {
+          case (?amount) amount > 0;
+          case (null) false;
+        };
+        if (not hasPending) {
+          toRemove.add(account);
+        };
       };
     };
     for (account in toRemove.vals()) {
@@ -3462,8 +3478,6 @@ public func get_can_cycles(canister_id:Principal):async Result.Result<Nat,Text>{
     // This value is consistent across ICP ledger and doesn't change
     // Savings: 1 async call (~200ms)
     let feePerTransfer : Nat = 10_000;
-
-    purge_untracked_balances();
 
     // Get indexer canister's ICP balance (accumulated from swaps)
     let indexerAccount : Account = {
