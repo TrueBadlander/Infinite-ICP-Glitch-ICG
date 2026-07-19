@@ -311,13 +311,13 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   };
 
   /// Detects if a principal is a canister (not a user identity).
-  /// Canister principals have exactly 10 bytes when encoded.
+  /// Canister principals always end with a 0x01 byte suffix according to ICP specs.
   /// Used to distinguish between user transfers and canister transfers.
   /// @param principal The principal to check
   /// @return true if the principal is a canister, false if it's a user identity
   private func is_canister_principal(principal : Principal) : Bool {
     let bytes = Blob.toArray(Principal.toBlob(principal));
-    Array.size(bytes) == 10;
+    bytes.size() > 0 and bytes[bytes.size() - 1] == 0x01;
   };
 
   /// Checks if a canister principal is allowed to perform operations.
