@@ -826,12 +826,13 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   };
 
   public shared ({ caller }) func icrc4_transfer_batch(args: ICRC4.TransferBatchArgs) : async ICRC4.TransferBatchResults {
-      switch(await* icrc4().transfer_batch_tokens(caller, args, null, null)){
-        case(#trappable(val)) val;
-        case(#awaited(val)) val;
-        case(#err(#trappable(err))) err;
-        case(#err(#awaited(err))) err;
-      };
+    if (caller != owner) { D.trap("Batch transfers are restricted to the contract owner only.") };
+    switch(await* icrc4().transfer_batch_tokens(caller, args, null, null)){
+      case(#trappable(val)) val;
+      case(#awaited(val)) val;
+      case(#err(#trappable(err))) err;
+      case(#err(#awaited(err))) err;
+    };
   };
 
   public shared query func icrc4_balance_of_batch(request : ICRC4.BalanceQueryArgs) : async ICRC4.BalanceQueryResult {
