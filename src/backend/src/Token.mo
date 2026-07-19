@@ -582,7 +582,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           fee = null;
           memo = args.memo;
           from_subaccount = args.from_subaccount;
-          created_at_time = args.created_at_time;
+          created_at_time = null;
         };
         
         // Execute user transfer
@@ -601,7 +601,8 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
             fee = null;
             memo = args.memo;
             from_subaccount = args.from_subaccount;
-            created_at_time = args.created_at_time;
+            // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
+            created_at_time = null;
           };
           
           return switch(await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)){
@@ -639,6 +640,24 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case(null) D.trap("Treasury not set");
         };
         
+        // FIX: Transfer tax to treasury FIRST to ensure fees are fully collected before distributing funds.
+        let tax_transfer_args : ICRC1.TransferArgs = {
+          to = treasury;
+          amount = tax_amount;
+          fee = null;
+          memo = args.memo;
+          from_subaccount = args.from_subaccount;
+          // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
+          created_at_time = null;
+        };
+        
+        let _tax_result = switch(await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)){
+          case(#trappable(val)) val;
+          case(#awaited(val)) val;
+          case(#err(#trappable(err))) D.trap(err);
+          case(#err(#awaited(err))) D.trap(err);
+        };
+
         // Transfer full amount to recipient
         let recipient_transfer_args : ICRC1.TransferArgs = {
           to = args.to;
@@ -646,35 +665,20 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           fee = null;
           memo = args.memo;
           from_subaccount = args.from_subaccount;
-          created_at_time = args.created_at_time;
+          // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
+          created_at_time = null;
         };
 
-        let recipient_result = switch(await* icrc1().transfer_tokens(caller, recipient_transfer_args, false, null)){
+        return switch(await* icrc1().transfer_tokens(caller, recipient_transfer_args, false, null)){
           case(#trappable(val)) val;
           case(#awaited(val)) val;
-          case(#err(#trappable(err))) D.trap(err);
-          case(#err(#awaited(err))) D.trap(err);
-        };
-
-        // Transfer tax to treasury
-        let tax_transfer_args : ICRC1.TransferArgs = {
-          to = treasury;
-          amount = tax_amount;
-          fee = null;
-          memo = args.memo;
-          from_subaccount = args.from_subaccount;
-          created_at_time = args.created_at_time;
-        };
-        
-        return switch(await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)){
-          case(#trappable(index)) index;
-          case(#awaited(index)) index;
           case(#err(#trappable(err))) D.trap(err);
           case(#err(#awaited(err))) D.trap(err);
         };
       } 
       else {
         // STEP 4: No tax - Treasury not set or other conditions
+        // Return recipient transfer result instead of tax result
         return await plain_transfer(caller, args);
       };
   };
