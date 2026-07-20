@@ -848,6 +848,8 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   };
 
   public shared ({ caller }) func admin_update_owner(new_owner : Principal) : async Bool {
+    // Note: minting_account address remains as originally set (by design).
+    // Ownership transfer only affects administrative access control.
     if(caller != owner){ D.trap("Unauthorized")};
     owner := new_owner;
     return true;
@@ -904,14 +906,6 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
     return bot_blocking_enabled;
   };
 
-//check if a dex pool canister is registered in the registry
-  public query func is_registered_dex_public(principal : Principal) : async Bool {
-    switch(Map.get(dex_registry_map, Map.phash, principal)){
-      case(?true) true;
-      case(_) false;
-    }
-  };
-
   // Note: admin_set_indexer_canister and admin_set_pool_canister have been removed.
   // Use admin_register_dex() to register canisters in the DEX registry instead.
 
@@ -931,6 +925,10 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   /// @return true if successful
   public shared ({ caller }) func admin_set_indexer_account(account : ICRC1.Account) : async Bool {
     if (caller != owner) { D.trap("Unauthorized") };
+    // [SECURITY FIX]: Prevent Spoofing - Ensure the assigned indexer is strictly a Canister, not a normal user.
+    if (not is_canister_principal(account.owner)) {
+      D.trap("Security Error: Indexer account owner must be a Canister, not a normal user identity.");
+    };
     indexer_account := ?account;
     return true;
   };
@@ -1055,7 +1053,6 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
 
   /// Removes the treasury account, disabling tax collection.
   /// After removal, swaps will proceed without tax (plain transfers).
-  /// 
   /// @param caller Must be the owner
   /// @return true if successful
   public shared ({ caller }) func admin_remove_treasury() : async Bool {
@@ -1100,23 +1097,23 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
 
   // Deposit cycles into this canister.
   public shared func deposit_cycles() : async () {
-      let amount = ExperimentalCycles.available();
-      let accepted = ExperimentalCycles.accept<system>(amount);
-      assert (accepted == amount);
+    let amount = ExperimentalCycles.available();
+    let accepted = ExperimentalCycles.accept<system>(amount);
+    assert (accepted == amount);
   };
 
   // Get current cycle balance of this canister
   public query func get_cycles_balance() : async Nat {
-      ExperimentalCycles.balance()
+    ExperimentalCycles.balance()
   };
 
   system func postupgrade() {
     //re wire up the listener after upgrade
     //uncomment the following line to register the transfer_listener
-      //icrc1().register_token_transferred_listener("my_namespace", transfer_listener);
+    //icrc1().register_token_transferred_listener("my_namespace", transfer_listener);
 
-      //uncomment the following line to register the transfer_listener
-      //icrc2().register_transfer_from_listener("my_namespace", transfer_from_listener);
+    //uncomment the following line to register the transfer_listener
+    //icrc2().register_transfer_from_listener("my_namespace", transfer_from_listener);
   };
 
 };
