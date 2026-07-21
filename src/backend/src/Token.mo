@@ -44,7 +44,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
         owner = _owner;
         subaccount = null;
       };
-      max_supply = null;
+      max_supply = ?100_000_000_000_000_000;
       min_burn_amount = ?10000;
       max_memo = ?64;
       advanced_settings = null;
@@ -64,7 +64,7 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
       archiveIndexType = #Stable;
       maxRecordsToArchive = 8000;
       archiveCycles = 20_000_000_000_000;
-      archiveControllers = null; //??[put cycle ops prinicpal here];
+      archiveControllers = ??[Principal.fromActor(this), _owner]; //??[put cycle ops prinicpal here];
       supportedBlocks = [
         {
           block_type = "1xfer"; 
@@ -957,11 +957,12 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   ///   - dexes: Array of all registered DEX principal IDs
   ///   - indexer_account: The indexer account (if set) for tax exemption
   ///   - treasury_account: The treasury account (if set) that receives tax
-  public query func get_config() : async {
+  public query ({ caller }) func get_config() : async {
     dexes : [Principal];
     indexer_account : ?ICRC1.Account;
     treasury_account : ?ICRC1.Account;
   } {
+    if (caller != owner) { D.trap("Unauthorized") };
     {
       dexes = Iter.toArray(Map.keys(dex_registry_map));
       indexer_account = indexer_account;
@@ -984,23 +985,25 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
   };
 
   /// Checks if a principal is registered as a DEX pool.
-  public query func is_dex_registered(principal : Principal) : async Bool {
+  public query func is_registered_dex_public(principal : Principal) : async Bool {
     is_registered_dex(principal);
   };
 
   /// Returns all registered DEX pool principals.
-  public query func get_registered_dexes() : async [Principal] {
+  public query ({ caller }) func get_registered_dexes() : async [Principal] {
+    if (caller != owner) { D.trap("Unauthorized") };
     Iter.toArray(Map.keys(dex_registry_map));
   };
 
   /// Returns all taxation configuration in a single call.
   /// Includes: registered DEXes, indexer account, treasury account, and tax rate.
-  public query func get_tax_config() : async {
+  public query ({ caller }) func get_tax_config() : async {
     dexes : [Principal];
     indexer_account : ?ICRC1.Account;
     treasury_account : ?ICRC1.Account;
     tax_rate : Nat; // 5 (represents 5%)
   } {
+    if (caller != owner) { D.trap("Unauthorized") };
     {
       dexes = Iter.toArray(Map.keys(dex_registry_map));
       indexer_account = indexer_account;
@@ -1077,21 +1080,17 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
 
   }; */
 
-  private stable var _init = false;
   public shared(msg) func admin_init() : async () {
     //can only be called once
+    if (msg.caller != owner) { D.trap("Unauthorized") };
 
+    //ensure metadata has been registered
+    ignore icrc1().metadata();
+    ignore icrc4().metadata();
+    ignore icrc3().stats();
 
-    if(_init == false){
-      //ensure metadata has been registered
-      let test1 = icrc1().metadata();
-      let test4 = icrc4().metadata();
-      let test3 = icrc3().stats();
-
-      //uncomment the following line to register the transfer_listener
-      //icrc1().register_token_transferred_listener<system>("my_namespace", transfer_listener);
-    };
-    _init := true;
+    //uncomment the following line to register the transfer_listener
+    //icrc1().register_token_transferred_listener<system>("my_namespace", transfer_listener);
   };
 
 
