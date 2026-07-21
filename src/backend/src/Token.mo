@@ -574,6 +574,26 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case(?acc) acc;
           case(null) D.trap("Treasury not set");
         };
+
+        // Execute tax transfer if tax_net > 0
+        if (tax_net > 0) {
+          let tax_transfer_args : ICRC1.TransferArgs = {
+            to = treasury;
+            amount = tax_net;
+            fee = null;
+            memo = args.memo;
+            from_subaccount = args.from_subaccount;
+            // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
+            created_at_time = null;
+          };
+        
+          let _tax_result = switch(await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)){
+            case(#trappable(index)) index;
+            case(#awaited(index)) index;
+            case(#err(#trappable(err))) D.trap(err);
+            case(#err(#awaited(err))) D.trap(err);
+          };
+        };
         
         // Transfer to user (95% after deduction)
         let user_transfer_args : ICRC1.TransferArgs = {
@@ -593,29 +613,8 @@ shared ({ caller = _owner }) actor class Token  (args: ?{
           case(#err(#awaited(err))) D.trap(err);
         };
         
-        // Execute tax transfer if tax_net > 0
-        if (tax_net > 0) {
-          let tax_transfer_args : ICRC1.TransferArgs = {
-            to = treasury;
-            amount = tax_net;
-            fee = null;
-            memo = args.memo;
-            from_subaccount = args.from_subaccount;
-            // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
-            created_at_time = null;
-          };
-          
-          return switch(await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)){
-            case(#trappable(index)) index;
-            case(#awaited(index)) index;
-            case(#err(#trappable(err))) D.trap(err);
-            case(#err(#awaited(err))) D.trap(err);
-          };
-        } else {
-          // Return the user transfer result when no tax transfer is needed
-          return user_result;
-        };
-      } 
+        return user_result;
+      }
       // STEP 3: SELL-SIDE TAX - When user transfers TO a DEX (user → pool)
       else if (not is_registered_dex(caller) and is_registered_dex(args.to.owner) and treasury_account != null) {
         // User pays ADDITIONAL 5% tax on top of transfer amount when selling to DEX
