@@ -180,7 +180,7 @@ shared persistent actor class Indexer () = this {
   // === Token Cycle Auto Top-up Configuration ===
   stable var token_cycle_timer_running : Bool = false; // Token cycle monitoring timer state
   transient var token_cycle_timer_id : ?Timer.TimerId = null; // Token cycle timer reference
-  transient var token_topup_in_progress : Bool = false; // Lock to prevent concurrent top-up checks
+  transient var token_topup_lock_expires : Int = 0;  // Lock to prevent concurrent top-up checks
   stable var pending_topup_block_index : ?Nat = null; // Block index of ICP transferred to CMC awaiting notification
   stable var pending_topup_target : ?Principal = null; // The target canister for the pending top-up
 
@@ -1034,14 +1034,14 @@ shared persistent actor class Indexer () = this {
   // Internal callback for token cycle monitoring timer
   private func token_cycle_check_callback() : async () {
     if (not token_auto_topup_enabled) { return };
-    if (token_topup_in_progress) { return };
+    if (Time.now() < token_topup_lock_expires) { return }; 
     
-    token_topup_in_progress := true;
+    token_topup_lock_expires := Time.now() + 300_000_000_000;
     last_token_cycle_check := Time.now();
     
     switch (token_canister_id) {
       case (null) { 
-        token_topup_in_progress := false;
+        token_topup_lock_expires := 0;
         return 
       }; // No token configured
       case (?tokenId) {
@@ -1110,7 +1110,7 @@ shared persistent actor class Indexer () = this {
           );
           token_topup_failures += 1;
         };
-        token_topup_in_progress := false;
+        token_topup_lock_expires := 0;
       };
     };
   };
