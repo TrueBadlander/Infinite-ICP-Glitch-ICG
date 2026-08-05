@@ -180,7 +180,7 @@ shared persistent actor class Indexer () = this {
   // === Token Cycle Auto Top-up Configuration ===
   stable var token_cycle_timer_running : Bool = false; // Token cycle monitoring timer state
   transient var token_cycle_timer_id : ?Timer.TimerId = null; // Token cycle timer reference
-  transient var token_topup_in_progress : Bool = false; // Lock to prevent concurrent top-up checks
+  transient var token_topup_lock_expires : Int = 0;  // Lock to prevent concurrent top-up checks
   stable var pending_topup_block_index : ?Nat = null; // Block index of ICP transferred to CMC awaiting notification
   stable var pending_topup_target : ?Principal = null; // The target canister for the pending top-up
 
@@ -954,15 +954,20 @@ shared persistent actor class Indexer () = this {
       // Reset failure counter on successful sync
       sync_fail_streak := 0; 
       
-      log_event(
-        #BalanceSyncCompleted({ 
-          accountsSynced = result.accountsSynced; 
-          transactionsProcessed = result.transactionsProcessed; 
-          lastIndex = lastProcessedIndex; 
-        }), 
-        ?"Automatic sync from timer", 
-        null
-      );
+      // [LOG OPTIMIZATION]: Only log when there is actual activity.
+      // Idle ticks (transactionsProcessed = 0, accountsSynced = 0) are skipped
+      // to prevent log spam and preserve space for important events.
+      if (result.transactionsProcessed > 0 or result.accountsSynced > 0) {
+        log_event(
+          #BalanceSyncCompleted({ 
+            accountsSynced = result.accountsSynced; 
+            transactionsProcessed = result.transactionsProcessed; 
+            lastIndex = lastProcessedIndex; 
+          }), 
+          ?("Automatic sync from timer.\nTracked accounts: " # Nat.toText(balances.size())),
+          null
+        );
+      };
     } catch (e) {
       sync_fail_streak += 1;
       
@@ -1020,7 +1025,7 @@ shared persistent actor class Indexer () = this {
       // Log error and continue - don't let callback trap
       log_event(
         #Error({ message = "Distribution timer callback failed: " # Error.message(e) }),
-        ?("Error details logged"),
+        ?("Error code: " # debug_show(Error.code(e))),
         null
       );
     };
@@ -1029,14 +1034,14 @@ shared persistent actor class Indexer () = this {
   // Internal callback for token cycle monitoring timer
   private func token_cycle_check_callback() : async () {
     if (not token_auto_topup_enabled) { return };
-    if (token_topup_in_progress) { return };
+    if (Time.now() < token_topup_lock_expires) { return }; 
     
-    token_topup_in_progress := true;
+    token_topup_lock_expires := Time.now() + 300_000_000_000;
     last_token_cycle_check := Time.now();
     
     switch (token_canister_id) {
       case (null) { 
-        token_topup_in_progress := false;
+        token_topup_lock_expires := 0;
         return 
       }; // No token configured
       case (?tokenId) {
@@ -1069,26 +1074,33 @@ shared persistent actor class Indexer () = this {
                 last_token_topup_timestamp := Time.now();
                 
                 log_event(
-                  #Info({ message = "Token topped up with " # Nat.toText(token_topup_cycles_amount) # " cycles (balance was " # Nat.toText(token_balance) # ")" }),
+                  #Info({ message = "Token topped up with " # Nat.toText(actualSent) # " cycles (balance was " # Nat.toText(token_balance) # ")" }),
                   null,
                   null
                 );
               } else {
                 log_event(
-                  #Error({ message = "Insufficient cycles to top up token" }),
+                  #Error({ message = "Insufficient cycles to top up token (All refunded)" }),
                   ?("Indexer balance: " # Nat.toText(our_balance)),
                   null
                 );
                 token_topup_failures += 1;
               };
             } else {
-              // Balance is healthy, log successful check
+              // Indexer doesn't have enough cycles to send
               log_event(
-                #Info({ message = "Token cycle check completed - balance healthy: " # Nat.toText(token_balance) # " cycles" }),
-                ?"Automatic check from timer",
+                #Error({ message = "Insufficient Indexer cycles to top up token" }),
+                ?("Our balance: " # Nat.toText(our_balance)),
                 null
               );
             };
+          } else {
+            // Token balance is healthy
+            log_event(
+              #Info({ message = "Token cycle check - balance healthy: " # Nat.toText(token_balance) # " cycles" }),
+              ?"Automatic check from timer",
+              null
+            );
           };
         } catch (e) {
           log_event(
@@ -1098,7 +1110,7 @@ shared persistent actor class Indexer () = this {
           );
           token_topup_failures += 1;
         };
-        token_topup_in_progress := false;
+        token_topup_lock_expires := 0;
       };
     };
   };
