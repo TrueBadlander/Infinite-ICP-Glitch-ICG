@@ -22,6 +22,7 @@ import Nat "mo:base/Nat";
 import UpgradeArchive = "mo:icrc3-mo/upgradeArchive";
 
 import ClassPlus "mo:class-plus";
+import Memos "utils/Memos";
 
 shared ({ caller = _owner }) actor class Token(
   args : ?{
@@ -347,297 +348,330 @@ shared ({ caller = _owner }) actor class Token(
     switch (await* icrc1().transfer_tokens(caller, args, false, null)) {
       case (#trappable(val)) val;
       case (#awaited(val)) val;
-      case (#err(#trappable(err))) D.trap(err);
-      case (#err(#awaited(err))) D.trap(err);
+      case (#err(#trappable(err))) return #Err(#GenericError { message = "Transfer failed: " # err; error_code = 11 });
+      case (#err(#awaited(err))) return #Err(#GenericError { message = "Transfer failed: " # err; error_code = 11 });
     };
   };
 
-  private func get_icrc3_environment() : ICRC3.Environment{
-      {
-        updated_certification = ?updated_certification;
-        get_certificate_store = ?get_certificate_store;
-      };
+  private func get_icrc3_environment() : ICRC3.Environment {
+    {
+      updated_certification = ?updated_certification;
+      get_certificate_store = ?get_certificate_store;
+    };
   };
 
-  func ensure_block_types(icrc3Class: ICRC3.ICRC3) : () {
+  func ensure_block_types(icrc3Class : ICRC3.ICRC3) : () {
     let supportedBlocks = Buffer.fromIter<ICRC3.BlockType>(icrc3Class.supported_block_types().vals());
 
-    let blockequal = func(a : {block_type: Text}, b : {block_type: Text}) : Bool {
+    let blockequal = func(a : { block_type : Text }, b : { block_type : Text }) : Bool {
       a.block_type == b.block_type;
     };
 
-    if(Buffer.indexOf<ICRC3.BlockType>({block_type = "1xfer"; url="";}, supportedBlocks, blockequal) == null){
+    if (Buffer.indexOf<ICRC3.BlockType>({ block_type = "1xfer"; url = "" }, supportedBlocks, blockequal) == null) {
       supportedBlocks.add({
-            block_type = "1xfer"; 
-            url="https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
-          });
+        block_type = "1xfer";
+        url = "https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
+      });
     };
 
-    if(Buffer.indexOf<ICRC3.BlockType>({block_type = "1mint";url="";}, supportedBlocks, blockequal) == null){
+    if (Buffer.indexOf<ICRC3.BlockType>({ block_type = "1mint"; url = "" }, supportedBlocks, blockequal) == null) {
       supportedBlocks.add({
-            block_type = "1mint"; 
-            url="https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
-          });
+        block_type = "1mint";
+        url = "https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
+      });
     };
 
-    if(Buffer.indexOf<ICRC3.BlockType>({block_type = "1burn";url="";}, supportedBlocks, blockequal) == null){
+    if (Buffer.indexOf<ICRC3.BlockType>({ block_type = "1burn"; url = "" }, supportedBlocks, blockequal) == null) {
       supportedBlocks.add({
-            block_type = "1burn"; 
-            url="https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
-          });
+        block_type = "1burn";
+        url = "https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
+      });
     };
 
     icrc3Class.update_supported_blocks(Buffer.toArray(supportedBlocks));
   };
-
- 
 
   let icrc3 = ICRC3.Init<system>({
     manager = manager;
     initialState = icrc3_migration_state_new;
     args = ?icrc3_args;
     pullEnvironment = ?get_icrc3_environment;
-    onInitialize = ?(func(newClass: ICRC3.ICRC3) : async*(){
-       ensure_block_types(newClass);
-    });
-    onStorageChange = func(state: ICRC3.State){
+    onInitialize = ?(
+      func(newClass : ICRC3.ICRC3) : async* () {
+        ensure_block_types(newClass);
+      }
+    );
+    onStorageChange = func(state : ICRC3.State) {
       icrc3_migration_state_new := state;
     };
   });
 
-  
-
   /// Functions for the ICRC1 token standard
   public shared query func icrc1_name() : async Text {
-      icrc1().name();
+    icrc1().name();
   };
 
   public shared query func icrc1_symbol() : async Text {
-      icrc1().symbol();
+    icrc1().symbol();
   };
 
   public shared query func icrc1_decimals() : async Nat8 {
-      icrc1().decimals();
+    icrc1().decimals();
   };
 
   public shared query func icrc1_fee() : async ICRC1.Balance {
-      icrc1().fee();
+    icrc1().fee();
   };
 
   public shared query func icrc1_metadata() : async [ICRC1.MetaDatum] {
-      icrc1().metadata()
+    icrc1().metadata();
   };
 
   public shared query func icrc1_total_supply() : async ICRC1.Balance {
-      icrc1().total_supply();
+    icrc1().total_supply();
   };
 
   public shared query func icrc1_minting_account() : async ?ICRC1.Account {
-      ?icrc1().minting_account();
+    ?icrc1().minting_account();
   };
 
   public shared query func icrc1_balance_of(args : ICRC1.Account) : async ICRC1.Balance {
-      icrc1().balance_of(args);
+    icrc1().balance_of(args);
   };
 
   public shared query func icrc1_supported_standards() : async [ICRC1.SupportedStandard] {
-      icrc1().supported_standards();
+    icrc1().supported_standards();
   };
 
   public shared query func icrc10_supported_standards() : async [ICRC1.SupportedStandard] {
-      icrc1().supported_standards();
-  }; 
+    icrc1().supported_standards();
+  };
 
   // ============================================================================
   // === CUSTOM TRANSFER LOGIC WITH BOT BLOCKING AND TAX SYSTEM ===
   // ============================================================================
-  
+
   /// ICRC1 Transfer function with custom bot blocking and tax logic.
-  /// 
+  ///
   /// FLOW:
   /// 1. Bot Detection: Blocks all canister callers that are not registered DEXes
   /// 2. BUY Tax: DEXes send 95% to user, 5% to treasury (deducted from transfer)
   /// 3. SELL Tax: Users pay 105% (100% to pool + 5% additional to treasury)
   /// 4. Tax Exemption: Indexer account transfers skip tax (internal operations)
-  /// 
+  ///
   /// SECURITY:
   /// - Only registered DEXes can perform canister-to-canister transfers
   /// - Regular users (non-canisters) can always transfer normally
   /// - Bots/unregistered canisters are blocked immediately
-  /// 
+  ///
   /// TAX LOGIC:
   /// - BUY (DEX → User): User receives 95%, treasury gets 5% (deducted)
   /// - SELL (User → DEX): User pays 105% (100% + 5% additional)
   /// - Indexer account: Tax exempt for internal operations
   /// - Treasury not set → NO tax for anyone
-  /// 
+  ///
   /// @param args Transfer arguments (to, amount, memo, etc.)
   /// @param caller The principal making the transfer call
   /// @return Transfer result with transaction index
   public shared ({ caller }) func icrc1_transfer(args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
-      // STEP 1: Bot Blocking - Block canister callers that are not registered DEXes
-      if (bot_blocking_enabled and is_canister_principal(caller) and not is_registered_dex(caller)) {
-        D.trap("Canister transfers not permitted - caller must be a registered DEX");
+    // STEP 1: Bot Blocking - Block canister callers that are not registered DEXes
+    if (is_launch_phase) {
+      // If caller is canister must be registered DEX
+      if (is_canister_principal(caller) and not is_registered_dex(caller)) {
+        // D.trap("Transfer not permitted");
+        return #Err(#GenericError { message = "Public trading is not live yet. Initial liquidity is currently being seeded. Please wait for the official launch."; error_code = 1 });
       };
 
-      // STEP 2: BUY-SIDE TAX - When registered DEX transfers (pool → user)
-      if (is_registered_dex(caller) and treasury_account != null) {
-        // Check if this transfer should skip tax (indexer account involved)
-        if (should_skip_tax_for_dex_transfer(args, caller)) {
-          return await plain_transfer(caller, args);
-        };
-        
-        // Check if recipient is also a DEX or the caller itself (internal operations)
-        // Only tax when transferring to actual user accounts, not DEX-to-DEX transfers
-        if (is_registered_dex(args.to.owner) or args.to.owner == caller) {
-          return await plain_transfer(caller, args);
-        };
-        
-        // Get transfer fee
-        let transfer_fee = icrc1().fee();
-        
-        // Calculate tax (5% of gross) - deducted from transfer amount
-        let tax_gross = calculate_tax(args.amount);
-        
-        // Calculate tax_net to determine if we'll actually collect tax
-        let tax_net = if (tax_gross > transfer_fee) {
-          tax_gross - transfer_fee;
-        } else {
-          0;
-        };
-        
-        // User gets 95% of the amount (if tax is collected)
-        let user_gross = if (tax_net > 0) {
-          args.amount - tax_gross;
-        } else {
-          args.amount; // Don't deduct tax if we're not collecting it
-        };
-        
-        let user_net = if (user_gross > transfer_fee) {
-          user_gross - transfer_fee;
-        } else {
-          0;
-        };
-        
-        // Check minimum amount requirement
-        if (user_net == 0 and tax_net == 0) {
-          D.trap("Transfer amount too small - both user and tax transfers would be zero");
-        };
-        
-        // Get treasury account
-        let treasury = switch(treasury_account){
-          case(?acc) acc;
-          case(null) D.trap("Treasury not set");
-        };
+      if (not is_canister_principal(caller)) {
+        // D.trap("Transfer not permitted")
+        return #Err(#GenericError { message = "Public trading is not live yet. Initial liquidity is currently being seeded. Please wait for the official launch."; error_code = 2 });
+      };
+    } else {
+      if (bot_blocking_enabled and is_canister_principal(caller) and not is_registered_dex(caller)) {
+        // D.trap("Transfer not permitted")
+        return #Err(#GenericError { message = "Direct canister transfers are restricted"; error_code = 3 });
+      };
+    };
 
-        // Execute tax transfer if tax_net > 0
-        if (tax_net > 0) {
-          let tax_transfer_args : ICRC1.TransferArgs = {
-            to = treasury;
-            amount = tax_net;
-            fee = null;
-            memo = args.memo;
-            from_subaccount = args.from_subaccount;
-            // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
-            created_at_time = null;
-          };
-        
-          let _tax_result = switch(await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)){
-            case(#trappable(index)) index;
-            case(#awaited(index)) index;
-            case(#err(#trappable(err))) D.trap(err);
-            case(#err(#awaited(err))) D.trap(err);
-          };
-        };
-        
-        // Transfer to user (95% after deduction)
-        let user_transfer_args : ICRC1.TransferArgs = {
-          to = args.to;
-          amount = user_net;
-          fee = null;
-          memo = args.memo;
-          from_subaccount = args.from_subaccount;
-          created_at_time = null;
-        };
-        
-        // Execute user transfer
-        let user_result = switch(await* icrc1().transfer_tokens(caller, user_transfer_args, false, null)){
-          case(#trappable(val)) val;
-          case(#awaited(val)) val;
-          case(#err(#trappable(err))) D.trap(err);
-          case(#err(#awaited(err))) D.trap(err);
-        };
-        
-        return user_result;
-      }
-      // STEP 3: SELL-SIDE TAX - When user transfers TO a DEX (user → pool)
-      else if (not is_registered_dex(caller) and is_registered_dex(args.to.owner) and treasury_account != null) {
-        // User pays ADDITIONAL 5% tax on top of transfer amount when selling to DEX
-        let transfer_fee = icrc1().fee();
-        let tax_amount = calculate_tax(args.amount);
-        let total_fees = 2 * transfer_fee;
-        let total_balance_needed = args.amount + tax_amount + total_fees;
-
-        // Verify caller has sufficient balance
-        let caller_account = {
-          owner = caller;
-          subaccount = args.from_subaccount;
-        };
-        let caller_balance = icrc1().balance_of(caller_account);
-        
-        if (caller_balance < total_balance_needed) {
-          D.trap("Insufficient balance. Need " # Nat.toText(total_balance_needed) # " but have " # Nat.toText(caller_balance));
-        };
-        
-        let treasury = switch(treasury_account){
-          case(?acc) acc;
-          case(null) D.trap("Treasury not set");
-        };
-        
-        // FIX: Transfer tax to treasury FIRST to ensure fees are fully collected before distributing funds.
-        let tax_transfer_args : ICRC1.TransferArgs = {
-          to = treasury;
-          amount = tax_amount;
-          fee = null;
-          memo = args.memo;
-          from_subaccount = args.from_subaccount;
-          // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
-          created_at_time = null;
-        };
-        
-        let _tax_result = switch(await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)){
-          case(#trappable(val)) val;
-          case(#awaited(val)) val;
-          case(#err(#trappable(err))) D.trap(err);
-          case(#err(#awaited(err))) D.trap(err);
-        };
-
-        // Transfer full amount to recipient
-        let recipient_transfer_args : ICRC1.TransferArgs = {
-          to = args.to;
-          amount = args.amount;
-          fee = null;
-          memo = args.memo;
-          from_subaccount = args.from_subaccount;
-          // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
-          created_at_time = null;
-        };
-
-        return switch(await* icrc1().transfer_tokens(caller, recipient_transfer_args, false, null)){
-          case(#trappable(val)) val;
-          case(#awaited(val)) val;
-          case(#err(#trappable(err))) D.trap(err);
-          case(#err(#awaited(err))) D.trap(err);
-        };
-      } 
-      else {
-        // STEP 4: No tax - Treasury not set or other conditions
-        // Return recipient transfer result instead of tax result
+    // STEP 2: BUY-SIDE TAX - When registered DEX transfers (pool → user) during launch (DEX → user)
+    if (is_registered_dex(caller) and treasury_account != null) {
+      // Check if this transfer should skip tax (indexer account involved)
+      if (should_skip_tax_for_dex_transfer(args, caller)) {
         return await plain_transfer(caller, args);
       };
-  };
-  
 
+      // Check if recipient is also a DEX or the caller itself (internal operations)
+      // Only tax when transferring to actual user accounts, not DEX-to-DEX transfers
+      if (is_registered_dex(args.to.owner) or args.to.owner == caller) {
+        return await plain_transfer(caller, args);
+      };
+
+      // Get transfer fee
+      let transfer_fee = icrc1().fee();
+
+      // Calculate tax (5% of gross) - deducted from transfer amount
+      let tax_gross = calculate_tax(args.amount);
+
+      // Calculate tax_net to determine if we'll actually collect tax
+      let tax_net = if (tax_gross > transfer_fee) {
+        tax_gross - transfer_fee;
+      } else {
+        0;
+      };
+
+      // User gets 95% of the amount (if tax is collected)
+      let user_gross = if (tax_net > 0) {
+        args.amount - tax_gross;
+      } else {
+        args.amount; // Don't deduct tax if we're not collecting it
+      };
+
+      let user_net = if (user_gross > transfer_fee) {
+        user_gross - transfer_fee;
+      } else {
+        0;
+      };
+
+      // Check minimum amount requirement
+      if (user_net == 0 and tax_net == 0) {
+        return #Err(#GenericError { message = "Transfer amount too small - both user and tax transfers would be zero"; error_code = 4 });
+      };
+
+      // Get treasury account
+      let treasury = switch (treasury_account) {
+        case (?acc) acc;
+        case (null) return #Err(#GenericError { message = "Treasury not set"; error_code = 5 });
+      };
+
+      // Execute tax transfer if tax_net > 0
+      if (tax_net > 0) {
+        let tax_transfer_args : ICRC1.TransferArgs = {
+          to = treasury;
+          amount = tax_net;
+          fee = null;
+          memo = Memos.taxBuy();
+          from_subaccount = args.from_subaccount;
+          // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
+          created_at_time = null;
+        };
+
+        let _tax_result = switch (await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)) {
+          case (#trappable(index)) index;
+          case (#awaited(index)) index;
+          case (#err(#trappable(err))) return #Err(#GenericError { message = "Tax transfer failed: " # err; error_code = 7 });
+          case (#err(#awaited(err))) return #Err(#GenericError { message = "Tax transfer failed: " # err; error_code = 7 });
+        };
+      };
+
+      // Transfer to user (95% after deduction)
+      let user_transfer_args : ICRC1.TransferArgs = {
+        to = args.to;
+        amount = user_net;
+        fee = null;
+        memo = args.memo;
+        from_subaccount = args.from_subaccount;
+        created_at_time = null;
+      };
+
+      // Execute user transfer
+      let user_result = switch (await* icrc1().transfer_tokens(caller, user_transfer_args, false, null)) {
+        case (#trappable(val)) val;
+        case (#awaited(val)) val;
+        case (#err(#trappable(err))) return #Err(#GenericError { message = "User transfer failed: " # err; error_code = 8 });
+        case (#err(#awaited(err))) return #Err(#GenericError { message = "User transfer failed: " # err; error_code = 8 });
+      };
+
+      return user_result;
+    }
+    // STEP 3: SELL-SIDE TAX - When user transfers TO a DEX (user → pool)
+    else if (not is_registered_dex(caller) and is_registered_dex(args.to.owner) and treasury_account != null) {
+      // User pays ADDITIONAL 5% tax on top of transfer amount when selling to DEX
+      let transfer_fee = icrc1().fee();
+      let tax_amount = calculate_tax(args.amount);
+      let total_fees = 2 * transfer_fee;
+      let total_balance_needed = args.amount + tax_amount + total_fees;
+      // Verify caller has sufficient balance
+      let caller_account = {
+        owner = caller;
+        subaccount = args.from_subaccount;
+      };
+      let caller_balance = icrc1().balance_of(caller_account);
+      // max amount user can sell = (balance - fees) * 100 / 105
+      // because: amount + 5% * amount + fees <= balance  =>  amount * 105/100 <= balance - fees
+      let max_sell_amount = if (caller_balance > total_fees) {
+        (caller_balance - total_fees) * 100 / 105;
+      } else { 0 };
+
+      if (caller_balance < total_balance_needed) {
+        D.print(
+          "[SELL] Rejected: caller=" # Principal.toText(caller)
+          # " | balance=" # Nat.toText(caller_balance)
+          # " | needed=" # Nat.toText(total_balance_needed)
+          # " | max_sell=" # Nat.toText(max_sell_amount)
+        );
+        let max_sell_whole = max_sell_amount / 100_000_000;
+        let max_sell_frac = max_sell_amount % 100_000_000;
+        // Pad the fraction to 8 digits so 0.05 prints as 0.05000000, not 0.5000000
+        let fracText = Nat.toText(max_sell_frac);
+        var pad = "";
+        var digits = fracText.size();
+        while (digits < 8) { pad #= "0"; digits += 1 };
+        let max_sell_text = Nat.toText(max_sell_whole) # "." # pad # fracText;
+        return #Err(
+          #GenericError {
+            message = "Sell amount too high: a 5% tax is added on top. " #
+            "Max you can sell: " # max_sell_text # " ICG";
+            error_code = 6;
+          }
+        );
+      };
+
+      let treasury = switch (treasury_account) {
+        case (?acc) acc;
+        case (null) return #Err(#GenericError { message = "Treasury not set"; error_code = 5 });
+      };
+
+      // FIX: Transfer tax to treasury FIRST to ensure fees are fully collected before distributing funds.
+      let tax_transfer_args : ICRC1.TransferArgs = {
+        to = treasury;
+        amount = tax_amount;
+        fee = null;
+        memo = Memos.taxSell();
+        from_subaccount = args.from_subaccount;
+        // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
+        created_at_time = null;
+      };
+
+      let _tax_result = switch (await* icrc1().transfer_tokens(caller, tax_transfer_args, false, null)) {
+        case (#trappable(val)) val;
+        case (#awaited(val)) val;
+        case (#err(#trappable(err))) return #Err(#GenericError { message = "Failed to transfer tax: " # err; error_code = 7 });
+        case (#err(#awaited(err))) return #Err(#GenericError { message = "Failed to transfer tax: " # err; error_code = 7 });
+      };
+
+      // Transfer full amount to recipient
+      let recipient_transfer_args : ICRC1.TransferArgs = {
+        to = args.to;
+        amount = args.amount;
+        fee = null;
+        memo = args.memo;
+        from_subaccount = args.from_subaccount;
+        // Set to null to let the network assign a unique timestamp, avoiding duplicate transaction errors.
+        created_at_time = null;
+      };
+
+      return switch (await* icrc1().transfer_tokens(caller, recipient_transfer_args, false, null)) {
+        case (#trappable(val)) val;
+        case (#awaited(val)) val;
+        case (#err(#trappable(err))) return #Err(#GenericError { message = "User transfer failed: " # err; error_code = 8 });
+        case (#err(#awaited(err))) return #Err(#GenericError { message = "User transfer failed: " # err; error_code = 8 });
+      };
+    } else {
+      // STEP 4: No tax - Treasury not set or other conditions
+      // Return recipient transfer result instead of tax result
+      return await plain_transfer(caller, args);
+    };
+  };
 
   stable var upgradeError = "";
   stable var upgradeComplete = false;
@@ -740,12 +774,12 @@ shared ({ caller = _owner }) actor class Token(
   };
 
   public shared ({ caller }) func burn(args : ICRC1.BurnArgs) : async ICRC1.TransferResult {
-      switch( await*  icrc1().burn_tokens(caller, args, false)){
-        case(#trappable(val)) val;
-        case(#awaited(val)) val;
-        case(#err(#trappable(err))) D.trap(err);
-        case(#err(#awaited(err))) D.trap(err);
-      };
+    switch (await* icrc1().burn_tokens(caller, args, false)) {
+      case (#trappable(val)) val;
+      case (#awaited(val)) val;
+      case (#err(#trappable(err))) return #Err(#GenericError { message = "Failed to burn tokens: " # err; error_code = 10 });
+      case (#err(#awaited(err))) return #Err(#GenericError { message = "Failed to burn tokens: " # err; error_code = 10 });
+    };
   };
 
   public query func icrc3_get_blocks(args: ICRC3.GetBlocksArgs) : async ICRC3.GetBlocksResult{
