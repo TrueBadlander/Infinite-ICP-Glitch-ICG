@@ -160,6 +160,10 @@ shared ({ caller = _owner }) actor class Token(
 
   // Bot blocking toggle - when false, all canisters can transfer (for pool creation)
   stable var bot_blocking_enabled : Bool = true;
+  stable var is_launch_phase : Bool = true;
+
+  // Launch countdown timer config (in milliseconds)
+  stable var launch_timestamp : Int = 0;
 
 
   let #v0_1_0(#data(icrc1_state_current)) = icrc1_migration_state;
@@ -820,19 +824,21 @@ shared ({ caller = _owner }) actor class Token(
   /// @param caller Must be the owner
   /// @return true if successful
   public shared ({ caller }) func admin_add_dex(dex_principal : Principal) : async Bool {
-    if(caller != owner){ D.trap("Unauthorized")};
+    if (caller != owner) {
+      D.trap("Unauthorized");
+    };
     Map.set(dex_registry_map, Map.phash, dex_principal, true);
     return true;
   };
 
   /// Removes a canister from the DEX registry, blocking it from performing swaps.
   /// After removal, the canister will be blocked when attempting transfers/swaps.
-  /// 
+  ///
   /// @param dex_principal The principal of the canister to remove from registry
   /// @param caller Must be the owner
   /// @return true if successful
   public shared ({ caller }) func admin_remove_dex(dex_principal : Principal) : async Bool {
-    if(caller != owner){ D.trap("Unauthorized")};
+    if (caller != owner) { D.trap("Unauthorized") };
     Map.delete(dex_registry_map, Map.phash, dex_principal);
     return true;
   };
@@ -840,20 +846,50 @@ shared ({ caller = _owner }) actor class Token(
   /// Enables or disables bot blocking for canister transfers.
   /// When disabled, any canister can transfer tokens (useful for pool creation).
   /// When enabled, only registered DEXes can transfer.
-  /// 
+  ///
   /// @param enabled true to enable bot blocking, false to disable
   /// @param caller Must be the owner
   /// @return true if successful
   public shared ({ caller }) func admin_set_bot_blocking(enabled : Bool) : async Bool {
-    if(caller != owner){ D.trap("Unauthorized")};
+    if (caller != owner) {
+      D.trap("Unauthorized");
+    };
     bot_blocking_enabled := enabled;
+    if (is_launch_phase) {
+      is_launch_phase := false; // End launch phase after first call to set bot blocking
+    };
     return true;
   };
 
   /// Returns the current bot blocking status.
   /// @return true if bot blocking is enabled, false otherwise
-  public query func get_bot_blocking_status() : async Bool {
-    return bot_blocking_enabled;
+  public query func get_bot_blocking_status() : async (Bool, Bool) {
+    return (bot_blocking_enabled, is_launch_phase);
+  };
+
+  /// Set the launch countdown target timestamp
+  /// @param target_ts The target launch timestamp in milliseconds
+  public shared ({ caller }) func admin_set_launch_timer(target_ts : Int) : async Bool {
+    if (caller != owner) {
+      D.trap("Unauthorized");
+    };
+    launch_timestamp := target_ts;
+    return true;
+  };
+
+  /// Returns the launch timestamp. While the launch phase is still active after the
+  /// target time, the countdown is extended in 1-minute increments.
+  public query func get_launch_timestamp() : async Int {
+    let now_ms : Int = Time.now() / 1_000_000;
+
+    if (now_ms >= launch_timestamp and is_launch_phase and launch_timestamp != 0) {
+      let elapsed = now_ms - launch_timestamp;
+      let minutes_to_add = (elapsed / 60_000) + 1;
+
+      return launch_timestamp + (minutes_to_add * 60_000);
+    } else {
+      return launch_timestamp;
+    };
   };
 
   // Note: admin_set_indexer_canister and admin_set_pool_canister have been removed.
@@ -862,14 +898,14 @@ shared ({ caller = _owner }) actor class Token(
   // ============================================================================
   // === INDEXER ACCOUNT MANAGEMENT ===
   // ============================================================================
-  
+
   /// Sets the indexer account for tax exemption.
   /// Transfers involving this account (as sender or recipient) are exempt from tax.
   /// This allows the indexer to swap without paying tax, facilitating pool operations.
-  /// 
+  ///
   /// The indexer account is distinct from the indexer canister principal.
   /// The canister must be registered as a DEX to perform swaps.
-  /// 
+  ///
   /// @param account The ICRC1 account (owner + subaccount) to set as indexer account
   /// @param caller Must be the owner
   /// @return true if successful
@@ -885,39 +921,13 @@ shared ({ caller = _owner }) actor class Token(
 
   /// Removes the indexer account, disabling tax exemption for indexer transfers.
   /// After removal, indexer transfers will be taxed like regular user swaps.
-  /// 
+  ///
   /// @param caller Must be the owner
   /// @return true if successful
   public shared ({ caller }) func admin_remove_indexer_account() : async Bool {
     if (caller != owner) { D.trap("Unauthorized") };
     indexer_account := null;
     return true;
-  };
-
-
-  // ============================================================================
-  // === CONFIGURATION QUERY ===
-  // ============================================================================
-  
-  /// Returns all configuration values in a single call.
-  /// Includes: registered DEXes, indexer account, and treasury account.
-  /// This is the primary way to check the current system configuration.
-  /// 
-  /// @return Record containing:
-  ///   - dexes: Array of all registered DEX principal IDs
-  ///   - indexer_account: The indexer account (if set) for tax exemption
-  ///   - treasury_account: The treasury account (if set) that receives tax
-  public query ({ caller }) func get_config() : async {
-    dexes : [Principal];
-    indexer_account : ?ICRC1.Account;
-    treasury_account : ?ICRC1.Account;
-  } {
-    if (caller != owner) { D.trap("Unauthorized") };
-    {
-      dexes = Iter.toArray(Map.keys(dex_registry_map));
-      indexer_account = indexer_account;
-      treasury_account = treasury_account;
-    };
   };
 
   // ============================================================================
@@ -945,8 +955,18 @@ shared ({ caller = _owner }) actor class Token(
     Iter.toArray(Map.keys(dex_registry_map));
   };
 
-  /// Returns all taxation configuration in a single call.
-  /// Includes: registered DEXes, indexer account, treasury account, and tax rate.
+  // ============================================================================
+  // === CONFIGURATION QUERY ===
+  // ============================================================================
+
+  /// Returns all taxation and system configuration in a single call.
+  /// This is the primary way to check the current system configuration.
+  ///
+  /// @return Record containing:
+  ///   - dexes: Array of all registered DEX principal IDs
+  ///   - indexer_account: The indexer account (if set) for tax exemption
+  ///   - treasury_account: The treasury account (if set) that receives tax
+  ///   - tax_rate: The current tax rate (e.g., 5 for 5%)
   public query ({ caller }) func get_tax_config() : async {
     dexes : [Principal];
     indexer_account : ?ICRC1.Account;
@@ -969,37 +989,37 @@ shared ({ caller = _owner }) actor class Token(
   public query func calculate_net_amount_after_tax(transfer_amount : Nat) : async {
     tax_amount : Nat;
     fee_amount : Nat;
-    recipient_receives : Nat;  // What the recipient (pool) gets
-    total_balance_needed : Nat;  // What you need in your balance
+    recipient_receives : Nat; // What the recipient (pool) gets
+    total_balance_needed : Nat; // What you need in your balance
   } {
     let transfer_fee = icrc1().fee();
-    let tax_amount = calculate_tax(transfer_amount);  // 5% of transfer amount
-    let total_fees = 2 * transfer_fee;  // Two transfers: to recipient + to treasury
+    let tax_amount = calculate_tax(transfer_amount); // 5% of transfer amount
+    let total_fees = 2 * transfer_fee; // Two transfers: to recipient + to treasury
     let total_balance_needed = transfer_amount + tax_amount + total_fees;
-    
+
     {
       tax_amount = tax_amount;
       fee_amount = total_fees;
-      recipient_receives = transfer_amount;  // Recipient gets FULL amount (no deduction)
-      total_balance_needed = total_balance_needed;  // What you need in balance
+      recipient_receives = transfer_amount; // Recipient gets FULL amount (no deduction)
+      total_balance_needed = total_balance_needed; // What you need in balance
     };
   };
 
   // ============================================================================
   // === TREASURY ACCOUNT MANAGEMENT ===
   // ============================================================================
-  
+
   /// Sets the treasury account that receives tax revenue from DEX swaps.
   /// When a registered DEX performs a swap (and tax is not exempted), 5% tax
   /// is collected and sent to this treasury account.
-  /// 
+  ///
   /// If treasury is not set, no tax is collected (swaps proceed without tax).
-  /// 
+  ///
   /// @param account The ICRC1 account (owner + subaccount) to receive tax payments
   /// @param caller Must be the owner
   /// @return true if successful
   public shared ({ caller }) func admin_set_treasury(account : ICRC1.Account) : async Bool {
-    if(caller != owner){ D.trap("Unauthorized")};
+    if (caller != owner) { D.trap("Unauthorized") };
     treasury_account := ?account;
     return true;
   };
@@ -1009,28 +1029,27 @@ shared ({ caller = _owner }) actor class Token(
   /// @param caller Must be the owner
   /// @return true if successful
   public shared ({ caller }) func admin_remove_treasury() : async Bool {
-    if(caller != owner){ D.trap("Unauthorized")};
+    if (caller != owner) { D.trap("Unauthorized") };
     treasury_account := null;
     return true;
   };
 
   public shared ({ caller }) func admin_update_icrc1(requests : [ICRC1.UpdateLedgerInfoRequest]) : async [Bool] {
-    if(caller != owner){ D.trap("Unauthorized")};
+    if (caller != owner) { D.trap("Unauthorized") };
     return icrc1().update_ledger_info(requests);
   };
 
   public shared ({ caller }) func admin_update_icrc4(requests : [ICRC4.UpdateLedgerInfoRequest]) : async [Bool] {
-    if(caller != owner){ D.trap("Unauthorized")};
+    if (caller != owner) { D.trap("Unauthorized") };
     return icrc4().update_ledger_info(requests);
   };
-  
 
   /* /// Uncomment this code to establish have icrc1 notify you when a transaction has occured.
   private func transfer_listener(trx: ICRC1.Transaction, trxid: Nat) : () {
 
   }; */
 
-  public shared(msg) func admin_init() : async () {
+  public shared (msg) func admin_init() : async () {
     //can only be called once
     if (msg.caller != owner) { D.trap("Unauthorized") };
 
@@ -1043,7 +1062,6 @@ shared ({ caller = _owner }) actor class Token(
     //icrc1().register_token_transferred_listener<system>("my_namespace", transfer_listener);
   };
 
-
   // Deposit cycles into this canister.
   public shared func deposit_cycles() : async () {
     let amount = ExperimentalCycles.available();
@@ -1053,7 +1071,7 @@ shared ({ caller = _owner }) actor class Token(
 
   // Get current cycle balance of this canister
   public query func get_cycles_balance() : async Nat {
-    ExperimentalCycles.balance()
+    ExperimentalCycles.balance();
   };
 
   system func postupgrade() {
