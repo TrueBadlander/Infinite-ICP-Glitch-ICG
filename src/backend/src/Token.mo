@@ -143,42 +143,34 @@ shared ({ caller = _owner }) actor class Token(
 
   stable var icrc3_migration_state_new = icrc3_migration_state;
 
+  // === DEX Registry and Treasury/Pool-related State Variables ===
 
-    // === DEX Registry and Treasury/Pool-related State Variables ===
+  // Map of registered DEXs (Decentralized Exchanges). Principal keys map to Bool (true = registered).
+  // Use Map.set and Map.get to manage/lookup allowed pool/dex canisters for e.g. tax routing.
+  let Map = ICRC4.Map; // Import Map from ICRC4 instead of ICRC2
+  stable var dex_registry_map = Map.new<Principal, Bool>();
 
-    // Map of registered DEXs (Decentralized Exchanges). Principal keys map to Bool (true = registered).
-    // Use Map.set and Map.get to manage/lookup allowed pool/dex canisters for e.g. tax routing.
-    let Map = ICRC4.Map;  // Import Map from ICRC4 instead of ICRC2
-    stable var dex_registry_map = Map.new<Principal, Bool>();
+  // The "treasury" account - account where taxes are routed and can be distributed from (if taxation enabled).
+  // Set via admin_set_treasury and must not be null if using the tax system.
+  stable var treasury_account : ?ICRC1.Account = null;
 
-    // The "treasury" account - account where taxes are routed and can be distributed from (if taxation enabled).
-    // Set via admin_set_treasury and must not be null if using the tax system.
-    stable var treasury_account : ?ICRC1.Account = null;
+  // Optional indexer account (distinct from indexer canister principal).
+  // This is the account under which the indexer receives funds or is referenced for ledger purposes.
+  stable var indexer_account : ?ICRC1.Account = null;
 
-    // DEPRECATED: These are kept for upgrade compatibility but are completely unused.
-    // All canisters must be registered in DEX registry - these variables are ignored.
-    stable var indexer_canister : ?Principal = null;
-    stable var pool_canister : ?Principal = null;
-
-    // Optional indexer account (distinct from indexer canister principal).
-    // This is the account under which the indexer receives funds or is referenced for ledger purposes.
-    stable var indexer_account : ?ICRC1.Account = null;
-
-    // Bot blocking toggle - when false, all canisters can transfer (for pool creation)
-    stable var bot_blocking_enabled : Bool = true;
+  // Bot blocking toggle - when false, all canisters can transfer (for pool creation)
+  stable var bot_blocking_enabled : Bool = true;
 
 
+  let #v0_1_0(#data(icrc1_state_current)) = icrc1_migration_state;
 
+  private var _icrc1 : ?ICRC1.ICRC1 = null;
 
-    let #v0_1_0(#data(icrc1_state_current)) = icrc1_migration_state;
+  private func get_icrc1_state() : ICRC1.CurrentState {
+    return icrc1_state_current;
+  };
 
-    private var _icrc1 : ?ICRC1.ICRC1 = null;
-
-    private func get_icrc1_state() : ICRC1.CurrentState {
-      return icrc1_state_current;
-    };
-
-    private func get_icrc1_environment() : ICRC1.Environment {
+  private func get_icrc1_environment() : ICRC1.Environment {
     {
       get_time = null;
       get_fee = null;
@@ -186,27 +178,27 @@ shared ({ caller = _owner }) actor class Token(
     };
   };
 
-    func icrc1() : ICRC1.ICRC1 {
-    switch(_icrc1){
-      case(null){
+  func icrc1() : ICRC1.ICRC1 {
+    switch (_icrc1) {
+      case (null) {
         let initclass : ICRC1.ICRC1 = ICRC1.ICRC1(?icrc1_migration_state, Principal.fromActor(this), get_icrc1_environment());
         ignore initclass.register_supported_standards({
           name = "ICRC-3";
-          url = "https://github.com/dfinity/ICRC/ICRCs/icrc-3/"
+          url = "https://github.com/dfinity/ICRC/ICRCs/icrc-3/";
         });
         ignore initclass.register_supported_standards({
           name = "ICRC-10";
-          url = "https://github.com/dfinity/ICRC/ICRCs/icrc-10/"
+          url = "https://github.com/dfinity/ICRC/ICRCs/icrc-10/";
         });
         ignore initclass.register_supported_standards({
           name = "ICRC-106";
-          url = "https://github.com/dfinity/ICRC/blob/main/ICRCs/ICRC-106"
+          url = "https://github.com/dfinity/ICRC/blob/main/ICRCs/ICRC-106";
         });
 
         _icrc1 := ?initclass;
         initclass;
       };
-      case(?val) val;
+      case (?val) val;
     };
   };
 
@@ -222,26 +214,26 @@ shared ({ caller = _owner }) actor class Token(
     {
       icrc1 = icrc1();
       get_fee = null;
-     
+
     };
   };
 
   func icrc4() : ICRC4.ICRC4 {
-    switch(_icrc4){
-      case(null){
+    switch (_icrc4) {
+      case (null) {
         let initclass : ICRC4.ICRC4 = ICRC4.ICRC4(?icrc4_migration_state, Principal.fromActor(this), get_icrc4_environment());
         _icrc4 := ?initclass;
         ignore icrc1().register_supported_standards({
           name = "ICRC-4";
-          url = "https://github.com/dfinity/ICRC/blob/main/ICRCs/ICRC-4"
+          url = "https://github.com/dfinity/ICRC/blob/main/ICRCs/ICRC-4";
         });
         initclass;
       };
-      case(?val) val;
+      case (?val) val;
     };
   };
 
-  private func updated_certification(cert: Blob, lastIndex: Nat) : Bool{
+  private func updated_certification(cert : Blob, lastIndex : Nat) : Bool {
 
     // D.print("updating the certification " # debug_show(CertifiedData.getCertificate(), ct.treeHash()));
     ct.setCertifiedData();
@@ -257,13 +249,13 @@ shared ({ caller = _owner }) actor class Token(
   // ============================================================================
   // === CUSTOM TAX SYSTEM ===
   // ============================================================================
-  
+
   /// Calculates the 5% tax on a given amount.
   /// Used for DEX swap taxation - 5% of the gross swap amount.
   /// @param amount The amount to calculate tax on (in base units)
   /// @return The tax amount (5% of input)
   private func calculate_tax(amount : Nat) : Nat {
-    (amount * 5) / 100
+    (amount * 5) / 100;
   };
 
   /// Checks if a principal is registered in the DEX registry.
@@ -272,16 +264,16 @@ shared ({ caller = _owner }) actor class Token(
   /// @param principal The principal to check
   /// @return true if the principal is a registered DEX, false otherwise
   private func is_registered_dex(principal : Principal) : Bool {
-    switch(Map.get(dex_registry_map, Map.phash, principal)){
-      case(?true) true;
-      case(_) false;
-    }
+    switch (Map.get(dex_registry_map, Map.phash, principal)) {
+      case (?true) true;
+      case (_) false;
+    };
   };
 
   // ============================================================================
   // === HELPER FUNCTIONS FOR ACCOUNT COMPARISON ===
   // ============================================================================
-  
+
   /// Compares two optional subaccounts for equality.
   /// Used for account matching in tax exemption logic.
   /// @param a First subaccount (optional)
@@ -304,17 +296,6 @@ shared ({ caller = _owner }) actor class Token(
     a.owner == b.owner and subaccount_equal(a.subaccount, b.subaccount);
   };
 
-  /// Checks if an account matches the configured indexer account.
-  /// Used in tax exemption logic to identify indexer-related transfers.
-  /// @param account The account to check
-  /// @return true if the account matches the indexer account
-  private func is_indexer_account_match(account : ICRC1.Account) : Bool {
-    switch (indexer_account) {
-      case (?idx) accounts_equal(account, idx);
-      case (null) false;
-    };
-  };
-
   /// Detects if a principal is a canister (not a user identity).
   /// Canister principals always end with a 0x01 byte suffix according to ICP specs.
   /// Used to distinguish between user transfers and canister transfers.
@@ -323,25 +304,6 @@ shared ({ caller = _owner }) actor class Token(
   private func is_canister_principal(principal : Principal) : Bool {
     let bytes = Blob.toArray(Principal.toBlob(principal));
     bytes.size() > 0 and bytes[bytes.size() - 1] == 0x01;
-  };
-
-  /// Checks if a canister principal is allowed to perform operations.
-  /// Now uses the DEX registry as the single source of truth.
-  /// @param principal The principal to check
-  /// @return true if the canister is a registered DEX
-  private func is_allowed_canister(principal : Principal) : Bool {
-    is_registered_dex(principal);
-  };
-
-  /// Asserts that a principal is allowed to perform canister operations.
-  /// Blocks canister principals that are not registered DEXes.
-  /// Regular users (non-canisters) are always allowed.
-  /// @param principal The principal to validate
-  /// @throws Traps with error message if canister is not registered as DEX
-  private func assert_canister_allowed(principal : Principal) : () {
-    if (is_canister_principal(principal) and not is_registered_dex(principal)) {
-      D.trap("Canister transfers not permitted - must be a registered DEX");
-    };
   };
 
   /// Determines if tax should be skipped for a DEX transfer involving the indexer account.
@@ -384,22 +346,6 @@ shared ({ caller = _owner }) actor class Token(
       case (#err(#trappable(err))) D.trap(err);
       case (#err(#awaited(err))) D.trap(err);
     };
-  };
-
-  // ============================================================================
-  // === PUBLIC QUERY WRAPPERS (for testing/debugging) ===
-  // ============================================================================
-
-  public query func checK_IS_CANISTER(principal : Principal) : async Bool {
-    is_canister_principal(principal);
-  };
-
-  public query func check_is_allowed_canister(principal : Principal) : async Bool {
-    is_allowed_canister(principal);
-  };
-
-  public query func check_is_indexer_account_match(account : ICRC1.Account) : async Bool {
-    is_indexer_account_match(account);
   };
 
   private func get_icrc3_environment() : ICRC3.Environment{
