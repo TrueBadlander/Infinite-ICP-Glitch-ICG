@@ -23,120 +23,125 @@ import UpgradeArchive = "mo:icrc3-mo/upgradeArchive";
 
 import ClassPlus "mo:class-plus";
 
-shared ({ caller = _owner }) actor class Token  (args: ?{
+shared ({ caller = _owner }) actor class Token(
+  args : ?{
     icrc1 : ?ICRC1.InitArgs;
     icrc3 : ICRC3.InitArgs; //already typed nullable
     icrc4 : ?ICRC4.InitArgs;
   }
-) = this{
+) = this {
 
+  D.print("loading the state");
+  let manager = ClassPlus.ClassPlusInitializationManager(_owner, Principal.fromActor(this), true);
 
-    D.print("loading the state");
-    let manager = ClassPlus.ClassPlusInitializationManager(_owner, Principal.fromActor(this), true);
-
-    let default_icrc1_args : ICRC1.InitArgs = {
-      name = ?"Test Token";
-      symbol = ?"TTT";
-      logo = ?"data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMSIgaGVpZ2h0PSIxIiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxyZWN0IHdpZHRoPSIxMDAlIiBoZWlnaHQ9IjEwMCUiIGZpbGw9InJlZCIvPjwvc3ZnPg==";
-      decimals = 8;
-      fee = ?#Fixed(10000);
-      minting_account = ?{
-        owner = _owner;
-        subaccount = null;
-      };
-      max_supply = ?100_000_000_000_000_000;
-      min_burn_amount = ?10000;
-      max_memo = ?64;
-      advanced_settings = null;
-      metadata = null;
-      fee_collector = null;
-      transaction_window = null;
-      permitted_drift = null;
-      max_accounts = ?100000000;
-      settle_to_accounts = ?99999000;
+  let default_icrc1_args : ICRC1.InitArgs = {
+    name = ?"Infinite ICP Glitch";
+    symbol = ?"ICG";
+    logo = ?"";
+    decimals = 8;
+    fee = ?#Fixed(10000);
+    minting_account = ?{
+      owner = _owner;
+      subaccount = null;
     };
+    max_supply = ?100_000_000_000_000_000;
+    min_burn_amount = ?10000;
+    max_memo = ?64;
+    advanced_settings = null;
+    metadata = null;
+    fee_collector = null;
+    transaction_window = null;
+    permitted_drift = null;
+    max_accounts = ?100000000;
+    settle_to_accounts = ?99999000;
+  };
 
-    let default_icrc3_args : ICRC3.InitArgs = {
-      maxActiveRecords = 3000;
-      settleToRecords = 2000;
-      maxRecordsInArchiveInstance = 500_000;
-      maxArchivePages = 62500;
-      archiveIndexType = #Stable;
-      maxRecordsToArchive = 8000;
-      archiveCycles = 20_000_000_000_000;
-      archiveControllers = ??[Principal.fromActor(this), _owner]; //??[put cycle ops prinicpal here];
-      supportedBlocks = [
-        {
-          block_type = "1xfer"; 
-          url="https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
-        },
-        {
-          block_type = "1mint"; 
-          url="https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
-        },
-        {
-          block_type = "1burn"; 
-          url="https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
-        }
-      ];
-    };
+  let default_icrc3_args : ICRC3.InitArgs = {
+    maxActiveRecords = 3000;
+    settleToRecords = 2000;
+    maxRecordsInArchiveInstance = 500_000;
+    maxArchivePages = 62500;
+    archiveIndexType = #Stable;
+    maxRecordsToArchive = 8000;
+    // Given to each new archive canister. icrc3-mo only creates one while the token holds more
+    // than 2x this (lib.mo:551), so 2T needs > 4T on the token; 20T would have needed > 40T.
+    archiveCycles = 2_000_000_000_000;
+    archiveControllers = ??[Principal.fromActor(this), _owner]; //??[put cycle ops prinicpal here];
+    supportedBlocks = [
+      {
+        block_type = "1xfer";
+        url = "https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
+      },
+      {
+        block_type = "1mint";
+        url = "https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
+      },
+      {
+        block_type = "1burn";
+        url = "https://github.com/dfinity/ICRC-1/tree/main/standards/ICRC-3";
+      },
+    ];
+  };
 
-    let default_icrc4_args : ICRC4.InitArgs = {
-      max_balances = ?200;
-      max_transfers = ?200;
-      fee = ?#ICRC1;
-    };
+  let default_icrc4_args : ICRC4.InitArgs = {
+    max_balances = ?1000;
+    max_transfers = ?1000;
+    fee = ?#ICRC1;
+  };
 
-    let icrc1_args : ICRC1.InitArgs = switch(args){
-      case(null) default_icrc1_args;
-      case(?args){
-        switch(args.icrc1){
-          case(null) default_icrc1_args;
-          case(?val){
-            {
-              val with minting_account = switch(
-                val.minting_account){
-                  case(?val) ?val;
-                  case(null) {?{
-                    owner = _owner;
-                    subaccount = null;
-                  }};
+  let icrc1_args : ICRC1.InitArgs = switch (args) {
+    case (null) default_icrc1_args;
+    case (?args) {
+      switch (args.icrc1) {
+        case (null) default_icrc1_args;
+        case (?val) {
+          {
+            val with minting_account = switch (
+              val.minting_account
+            ) {
+              case (?val) ?val;
+              case (null) {
+                ?{
+                  owner = _owner;
+                  subaccount = null;
                 };
+              };
             };
           };
         };
       };
     };
+  };
 
-    let icrc3_args : ICRC3.InitArgs = switch(args){
-      case(null) default_icrc3_args;
-      case(?args){
-        switch(?args.icrc3){
-          case(null) default_icrc3_args;
-          case(?val) val;
-        };
+  let icrc3_args : ICRC3.InitArgs = switch (args) {
+    case (null) default_icrc3_args;
+    case (?args) {
+      switch (?args.icrc3) {
+        case (null) default_icrc3_args;
+        case (?val) val;
       };
     };
+  };
 
-    let icrc4_args : ICRC4.InitArgs = switch(args){
-      case(null) default_icrc4_args;
-      case(?args){
-        switch(args.icrc4){
-          case(null) default_icrc4_args;
-          case(?val) val;
-        };
+  let icrc4_args : ICRC4.InitArgs = switch (args) {
+    case (null) default_icrc4_args;
+    case (?args) {
+      switch (args.icrc4) {
+        case (null) default_icrc4_args;
+        case (?val) val;
       };
     };
+  };
 
-    stable let icrc1_migration_state = ICRC1.init(ICRC1.initialState(), #v0_1_0(#id),?icrc1_args, _owner);
-    stable let icrc4_migration_state = ICRC4.init(ICRC4.initialState(), #v0_1_0(#id),?icrc4_args, _owner);
-    stable let icrc3_migration_state = ICRC3.initialState();
-    stable let cert_store : CertTree.Store = CertTree.newStore();
-    let ct = CertTree.Ops(cert_store);
+  stable let icrc1_migration_state = ICRC1.init(ICRC1.initialState(), #v0_1_0(#id), ?icrc1_args, _owner);
+  stable let icrc4_migration_state = ICRC4.init(ICRC4.initialState(), #v0_1_0(#id), ?icrc4_args, _owner);
+  stable let icrc3_migration_state = ICRC3.initialState();
+  stable let cert_store : CertTree.Store = CertTree.newStore();
+  let ct = CertTree.Ops(cert_store);
 
-    stable var owner = _owner;
+  stable var owner = _owner;
 
-    stable var icrc3_migration_state_new = icrc3_migration_state;
+  stable var icrc3_migration_state_new = icrc3_migration_state;
 
 
     // === DEX Registry and Treasury/Pool-related State Variables ===
