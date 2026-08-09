@@ -16,8 +16,15 @@
 # rust
 target/
 
-# motoko
-.mops/
+# mops
+.mops/*
+mops.toml
+
+# logs files
+*.log
+
+# wallets
+*.pem
 
 # JavaScript dependencies and generated files
 node_modules/
@@ -26,4 +33,4 @@ dist/
 # environment variables
 .env
 .env*.local
-*.pem
+docs/youssef_docs/
