@@ -8,6 +8,7 @@ import HashMap "mo:base/HashMap";
 import Hash "mo:base/Hash";
 import Nat "mo:base/Nat";
 import Nat64 "mo:base/Nat64";
+import Option "mo:base/Option";
 import Nat8 "mo:base/Nat8";
 import Iter "mo:base/Iter";
 import D "mo:base/Debug";
@@ -221,6 +222,8 @@ shared persistent actor class Indexer () = this {
   stable var event_log : [Event] = [];
   stable var next_event_id : Nat = 0;
   stable var max_events : Nat = 10_000; // Keep last 10,000 events
+  // Upper bound on rows a single public query may return. limit = 0 means "the maximum".
+  transient let max_query_page_size : Nat = 1_000;
   
   // === Debug/Logging Configuration ===
   stable var debug_mode : Bool = false; // Enable verbose debug logging
@@ -3890,15 +3893,10 @@ shared persistent actor class Indexer () = this {
   };
   
   // Query all distribution snapshots (most recent first)
-  public query func get_distribution_history() : async [DistributionSnapshot] {
-    // Reverse to show most recent first
-    let reversed = Buffer.Buffer<DistributionSnapshot>(distribution_snapshots.size());
-    var i = distribution_snapshots.size();
-    while (i > 0) {
-      i -= 1;
-      reversed.add(distribution_snapshots[i]);
-    };
-    Buffer.toArray(reversed);
+  public query func get_distribution_history(offset : ?Nat, limit : ?Nat) : async [DistributionSnapshot] {
+    let n = distribution_snapshots.size();
+    if (no_paging(offset, limit, false)) return newest_first_page(distribution_snapshots, 0, n);
+    newest_first_page(distribution_snapshots, Option.get(offset, 0), page_count(limit, false, n));
   };
   
   // Get specific distribution snapshot by round
@@ -3907,17 +3905,13 @@ shared persistent actor class Indexer () = this {
   };
   
   // Get recent snapshots (last N)
-  public query func get_recent_snapshots(limit : Nat) : async [DistributionSnapshot] {
-    let count = if (distribution_snapshots.size() > limit) { limit } else { distribution_snapshots.size() };
-    let result = Buffer.Buffer<DistributionSnapshot>(count);
-    var i = distribution_snapshots.size();
-    var added = 0;
-    while (i > 0 and added < count) {
-      i -= 1;
-      result.add(distribution_snapshots[i]);
-      added += 1;
-    };
-    Buffer.toArray(result);
+  // limit  — max snapshots to return (0 = server default max)
+  // offset — skip this many from the newest (omit for first page)
+  public query func get_recent_snapshots(
+    limit  : Nat,   // max snapshots; 0 = server default
+    offset : ?Nat,  // snapshots to skip from newest (omit for page 1)
+  ) : async [DistributionSnapshot] {
+    newest_first_page(distribution_snapshots, Option.get(offset, 0), clamp_page_limit(limit));
   };
   
   // Get distribution timer information for countdown
@@ -3996,8 +3990,9 @@ shared persistent actor class Indexer () = this {
   };
   
   // Get team fee record history
-  public query func get_team_fee_records() : async [TeamFeeRecord] {
-    team_fee_records
+  public query func get_team_fee_records(offset : ?Nat, limit : ?Nat) : async [TeamFeeRecord] {
+    if (no_paging(offset, limit, false)) return team_fee_records;
+    in_order_page(team_fee_records, Option.get(offset, 0), page_count(limit, false, team_fee_records.size()));
   };
   
   // Get team fee record for specific round
@@ -4034,49 +4029,119 @@ shared persistent actor class Indexer () = this {
     }
   };
   
-  // Get recent team fee records
-  public query func get_recent_team_fee_records(limit : Nat) : async [TeamFeeRecord] {
-    let count = if (limit > team_fee_records.size()) {
-      team_fee_records.size()
-    } else {
-      limit
-    };
-    let result = Buffer.Buffer<TeamFeeRecord>(count);
-    var i = if (team_fee_records.size() > count) {
-      team_fee_records.size() - count
-    } else {
-      0
-    };
-    while (i < team_fee_records.size()) {
-      result.add(team_fee_records[i]);
-      i += 1;
-    };
-    Buffer.toArray(result);
+  // Get recent team fee records, newest first.
+  // limit  — max number of records to return (0 = server default max)
+  // offset — skip this many records from the newest end (for pagination; omit for first page)
+  public query func get_recent_team_fee_records(
+    limit  : Nat,     // max records to return; 0 = server default
+    offset : ?Nat,    // records to skip from the newest (omit for page 1)
+  ) : async [TeamFeeRecord] {
+    let n = team_fee_records.size();
+    let skip = Option.get(offset, 0);
+    if (skip >= n) return [];
+    let end = n - skip;
+    let count = Nat.min(clamp_page_limit(limit), end);
+    Array.subArray<TeamFeeRecord>(team_fee_records, end - count, count);
   };
   
   // === Event Log Query Functions ===
-  
-  // Event query functions now in LoggingHelpers module
-  public query func get_events() : async [Event] {
-    LoggingHelpers.get_events(event_log);
+
+  private func clamp_page_limit(limit : Nat) : Nat {
+    if (limit == 0 or limit > max_query_page_size) max_query_page_size else limit;
   };
-  
-  public query func get_recent_events(limit : Nat) : async [Event] {
-    LoggingHelpers.get_recent_events(event_log, limit);
+
+  // Optional paging shared by the list queries. With no options a method behaves as it always
+  // did. offset skips entries, limit sets the page size (0 or missing = max_query_page_size).
+  // get_events and get_events_by_type also take `all` (#Yes = everything from offset on). The
+  // options only cut a page out of the same list, in the same order, that the method returns
+  // without them. A reply is capped by the IC at about 2 MiB; `all` fails with an error past
+  // that, and paging still works.
+  private func no_paging(offset : ?Nat, limit : ?Nat, all : Bool) : Bool {
+    offset == null and limit == null and not all;
   };
-  
+
+  private func page_count(limit : ?Nat, all : Bool, available : Nat) : Nat {
+    if (all) available else clamp_page_limit(Option.get(limit, 0));
+  };
+
+  // Page read from the end of `items` (newest first): offset 0 is the last element.
+  private func newest_first_page<T>(items : [T], offset : Nat, count : Nat) : [T] {
+    let n = items.size();
+    if (offset >= n) return [];
+    let take = Nat.min(count, n - offset);
+    Array.tabulate<T>(take, func(j) { items[n - 1 - offset - j] });
+  };
+
+  // Page in stored order: offset 0 is the first element.
+  private func in_order_page<T>(items : [T], offset : Nat, count : Nat) : [T] {
+    let n = items.size();
+    if (offset >= n) return [];
+    Array.subArray<T>(items, offset, Nat.min(count, n - offset));
+  };
+
+  // Events come back most-recent-first, so capping keeps the newest matches.
+  private func cap_events(events : [Event]) : [Event] {
+    if (events.size() > max_query_page_size) Array.subArray(events, 0, max_query_page_size) else events;
+  };
+
+  // Most recent first. Without options: the newest max_query_page_size events.
+  public query func get_events(offset : ?Nat, limit : ?Nat, all : { #No; #Yes }) : async [Event] {
+    newest_first_page(event_log, Option.get(offset, 0), page_count(limit, all == #Yes, event_log.size()));
+  };
+
+  // Paginated, most-recent-first. offset 0 is the newest event. total is the log size.
+  // offset — 0-based position from the newest event
+  // limit  — page size (0 = server default max)
+  public query func get_events_page(
+    offset : Nat,  // position from newest (0 = start from the latest)
+    limit  : Nat,  // page size; 0 = server default
+  ) : async { events : [Event]; total : Nat } {
+    let n = event_log.size();
+    let pageLimit = clamp_page_limit(limit);
+    if (offset >= n) return { events = []; total = n };
+    let end = Nat.min(n, offset + pageLimit);
+    let out = Buffer.Buffer<Event>(end - offset);
+    var j : Nat = offset;
+    while (j < end) {
+      out.add(event_log[n - 1 - j]);
+      j += 1;
+    };
+    { events = Buffer.toArray(out); total = n };
+  };
+
+  // limit  — max events to return (0 = server default max)
+  // offset — skip this many from newest end (omit for first page)
+  public query func get_recent_events(
+    limit  : Nat,   // max events; 0 = server default
+    offset : ?Nat,  // events to skip from newest (omit for page 1)
+  ) : async [Event] {
+    newest_first_page(event_log, Option.get(offset, 0), clamp_page_limit(limit));
+  };
+
   public query func get_event(id : Nat) : async ?Event {
     LoggingHelpers.get_event(event_log, id);
   };
-  
-  public query func get_events_range(startTime : Int, endTime : Int) : async [Event] {
-    LoggingHelpers.get_events_range(event_log, startTime, endTime);
+
+  // Without options: the newest max_query_page_size matches (unchanged behavior).
+  // offset / limit page through all matches, most recent first.
+  public query func get_events_range(startTime : Int, endTime : Int, offset : ?Nat, limit : ?Nat) : async [Event] {
+    if (no_paging(offset, limit, false)) return cap_events(LoggingHelpers.get_events_range(event_log, startTime, endTime));
+    let inRange = func(e : Event) : Bool { e.timestamp >= startTime and e.timestamp <= endTime };
+    LoggingHelpers.page_matching(event_log, inRange, Option.get(offset, 0), page_count(limit, false, event_log.size())).events;
   };
-  
+
   public query func get_events_count() : async Nat {
     LoggingHelpers.get_events_count(event_log);
   };
-  
+
+  // offset / limit page through all matches; all = #Yes returns every match from offset on.
+  public query func get_events_by_type(filter : Types.EventTypeFilter, offset : ?Nat, limit : ?Nat, all : { #No; #Yes }) : async [Event] {
+    let everything = all == #Yes;
+    if (no_paging(offset, limit, everything)) return cap_events(LoggingHelpers.get_events_by_type(event_log, filter));
+    let ofType = func(e : Event) : Bool { LoggingHelpers.matches_type(e, filter) };
+    LoggingHelpers.page_matching(event_log, ofType, Option.get(offset, 0), page_count(limit, everything, event_log.size())).events;
+  };
+
   // Admin: Set debug mode
   public shared ({ caller }) func admin_set_debug_mode(enabled : Bool) : async () {
     assert_owner(caller);
@@ -4114,7 +4179,6 @@ shared persistent actor class Indexer () = this {
     assert_owner(caller);
     let count = event_log.size();
     event_log := [];
-    next_event_id := 0;
     log_event(#Info({ message = "Event log cleared" }), ?("Previous count: " # Nat.toText(count)), ?caller);
   };
 

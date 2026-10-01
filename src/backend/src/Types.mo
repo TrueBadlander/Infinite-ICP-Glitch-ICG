@@ -283,7 +283,23 @@ module Types {
     #Error : { message : Text };
     #Info : { message : Text };
   };
-  
+
+  // Used as a filter selector in get_events_by_type — renders as a dropdown on the ICP Dashboard
+  public type EventTypeFilter = {
+    #DistributionStarted;
+    #DistributionCompleted;
+    #DistributionFailed;
+    #BalanceSyncCompleted;
+    #BalanceSyncFailed;
+    #SwapExecuted;
+    #SwapFailed;
+    #TimerStarted;
+    #TimerStopped;
+    #ConfigChanged;
+    #Error;
+    #Info;
+  };
+
   public type Event = {
     id : Nat;
     timestamp : Int;
