@@ -677,12 +677,12 @@ shared ({ caller = _owner }) actor class Token(
   stable var upgradeComplete = false;
 
   public query ({caller}) func getUpgradeError() : async Text {
-    if(caller != _owner){ D.trap("Unauthorized")};
+    if(caller != owner){ D.trap("Unauthorized")};
     return upgradeError;
   };
 
   public shared ({ caller }) func upgradeArchive(bOverride : Bool) : async () {
-    if(caller != _owner){ D.trap("Unauthorized")};
+    if(caller != owner){ D.trap("Unauthorized")};
     if(bOverride == true or upgradeComplete == false){} else {
       D.trap("Upgrade already complete");
     };
@@ -699,7 +699,7 @@ shared ({ caller = _owner }) actor class Token(
   
 
   public shared({caller}) func update_archive_controllers() : async () {
-    if(_owner != caller){ D.trap("Unauthorized")};
+    if(caller != owner){ D.trap("Unauthorized")};
     
       for (archive in Map.keys(icrc3().get_state().archives)){
         switch(icrc3().get_state().constants.archiveProperties.archiveControllers){
@@ -717,14 +717,14 @@ shared ({ caller = _owner }) actor class Token(
                 var hasOwner = false;
                 for (ctrl in list.vals()) {
                   if (ctrl == Principal.fromActor(this)) { hasThis := true };
-                  if (ctrl == _owner) { hasOwner := true };
+                  if (ctrl == owner) { hasOwner := true };
                 };
                 if (not hasThis) { buffer.add(Principal.fromActor(this)) };
-                if (not hasOwner) { buffer.add(_owner) };
+                if (not hasOwner) { buffer.add(owner) };
                 ?Buffer.toArray(buffer);
               };
               case(null){
-                ?[Principal.fromActor(this), _owner];
+                ?[Principal.fromActor(this), owner];
               };
             };
             let ic : ICRC3.IC = actor("aaaaa-aa");
