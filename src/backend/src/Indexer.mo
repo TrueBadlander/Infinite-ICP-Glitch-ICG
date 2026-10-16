@@ -377,18 +377,23 @@ shared persistent actor class Indexer () = this {
     );
   };
 
-  public shared ({ caller }) func admin_set_token(p : Principal) : async () {
+  /// Set the token canister ID for cycle monitoring, balance syncing, and reward distribution
+  public shared ({ caller }) func admin_set_token_canister(canister_id : Principal) : async () {
     assert_owner(caller);
     let oldToken = token_canister;
-    token_canister := ?p;
+    token_canister := ?canister_id;
+    token_canister_id := ?canister_id;
     log_event(
       #ConfigChanged({
-        setting = "token_canister";
-        oldValue = switch (oldToken) { case (?t) Principal.toText(t); case (null) "null" };
-        newValue = Principal.toText(p);
+        setting = "token_canister_id";
+        oldValue = switch (oldToken) {
+          case (?id) Principal.toText(id);
+          case (null) "null";
+        };
+        newValue = Principal.toText(canister_id);
       }),
       null,
-      ?caller
+      ?caller,
     );
   };
   // === Reward Distribution Configuration ===
@@ -550,22 +555,6 @@ shared persistent actor class Indexer () = this {
         setting = "token_auto_topup_enabled";
         oldValue = if (oldValue) "true" else "false";
         newValue = if (enabled) "true" else "false";
-      }),
-      null,
-      ?caller
-    );
-  };
-
-  /// Set the token canister ID for cycle monitoring
-  public shared ({ caller }) func admin_set_token_canister_id(canister_id : Principal) : async () {
-    assert_owner(caller);
-    let oldId = token_canister_id;
-    token_canister_id := ?canister_id;
-    log_event(
-      #ConfigChanged({
-        setting = "token_canister_id";
-        oldValue = switch (oldId) { case (?id) Principal.toText(id); case (null) "null" };
-        newValue = Principal.toText(canister_id);
       }),
       null,
       ?caller
