@@ -142,6 +142,203 @@ shared ({ caller = _owner }) actor class Token(
 
   stable var owner = _owner;
 
+  // === Ingress Pre-Check (inspect_message) ===
+  //
+  // Runs on the receiving replica BEFORE consensus for every ingress update
+  // call. Returning false drops the message at zero cycle cost to this
+  // canister, so strangers cannot burn cycles by hammering admin methods.
+  //
+  // DOS PROTECTION: Query methods MUST NEVER be submitted as update ingress calls.
+  // If a client tries to use --update flag on a query method, we reject it here
+  // to prevent expensive replication and DOS attacks. Query methods are read-only
+  // and should always use the query ingress path (free, not replicated).
+  //
+  // Rules:
+  // - Query methods: REJECTED if submitted as update ingress calls (DOS protection)
+  // - icrc1_transfer, burn, deposit_cycles: anyone (icrc1_transfer enforces launch rules and tax itself)
+  // - All other updates: owner only
+  //
+  // This only filters ingress. Canister-to-canister calls bypass inspect, so the
+  // in-body owner checks stay. The `msg` variant must name every public method;
+  // adding or renaming one without updating it is a compile error by design.
+
+  private func is_query_method(
+    method : {
+      #icrc1_name : () -> ();
+      #icrc1_symbol : () -> ();
+      #icrc1_decimals : () -> ();
+      #icrc1_fee : () -> ();
+      #icrc1_metadata : () -> ();
+      #icrc1_total_supply : () -> ();
+      #icrc1_minting_account : () -> ();
+      #icrc1_balance_of : () -> ICRC1.Account;
+      #icrc1_supported_standards : () -> ();
+      #icrc10_supported_standards : () -> ();
+      #icrc1_transfer : () -> ICRC1.TransferArgs;
+      #icrc3_get_blocks : () -> ICRC3.GetBlocksArgs;
+      #icrc3_get_archives : () -> ICRC3.GetArchivesArgs;
+      #icrc3_get_tip_certificate : () -> ();
+      #icrc3_supported_block_types : () -> ();
+      #get_transactions : () -> { start : Nat; length : Nat };
+      #get_tip : () -> ();
+      #icrc4_transfer_batch : () -> ICRC4.TransferBatchArgs;
+      #icrc4_balance_of_batch : () -> ICRC4.BalanceQueryArgs;
+      #icrc4_maximum_update_batch_size : () -> ();
+      #icrc4_maximum_query_batch_size : () -> ();
+      #icrc106_get_index_principal : () -> ();
+      #mint : () -> ICRC1.Mint;
+      #burn : () -> ICRC1.BurnArgs;
+      #deposit_cycles : () -> ();
+      #get_cycles_balance : () -> ();
+      #calculate_net_amount_after_tax : () -> Nat;
+      #get_bot_blocking_status : () -> ();
+      #get_launch_timestamp : () -> ();
+      #get_treasury_account : () -> ();
+      #get_indexer_account : () -> ();
+      #is_registered_dex_public : () -> Principal;
+      #admin_add_dex : () -> Principal;
+      #admin_set_bot_blocking : () -> Bool;
+      #admin_set_launch_timer : () -> Int;
+      #admin_init : () -> ();
+      #admin_remove_dex : () -> Principal;
+      #admin_set_indexer_account : () -> ICRC1.Account;
+      #admin_remove_indexer_account : () -> ();
+      #admin_set_treasury : () -> ICRC1.Account;
+      #admin_remove_treasury : () -> ();
+      #admin_update_icrc1 : () -> [ICRC1.UpdateLedgerInfoRequest];
+      #admin_update_icrc4 : () -> [ICRC4.UpdateLedgerInfoRequest];
+      #admin_update_owner : () -> Principal;
+      #get_registered_dexes : () -> ();
+      #get_tax_config : () -> ();
+      #getUpgradeError : () -> ();
+      #set_icrc106_index_principal : () -> ?Principal;
+      #update_archive_controllers : () -> ();
+      #upgradeArchive : () -> Bool;
+    }
+  ) : Bool {
+    switch (method) {
+      // Query methods (read-only)
+      case (#icrc1_name _) true;
+      case (#icrc1_symbol _) true;
+      case (#icrc1_decimals _) true;
+      case (#icrc1_fee _) true;
+      case (#icrc1_metadata _) true;
+      case (#icrc1_total_supply _) true;
+      case (#icrc1_minting_account _) true;
+      case (#icrc1_balance_of _) true;
+      case (#icrc1_supported_standards _) true;
+      case (#icrc10_supported_standards _) true;
+      case (#icrc3_get_blocks _) true;
+      case (#icrc3_get_archives _) true;
+      case (#icrc3_get_tip_certificate _) true;
+      case (#icrc3_supported_block_types _) true;
+      case (#get_transactions _) true;
+      case (#get_tip _) true;
+      case (#icrc4_balance_of_batch _) true;
+      case (#icrc4_maximum_update_batch_size _) true;
+      case (#icrc4_maximum_query_batch_size _) true;
+      case (#icrc106_get_index_principal _) true;
+      case (#get_cycles_balance _) true;
+      case (#calculate_net_amount_after_tax _) true;
+      case (#get_bot_blocking_status _) true;
+      case (#get_launch_timestamp _) true;
+      case (#get_treasury_account _) true;
+      case (#get_indexer_account _) true;
+      case (#is_registered_dex_public _) true;
+      case (#get_registered_dexes _) true;
+      case (#get_tax_config _) true;
+      case (#getUpgradeError _) true;
+      // Update/write methods (not queries)
+      case _ false;
+    };
+  };
+
+  system func inspect({
+    caller : Principal;
+    msg : {
+      // ---- open to everyone ----
+      #icrc1_name : () -> ();
+      #icrc1_symbol : () -> ();
+      #icrc1_decimals : () -> ();
+      #icrc1_fee : () -> ();
+      #icrc1_metadata : () -> ();
+      #icrc1_total_supply : () -> ();
+      #icrc1_minting_account : () -> ();
+      #icrc1_balance_of : () -> ICRC1.Account;
+      #icrc1_supported_standards : () -> ();
+      #icrc10_supported_standards : () -> ();
+      #icrc1_transfer : () -> ICRC1.TransferArgs;
+      #icrc3_get_blocks : () -> ICRC3.GetBlocksArgs;
+      #icrc3_get_archives : () -> ICRC3.GetArchivesArgs;
+      #icrc3_get_tip_certificate : () -> ();
+      #icrc3_supported_block_types : () -> ();
+      #get_transactions : () -> { start : Nat; length : Nat };
+      #get_tip : () -> ();
+      #icrc4_transfer_batch : () -> ICRC4.TransferBatchArgs;
+      #icrc4_balance_of_batch : () -> ICRC4.BalanceQueryArgs;
+      #icrc4_maximum_update_batch_size : () -> ();
+      #icrc4_maximum_query_batch_size : () -> ();
+      #icrc106_get_index_principal : () -> ();
+      #mint : () -> ICRC1.Mint;
+      #burn : () -> ICRC1.BurnArgs;
+      #deposit_cycles : () -> ();
+      #get_cycles_balance : () -> ();
+      #calculate_net_amount_after_tax : () -> Nat;
+      #get_bot_blocking_status : () -> ();
+      #get_launch_timestamp : () -> ();
+      #get_treasury_account : () -> ();
+      #get_indexer_account : () -> ();
+      #is_registered_dex_public : () -> Principal;
+
+      // ---- owner ----
+      #admin_add_dex : () -> Principal;
+      #admin_set_bot_blocking : () -> Bool;
+      #admin_set_launch_timer : () -> Int;
+
+      // ---- owner only ----
+      #admin_init : () -> ();
+      #admin_remove_dex : () -> Principal;
+      #admin_set_indexer_account : () -> ICRC1.Account;
+      #admin_remove_indexer_account : () -> ();
+      #admin_set_treasury : () -> ICRC1.Account;
+      #admin_remove_treasury : () -> ();
+      #admin_update_icrc1 : () -> [ICRC1.UpdateLedgerInfoRequest];
+      #admin_update_icrc4 : () -> [ICRC4.UpdateLedgerInfoRequest];
+      #admin_update_owner : () -> Principal;
+      #get_registered_dexes : () -> ();
+      #get_tax_config : () -> ();
+      #getUpgradeError : () -> ();
+      #set_icrc106_index_principal : () -> ?Principal;
+      #update_archive_controllers : () -> ();
+      #upgradeArchive : () -> Bool;
+    };
+  }) : Bool {
+    // ICRC standard reads must also work as update calls: wallets (Oisy, NNS dapp)
+    // and DEXes validate a ledger with certified update calls, like any ICRC ledger.
+    switch (msg) {
+      case (
+        #icrc1_name _ or #icrc1_symbol _ or #icrc1_decimals _ or #icrc1_fee _ or #icrc1_metadata _ or #icrc1_total_supply _ or #icrc1_minting_account _ or #icrc1_balance_of _ or #icrc1_supported_standards _ or #icrc10_supported_standards _ or #icrc3_get_blocks _ or #icrc3_get_archives _ or #icrc3_get_tip_certificate _ or #icrc3_supported_block_types _ or #icrc4_balance_of_batch _ or #icrc4_maximum_update_batch_size _ or #icrc4_maximum_query_batch_size _ or #icrc106_get_index_principal _
+      ) { return true };
+      case _ {};
+    };
+
+    if (is_query_method(msg)) {
+      // REJECT: custom query method submitted as update ingress call (DOS protection)
+      // These should ONLY use the free query ingress path, never replication
+      false;
+    } else {
+      // Update method: apply auth rules
+      switch (msg) {
+        // Public ledger methods: anyone (icrc1_transfer still enforces launch rules and tax)
+        case (#icrc1_transfer _) { true };
+        case (#burn _) { true };
+        case (#deposit_cycles _) { true };
+        // Everything else: owner only
+        case _ { caller == owner };
+      };
+    };
+  };
+
   stable var icrc3_migration_state_new = icrc3_migration_state;
 
   // === DEX Registry and Treasury/Pool-related State Variables ===
