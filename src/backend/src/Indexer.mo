@@ -327,11 +327,12 @@ shared persistent actor class Indexer () = this {
   };
 
   // Fetches latest missing transactions (with fallback), then returns all valid accounts and balances
-  public shared func fetch_and_analyze() : async {
+  public shared ({caller}) func fetch_and_analyze() : async {
     firstIndex : Nat;
     logLength : Nat;
     accounts : [{ account : Account; balance : Nat }];
   } {
+    assert_owner(caller);
     // 1. Safe Force Sync: Try to get latest data, but don't crash if network is down
     try {
       ignore await step(max_per_tick);
@@ -798,7 +799,9 @@ shared persistent actor class Indexer () = this {
   };
 
   public shared ({ caller }) func admin_set_pool_canister(pool : Principal) : async () {
-    assert_owner(caller);
+    if (caller != owner and not Principal.isController(caller)) {
+      D.trap("Unauthorized");
+    };
     let oldPool = pool_canister_id;
     pool_canister_id := ?pool;
     dex_canister_id := ?pool;  // Keep for backward compatibility (DEPRECATED)
@@ -2597,7 +2600,7 @@ shared persistent actor class Indexer () = this {
     direction : SwapDirection,
     amount : Nat
   ) : async ManualSwapResult {
-
+    assert_owner(caller);
 
     let directionName = switch (direction) {
       case (#ICGToICP) "ICG → ICP";
@@ -3136,55 +3139,20 @@ shared persistent actor class Indexer () = this {
     }
   };
 
-  // Public test/utility function: get ICPSwap quote
-  // Note: This is a convenience function for testing. Use get_swap_quote() internally.
-  // Changed from 'shared query' to 'shared' because we need to await the quote call
-  public shared func get_swap_quote_test(amount : Nat, zero : ?Bool) : async Nat {
-    // Ensure pool is configured
-    let pool = switch (pool_canister_id) {
-      case (?p) p;
-      case (null) {
-        switch (dex_canister_id) { case (?d) d; case (null) return 0 };
-      };
-    };
-
-    // Decide direction: use provided or default
-    let direction = switch (zero) { case (?z) z; case (null) swap_zero_for_one };
-
-    // Call ICPSwap quote (query)
-    let poolSvc : SwapPool = actor (Principal.toText(pool));
-    let amountText = Nat.toText(amount);
-    let res = await poolSvc.quote({ amountIn = amountText; zeroForOne = direction; amountOutMinimum = "0" } : SwapArgs);
-    switch (res) { case (#ok(out)) out; case (#err(_)) 0 };
-  };
-
-  // Get ICP balance of indexer canister
-  public shared func get_icp_balance() : async Nat {
-    switch (icp_canister_id) {
-      case (?icp) {
-        let icpLedger : ICPLedger = actor (Principal.toText(icp));
-        let indexerAccount : Account = {
-          owner = Principal.fromActor(this);
-          subaccount = null;
-        };
-        await icpLedger.icrc1_balance_of(indexerAccount);
-      };
-      case (null) { 0 };
-    };
-  };
-
   // Query helpers now in QueryHelpers module
-  public shared query func get_nonzero_accounts_page(offset : Nat, limit : Nat) : async [{ account : Account; balance : Nat }] {
+  public shared query ({ caller })func get_nonzero_accounts_page(offset : Nat, limit : Nat) : async [{ account : Account; balance : Nat }] {
+    assert_owner(caller);
     QueryHelpers.get_accounts_page(balances, offset, limit);
   };
 
   // Get paginated preview of accounts with ICG balances and calculated ICP rewards
-  public shared func get_rewards_preview(offset : Nat, limit : Nat) : async {
+  public shared ({caller}) func get_rewards_preview(offset : Nat, limit : Nat) : async {
     availableICP : Nat;
     totalUserBalances : Nat;
     accounts : [{ account : Account; balance : Nat; reward : Nat }];
     totalAccounts : Nat;
   } {
+    assert_owner(caller);
     let icpCanister = switch (icp_canister_id) {
       case (?icp) icp;
       case (null) {
@@ -4283,7 +4251,7 @@ shared persistent actor class Indexer () = this {
   /// @param icpPriceUSD - Current ICP price in USD (e8s, 8 decimals)
   /// @param userBalanceICG - User's ICG token holdings (e8s, 8 decimals)
   /// @return Estimated reward calculation details
-  public shared func calculate_estimated_rewards(
+  public shared query func calculate_estimated_rewards(
     volumeUSD : Nat,
     icpPriceUSD : Nat,
     userBalanceICG : Nat
