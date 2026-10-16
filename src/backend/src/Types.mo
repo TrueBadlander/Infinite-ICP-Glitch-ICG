@@ -364,8 +364,6 @@ module Types {
     public let CMC_NOT_CONFIGURED = "CMC canister not configured";
     public let TARGET_CANISTER_NOT_SET = "Target canister for top-up not set";
     public let INSUFFICIENT_ICP_FOR_CYCLES = "Insufficient ICP for cycle conversion";
-    public let PRINCIPAL_ALREADY_BLACKLISTED = "Principal already blacklisted";
-    public let PRINCIPAL_NOT_BLACKLISTED  = "Principal is not in the blacklist";
   };
 };
 

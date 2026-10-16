@@ -19,7 +19,6 @@ import Result "mo:base/Result";
 import Int "mo:base/Int";
 import ExperimentalCycles "mo:base/ExperimentalCycles";
 import Array "mo:base/Array";
-import Trie "mo:base/Trie";
 import Debug "mo:base/Debug";
 import Types "Types";
 import AccountUtils "utils/AccountUtils";
@@ -158,7 +157,6 @@ shared persistent actor class Indexer () = this {
   stable var min_reward_threshold : Nat = 10_000; // Minimum reward amount (dust threshold)
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_round : Nat = 0; // Track distribution rounds
-  stable var reward_blacklist : Trie.Trie<Principal, Bool> = Trie.empty(); // Principals to exclude from reward distribution (Bot Wallets)
   stable var sync_fail_streak : Nat = 0; // Track consecutive balance sync failures for auto-pause safety mechanism
   // === Team Fee Configuration ===
   stable var team_fee_account : ?Account = null; // Team's ICP receiving address for fees
@@ -350,7 +348,7 @@ shared persistent actor class Indexer () = this {
     
     // 3. Filter and format the data directly from our perfectly synced memory
     for ((account, balance) in balances.entries()) {
-      // should_track_account hides blacklisted bots and the indexer itself
+      // should_track_account hides canisters and the indexer itself
       if (should_track_account(account) and balance > 0) {
         out.add({ account = account; balance = balance });
       };
@@ -393,92 +391,6 @@ shared persistent actor class Indexer () = this {
       ?caller
     );
   };
-
-  public shared ({caller}) func admin_blacklist_add(principals: [Principal]): async() {
-    assert_owner(caller);
-
-    var addedAddresses = "";
-    var skippedAddresses = ""; 
-
-    for (p in principals.vals()) {
-      if (is_blacklisted([p])) {
-        if (skippedAddresses != "") { skippedAddresses #= ", "; };
-        skippedAddresses #= Principal.toText(p);
-      } else {
-        if (addedAddresses != "") { addedAddresses #= ", "; };
-        addedAddresses #= Principal.toText(p);
-
-        reward_blacklist := Trie.put<Principal, Bool>(
-          reward_blacklist, 
-          { key = p; hash = Principal.hash(p) }, 
-          Principal.equal, 
-          true
-        ).0;
-      };
-    };
-
-    if (addedAddresses != "") {
-      log_event(
-        #ConfigChanged({
-          setting = "reward_blacklist";
-          oldValue = "updated";
-          newValue = addedAddresses; 
-        }),
-        null,
-        ?caller
-      );
-    };
-    if (skippedAddresses != "") {
-      log_event(
-        #Info({ message = Types.Errors.PRINCIPAL_ALREADY_BLACKLISTED }),
-        ?skippedAddresses, 
-        ?caller
-      );
-    };
-  };
-
-  public shared ({caller}) func admin_blacklist_remove(principals: [Principal]): async() {
-    assert_owner(caller);
-
-    var removedAddresses = "";
-    var skippedAddresses = ""; 
-
-    for (p in principals.vals()) {
-      if (not is_blacklisted([p])) {
-        if (skippedAddresses != "") { skippedAddresses #= ", "; };
-        skippedAddresses #= Principal.toText(p);
-      } else {
-        if (removedAddresses != "") { removedAddresses #= ", "; };
-        removedAddresses #= Principal.toText(p);
-
-        reward_blacklist := Trie.remove<Principal, Bool>(
-          reward_blacklist, 
-          { key = p; hash = Principal.hash(p) }, 
-          Principal.equal
-        ).0;
-      };
-    };
-    if(removedAddresses!="") {
-      log_event(
-        #ConfigChanged({
-          setting = "reward_blacklist_removal";
-          oldValue = "Prior Blacklist State"; 
-          newValue = removedAddresses; 
-        }),
-        null,
-        ?caller
-      );
-    };
-    if (skippedAddresses != "") {
-      log_event(
-        #Info({ message = Types.Errors.PRINCIPAL_NOT_BLACKLISTED}),
-        ?skippedAddresses, 
-        ?caller
-      );
-    };
-  };
-
-
   // === Reward Distribution Configuration ===
   public shared ({ caller }) func admin_set_distribution_batch_size(size : Nat) : async () {
     assert_owner(caller);
@@ -494,18 +406,6 @@ shared persistent actor class Indexer () = this {
       null,
       ?caller
     );
-  };
-
-  // === Reward Blacklist Helpers ===
-  // Checks if any principal from the input array exists in the blacklist Trie  
-  private func is_blacklisted(principals: [Principal]) : Bool {
-    for (p in principals.vals()) {
-      let key = { key = p; hash = Principal.hash(p) };
-      if (Trie.find<Principal, Bool>(reward_blacklist, key, Principal.equal) != null) {
-        return true; 
-      };
-    };
-    false;
   };
 
 
@@ -589,27 +489,6 @@ shared persistent actor class Indexer () = this {
           case (null) "null" 
         };
         newValue = "null";
-      }),
-      null,
-      ?caller
-    );
-  };
-
-  /// Set team fee percentage in basis points
-  /// Examples: 50 = 0.5%, 100 = 1%, 200 = 2%
-  /// Set to 0 to disable fees while keeping account configured
-  public shared ({ caller }) func admin_set_team_fee_percentage(basisPoints : Nat) : async () {
-    assert_owner(caller);
-    if (basisPoints > 1000) { 
-      D.trap("Team fee percentage too high (max 10% = 1000 basis points)"); 
-    };
-    let oldPercentage = team_fee_percentage;
-    team_fee_percentage := basisPoints;
-    log_event(
-      #ConfigChanged({
-        setting = "team_fee_percentage";
-        oldValue = Nat.toText(oldPercentage);
-        newValue = Nat.toText(basisPoints);
       }),
       null,
       ?caller
@@ -759,24 +638,6 @@ shared persistent actor class Indexer () = this {
         setting = "swap_config";
         oldValue = "updated";
         newValue = "pool: " # Principal.toText(dex_canister);
-      }),
-      null,
-      ?caller
-    );
-  };
-
-  public shared ({ caller }) func admin_set_swap_burn_rate_percent(ratePercent : Nat) : async () {
-    assert_owner(caller);
-    if (ratePercent >= 100) {
-      D.trap("Swap burn rate must be less than 100%");
-    };
-    let oldRate = swap_burn_rate_percent;
-    swap_burn_rate_percent := ratePercent;
-    log_event(
-      #ConfigChanged({
-        setting = "swap_burn_rate_percent";
-        oldValue = Nat.toText(oldRate);
-        newValue = Nat.toText(ratePercent);
       }),
       null,
       ?caller
@@ -1209,24 +1070,6 @@ shared persistent actor class Indexer () = this {
         setting = "target_canister_for_topup";
         oldValue = switch (oldValue) { case (?p) Principal.toText(p); case (null) "null" };
         newValue = Principal.toText(canister);
-      }),
-      null,
-      ?caller
-    );
-  };
-
-  public shared ({ caller }) func admin_set_reduced_burn_rate_percent(ratePercent : Nat) : async () {
-    assert_owner(caller);
-    if (ratePercent >= swap_burn_rate_percent) {
-      D.trap("Reduced burn rate must be less than normal burn rate (" # Nat.toText(swap_burn_rate_percent) # "%)");
-    };
-    let oldValue = reduced_burn_rate_percent;
-    reduced_burn_rate_percent := ratePercent;
-    log_event(
-      #ConfigChanged({
-        setting = "reduced_burn_rate_percent";
-        oldValue = Nat.toText(oldValue);
-        newValue = Nat.toText(ratePercent);
       }),
       null,
       ?caller
@@ -3319,10 +3162,6 @@ shared persistent actor class Indexer () = this {
       case (null) {};
     };
 
-    if (is_blacklisted([account.owner])){
-      return false;
-    };
-    
     // Allow user principals (29 bytes)
     true;
   };
@@ -3331,7 +3170,7 @@ shared persistent actor class Indexer () = this {
     let toRemove = Buffer.Buffer<Account>(8);
     for ((account, balance) in balances.entries()) {
       if (not should_track_account(account)) {
-        // Always remove untracked accounts (canisters, blacklisted, self)
+        // Always remove untracked accounts (canisters, self)
         toRemove.add(account);
       } else if (balance == 0) {
         // [FIX]: Only purge zero-balance user accounts if they have NO pending rewards.
