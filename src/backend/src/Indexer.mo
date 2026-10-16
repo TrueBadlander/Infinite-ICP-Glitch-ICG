@@ -283,6 +283,205 @@ shared persistent actor class Indexer () = this {
     if (caller != owner and not Principal.isController(caller)) { D.trap(Types.Errors.UNAUTHORIZED); };
   };
 
+  // === Ingress Pre-Check (inspect_message) ===
+  //
+  // Runs on the receiving replica BEFORE consensus for every ingress update call.
+  // A `false` here drops the message at zero cycle cost to this canister, so
+  // unauthorized callers cannot burn cycles by hammering admin-only methods.
+  //
+  // DOS PROTECTION: Query methods MUST NEVER be submitted as update ingress calls.
+  // If a client tries to use --update flag on a query method, we reject it here
+  // to prevent expensive replication and DOS attacks. Query methods are read-only
+  // and should always use the query ingress path (free, not replicated).
+  //
+  // Rules:
+  // - Query methods: REJECTED if submitted as update ingress calls (DOS protection)
+  // - Every update method: requires owner or controller. Anonymous is never either.
+  //
+  // Notes:
+  // - This only filters ingress. Canister-to-canister calls bypass inspect, so
+  //   every admin method MUST still call assert_owner(caller) internally.
+  // - The `msg` variant must name every public method. Adding or renaming one
+  //   without updating this list is a compile error, which is intentional.
+
+  private func is_query_method(method : {
+    #status : () -> ();
+    #cycle_status : () -> ();
+    #get_nonzero_accounts_page : () -> (Nat, Nat);
+    #get_distribution_history : () -> (?Nat, ?Nat);
+    #get_distribution_snapshot : () -> Nat;
+    #get_recent_snapshots : () -> (Nat, ?Nat);
+    #get_distribution_timer_info : () -> ();
+    #get_team_fee_config : () -> ();
+    #get_team_fee_records : () -> (?Nat, ?Nat);
+    #get_team_fee_record : () -> Nat;
+    #get_team_fee_stats : () -> ();
+    #get_token_cycle_status : () -> ();
+    #get_recent_team_fee_records : () -> (Nat, ?Nat);
+    #get_events : () -> (?Nat, ?Nat, { #No; #Yes });
+    #get_recent_events : () -> (Nat, ?Nat);
+    #get_event : () -> Nat;
+    #get_events_range : () -> (Int, Int, ?Nat, ?Nat);
+    #get_events_count : () -> ();
+    #get_events_by_type : () -> (Types.EventTypeFilter, ?Nat, ?Nat, { #No; #Yes });
+    #get_events_page : () -> (Nat, Nat);
+    #calculate_estimated_rewards : () -> (Nat, Nat, Nat);
+    #fetch_and_analyze : () -> ();
+    #admin_set_owner : () -> Principal;
+    #admin_set_token_canister : () -> Principal;
+    #admin_set_parallel_transfer_limit : () -> Nat;
+    #admin_set_min_reward_threshold : () -> Nat;
+    #admin_set_team_fee_account : () -> Account;
+    #admin_remove_team_fee_account : () -> ();
+    #admin_start_token_cycle_timer : () -> ();
+    #admin_stop_token_cycle_timer : () -> ();
+    #admin_set_token_auto_topup : () -> Bool;
+    #admin_set_token_min_cycles : () -> Nat;
+    #admin_set_token_topup_amount : () -> Nat;
+    #admin_set_icp_canister : () -> Principal;
+    #admin_configure_swap : () -> (Principal, Principal, Nat, Nat);
+    #admin_set_swap_zero_for_one : () -> Bool;
+    #admin_set_pool_canister : () -> Principal;
+    #admin_migrate_dex_to_pool : () -> ();
+    #admin_set_token_fees : () -> (Nat, Nat);
+    #admin_start_balance_sync_timer : () -> ();
+    #admin_stop_balance_sync_timer : () -> ();
+    #admin_set_balance_sync_interval : () -> Nat;
+    #admin_reset_sync_index : () -> ();
+    #admin_set_sync_index : () -> Nat;
+    #admin_start_distribution_timer : () -> ();
+    #admin_stop_distribution_timer : () -> ();
+    #admin_set_distribution_interval : () -> Nat;
+    #admin_start_swap_timer : () -> ();
+    #admin_stop_swap_timer : () -> ();
+    #admin_set_auto_topup_enabled : () -> Bool;
+    #admin_set_min_cycles_threshold : () -> Nat;
+    #admin_set_topup_amount_cycles : () -> Nat;
+    #admin_set_min_icp_reserve : () -> Nat;
+    #admin_set_target_canister_for_topup : () -> Principal;
+    #get_can_cycles : () -> Principal;
+    #admin_retry_pending_topup : () -> ();
+    #check_and_topup_cycles : () -> ();
+    #admin_retry_rollback : () -> ();
+    #admin_tick : () -> ();
+    #swap : () -> (SwapDirection, Nat);
+    #get_rewards_preview : () -> (Nat, Nat);
+    #distribute_rewards : () -> ();
+    #admin_flush_pending_team_fee : () -> ();
+    #admin_set_debug_mode : () -> Bool;
+    #admin_set_max_events : () -> Nat;
+    #admin_clear_events : () -> ();
+  }) : Bool {
+    switch (method) {
+      case (#status _) true;
+      case (#cycle_status _) true;
+      case (#get_nonzero_accounts_page _) true;
+      case (#get_distribution_history _) true;
+      case (#get_distribution_snapshot _) true;
+      case (#get_recent_snapshots _) true;
+      case (#get_distribution_timer_info _) true;
+      case (#get_team_fee_config _) true;
+      case (#get_team_fee_records _) true;
+      case (#get_team_fee_record _) true;
+      case (#get_team_fee_stats _) true;
+      case (#get_token_cycle_status _) true;
+      case (#get_recent_team_fee_records _) true;
+      case (#get_events _) true;
+      case (#get_recent_events _) true;
+      case (#get_event _) true;
+      case (#get_events_range _) true;
+      case (#get_events_count _) true;
+      case (#get_events_by_type _) true;
+      case (#get_events_page _) true;
+      case (#calculate_estimated_rewards _) true;
+      case _ false;
+    };
+  };
+
+  system func inspect({
+    caller : Principal;
+    msg : {
+      // ---- query methods (public reads) ----
+      #status : () -> ();
+      #cycle_status : () -> ();
+      #get_nonzero_accounts_page : () -> (Nat, Nat);
+      #get_distribution_history : () -> (?Nat, ?Nat);
+      #get_distribution_snapshot : () -> Nat;
+      #get_recent_snapshots : () -> (Nat, ?Nat);
+      #get_distribution_timer_info : () -> ();
+      #get_team_fee_config : () -> ();
+      #get_team_fee_records : () -> (?Nat, ?Nat);
+      #get_team_fee_record : () -> Nat;
+      #get_team_fee_stats : () -> ();
+      #get_token_cycle_status : () -> ();
+      #get_recent_team_fee_records : () -> (Nat, ?Nat);
+      #get_events : () -> (?Nat, ?Nat, { #No; #Yes });
+      #get_recent_events : () -> (Nat, ?Nat);
+      #get_event : () -> Nat;
+      #get_events_range : () -> (Int, Int, ?Nat, ?Nat);
+      #get_events_count : () -> ();
+      #get_events_by_type : () -> (Types.EventTypeFilter, ?Nat, ?Nat, { #No; #Yes });
+      #get_events_page : () -> (Nat, Nat);
+      #calculate_estimated_rewards : () -> (Nat, Nat, Nat);
+
+      // ---- update methods ----
+      #fetch_and_analyze : () -> ();
+      #admin_set_owner : () -> Principal;
+      #admin_set_token_canister : () -> Principal;
+      #admin_set_parallel_transfer_limit : () -> Nat;
+      #admin_set_min_reward_threshold : () -> Nat;
+      #admin_set_team_fee_account : () -> Account;
+      #admin_remove_team_fee_account : () -> ();
+      #admin_start_token_cycle_timer : () -> ();
+      #admin_stop_token_cycle_timer : () -> ();
+      #admin_set_token_auto_topup : () -> Bool;
+      #admin_set_token_min_cycles : () -> Nat;
+      #admin_set_token_topup_amount : () -> Nat;
+      #admin_set_icp_canister : () -> Principal;
+      #admin_configure_swap : () -> (Principal, Principal, Nat, Nat);
+      #admin_set_swap_zero_for_one : () -> Bool;
+      #admin_set_pool_canister : () -> Principal;
+      #admin_migrate_dex_to_pool : () -> ();
+      #admin_set_token_fees : () -> (Nat, Nat);
+      #admin_start_balance_sync_timer : () -> ();
+      #admin_stop_balance_sync_timer : () -> ();
+      #admin_set_balance_sync_interval : () -> Nat;
+      #admin_reset_sync_index : () -> ();
+      #admin_set_sync_index : () -> Nat;
+      #admin_start_distribution_timer : () -> ();
+      #admin_stop_distribution_timer : () -> ();
+      #admin_set_distribution_interval : () -> Nat;
+      #admin_start_swap_timer : () -> ();
+      #admin_stop_swap_timer : () -> ();
+      #admin_set_auto_topup_enabled : () -> Bool;
+      #admin_set_min_cycles_threshold : () -> Nat;
+      #admin_set_topup_amount_cycles : () -> Nat;
+      #admin_set_min_icp_reserve : () -> Nat;
+      #admin_set_target_canister_for_topup : () -> Principal;
+      #get_can_cycles : () -> Principal;
+      #admin_retry_pending_topup : () -> ();
+      #check_and_topup_cycles : () -> ();
+      #admin_retry_rollback : () -> ();
+      #admin_tick : () -> ();
+      #swap : () -> (SwapDirection, Nat);
+      #get_rewards_preview : () -> (Nat, Nat);
+      #distribute_rewards : () -> ();
+      #admin_flush_pending_team_fee : () -> ();
+      #admin_set_debug_mode : () -> Bool;
+      #admin_set_max_events : () -> Nat;
+      #admin_clear_events : () -> ();
+    }
+  }) : Bool {
+    if (is_query_method(msg)) {
+      // REJECT: Query method submitted as update ingress call (DOS protection)
+      // Query methods should ONLY use the free query ingress path, never replication
+      false;
+    } else {
+      // Update method: owner or controller only. Anonymous is never either.
+      caller == owner or Principal.isController(caller);
+    };
+  };
+
   // === Structured Logging System ===
   
   // Log debug messages (only if debug_mode is enabled)
@@ -2369,6 +2568,7 @@ shared persistent actor class Indexer () = this {
 
   // Manual tick (call from a scheduler every minute)
   public shared ({caller}) func admin_tick() : async () {
+    assert_owner(caller);
     let result = await step(max_per_tick);
     
     log_event(#BalanceSyncCompleted({ 
@@ -2865,7 +3065,7 @@ shared persistent actor class Indexer () = this {
   };
 
   // === Read APIs ===
-  public shared query func status() : async {
+  public shared query ({ caller }) func status() : async {
     token : ?Principal;
     lastIndex : ?Nat;
     accounts : Nat;
@@ -2892,6 +3092,7 @@ shared persistent actor class Indexer () = this {
     distributionRound : Nat;
     streakSyncFails : Nat;
   } {
+    guard_query(caller);
     var count : Nat = 0; 
     for ((account, _) in balances.entries()) { 
       if (should_track_account(account)) { 
@@ -2928,7 +3129,7 @@ shared persistent actor class Indexer () = this {
   };
 
   // Query function for cycle management metrics
-  public shared query func cycle_status() : async {
+  public shared query ({ caller }) func cycle_status() : async {
     autoTopupEnabled : Bool;
     minCyclesThreshold : Nat;
     topupAmountCycles : Nat;
@@ -2939,6 +3140,7 @@ shared persistent actor class Indexer () = this {
     cycleTopupCount : Nat;
     reducedBurnRatePercent : Nat;
   } {
+    guard_query(caller);
     {
       autoTopupEnabled = auto_topup_enabled;
       minCyclesThreshold = min_cycles_threshold;
@@ -3075,10 +3277,15 @@ shared persistent actor class Indexer () = this {
   ///   * Derived from public keys
   ///   * Examples: "eiv3a-p7fkw-...", "3rumk-veqtb-..."
   /// 
-  /// - Canister principals: Less than 29 bytes (typically ~10 bytes)
+  /// - Canister principals: 10 bytes
   ///   * Assigned by the IC
   ///   * Examples: "udbuc-haaaa-...", "qbrg2-kaaaa-..."
   /// 
+  /// Assumption: this length check relies on the IC's current behaviour of assigning
+  /// 10-byte canister IDs. The spec does not fix the length of canister IDs (class byte
+  /// 0x01); a 29-byte one would be treated as a user. Signed users are always 29 bytes
+  /// (SHA-224 of the public key + class byte 0x02), so no user is misclassified.
+  ///
   /// This distinction is critical for reward distribution - we only distribute
   /// rewards to real users, not to smart contracts/canisters.
   /// 
@@ -3087,6 +3294,13 @@ shared persistent actor class Indexer () = this {
   private func is_canister_principal(p : Principal) : Bool {
     let blob = Principal.toBlob(p);
     blob.size() < 29
+  };
+
+  // Queries are free only when called from a wallet; calls from other canisters are paid by us
+  private func guard_query(caller : Principal) {
+    if (not Principal.isAnonymous(caller) and is_canister_principal(caller)) {
+      D.trap("Inter-canister query calls are not allowed");
+    };
   };
 
   /// Determine if an account should be tracked for reward distribution
@@ -3670,35 +3884,39 @@ shared persistent actor class Indexer () = this {
   };
   
   // Query all distribution snapshots (most recent first)
-  public query func get_distribution_history(offset : ?Nat, limit : ?Nat) : async [DistributionSnapshot] {
+  public query ({ caller }) func get_distribution_history(offset : ?Nat, limit : ?Nat) : async [DistributionSnapshot] {
+    guard_query(caller);
     let n = distribution_snapshots.size();
     if (no_paging(offset, limit, false)) return newest_first_page(distribution_snapshots, 0, n);
     newest_first_page(distribution_snapshots, Option.get(offset, 0), page_count(limit, false, n));
   };
   
   // Get specific distribution snapshot by round
-  public query func get_distribution_snapshot(round : Nat) : async ?DistributionSnapshot {
+  public query ({ caller }) func get_distribution_snapshot(round : Nat) : async ?DistributionSnapshot {
+    guard_query(caller);
     Array.find<DistributionSnapshot>(distribution_snapshots, func(s) { s.round == round });
   };
   
   // Get recent snapshots (last N)
   // limit  — max snapshots to return (0 = server default max)
   // offset — skip this many from the newest (omit for first page)
-  public query func get_recent_snapshots(
+  public query ({ caller }) func get_recent_snapshots(
     limit  : Nat,   // max snapshots; 0 = server default
     offset : ?Nat,  // snapshots to skip from newest (omit for page 1)
   ) : async [DistributionSnapshot] {
+    guard_query(caller);
     newest_first_page(distribution_snapshots, Option.get(offset, 0), clamp_page_limit(limit));
   };
   
   // Get distribution timer information for countdown
-  public query func get_distribution_timer_info() : async {
+  public query ({ caller }) func get_distribution_timer_info() : async {
     nextDistributionTime : Int;
     secondsRemaining : Nat;
     distributionIntervalMinutes : Nat;
     isTimerRunning : Bool;
     lastDistributionTime : Int;
   } {
+    guard_query(caller);
     let now = Time.now();
     let intervalNanos = Int.abs(distribution_interval_minutes * 60 * 1_000_000_000);
     
@@ -3730,13 +3948,14 @@ shared persistent actor class Indexer () = this {
   };
   
   // Get team fee configuration
-  public query func get_team_fee_config() : async {
+  public query ({ caller }) func get_team_fee_config() : async {
     teamFeeAccount : ?Account;
     teamFeePercentage : Nat;
     teamFeePercentageDecimal : Text; // Human-readable (e.g., "0.5%")
     totalFeesCollected : Nat;
     isEnabled : Bool;
   } {
+    guard_query(caller);
     // Note on formatting: We divide by 100 so that 100 is treated as 1%.
     // Instead of using multiple 'if' statements for small numbers, 
     // we rely on simple integer division. Motoko naturally handles 
@@ -3767,20 +3986,22 @@ shared persistent actor class Indexer () = this {
   };
   
   // Get team fee record history
-  public query func get_team_fee_records(offset : ?Nat, limit : ?Nat) : async [TeamFeeRecord] {
+  public query ({ caller }) func get_team_fee_records(offset : ?Nat, limit : ?Nat) : async [TeamFeeRecord] {
+    guard_query(caller);
     if (no_paging(offset, limit, false)) return team_fee_records;
     in_order_page(team_fee_records, Option.get(offset, 0), page_count(limit, false, team_fee_records.size()));
   };
   
   // Get team fee record for specific round
-  public query func get_team_fee_record(round : Nat) : async ?TeamFeeRecord {
+  public query ({ caller }) func get_team_fee_record(round : Nat) : async ?TeamFeeRecord {
+    guard_query(caller);
     Array.find<TeamFeeRecord>(team_fee_records, func(tfr) { tfr.round == round })
   };
 
   // === Token Cycle Auto Top-up Query Functions ===
   
   /// Get token cycle auto top-up status and statistics
-  public query func get_token_cycle_status() : async {
+  public query ({ caller }) func get_token_cycle_status() : async {
     timer_running : Bool;
     auto_topup_enabled : Bool;
     token_canister_id : ?Principal;
@@ -3792,6 +4013,7 @@ shared persistent actor class Indexer () = this {
     last_check : Int;
     failures : Nat;
   } {
+    guard_query(caller);
     {
       timer_running = token_cycle_timer_running;
       auto_topup_enabled = token_auto_topup_enabled;
@@ -3809,10 +4031,11 @@ shared persistent actor class Indexer () = this {
   // Get recent team fee records, newest first.
   // limit  — max number of records to return (0 = server default max)
   // offset — skip this many records from the newest end (for pagination; omit for first page)
-  public query func get_recent_team_fee_records(
+  public query ({ caller }) func get_recent_team_fee_records(
     limit  : Nat,     // max records to return; 0 = server default
     offset : ?Nat,    // records to skip from the newest (omit for page 1)
   ) : async [TeamFeeRecord] {
+    guard_query(caller);
     let n = team_fee_records.size();
     let skip = Option.get(offset, 0);
     if (skip >= n) return [];
@@ -3862,17 +4085,19 @@ shared persistent actor class Indexer () = this {
   };
 
   // Most recent first. Without options: the newest max_query_page_size events.
-  public query func get_events(offset : ?Nat, limit : ?Nat, all : { #No; #Yes }) : async [Event] {
+  public query ({ caller }) func get_events(offset : ?Nat, limit : ?Nat, all : { #No; #Yes }) : async [Event] {
+    guard_query(caller);
     newest_first_page(event_log, Option.get(offset, 0), page_count(limit, all == #Yes, event_log.size()));
   };
 
   // Paginated, most-recent-first. offset 0 is the newest event. total is the log size.
   // offset — 0-based position from the newest event
   // limit  — page size (0 = server default max)
-  public query func get_events_page(
+  public query ({ caller }) func get_events_page(
     offset : Nat,  // position from newest (0 = start from the latest)
     limit  : Nat,  // page size; 0 = server default
   ) : async { events : [Event]; total : Nat } {
+    guard_query(caller);
     let n = event_log.size();
     let pageLimit = clamp_page_limit(limit);
     if (offset >= n) return { events = []; total = n };
@@ -3888,31 +4113,36 @@ shared persistent actor class Indexer () = this {
 
   // limit  — max events to return (0 = server default max)
   // offset — skip this many from newest end (omit for first page)
-  public query func get_recent_events(
+  public query ({ caller }) func get_recent_events(
     limit  : Nat,   // max events; 0 = server default
     offset : ?Nat,  // events to skip from newest (omit for page 1)
   ) : async [Event] {
+    guard_query(caller);
     newest_first_page(event_log, Option.get(offset, 0), clamp_page_limit(limit));
   };
 
-  public query func get_event(id : Nat) : async ?Event {
+  public query ({ caller }) func get_event(id : Nat) : async ?Event {
+    guard_query(caller);
     LoggingHelpers.get_event(event_log, id);
   };
 
   // Without options: the newest max_query_page_size matches (unchanged behavior).
   // offset / limit page through all matches, most recent first.
-  public query func get_events_range(startTime : Int, endTime : Int, offset : ?Nat, limit : ?Nat) : async [Event] {
+  public query ({ caller }) func get_events_range(startTime : Int, endTime : Int, offset : ?Nat, limit : ?Nat) : async [Event] {
+    guard_query(caller);
     if (no_paging(offset, limit, false)) return cap_events(LoggingHelpers.get_events_range(event_log, startTime, endTime));
     let inRange = func(e : Event) : Bool { e.timestamp >= startTime and e.timestamp <= endTime };
     LoggingHelpers.page_matching(event_log, inRange, Option.get(offset, 0), page_count(limit, false, event_log.size())).events;
   };
 
-  public query func get_events_count() : async Nat {
+  public query ({ caller }) func get_events_count() : async Nat {
+    guard_query(caller);
     LoggingHelpers.get_events_count(event_log);
   };
 
   // offset / limit page through all matches; all = #Yes returns every match from offset on.
-  public query func get_events_by_type(filter : Types.EventTypeFilter, offset : ?Nat, limit : ?Nat, all : { #No; #Yes }) : async [Event] {
+  public query ({ caller }) func get_events_by_type(filter : Types.EventTypeFilter, offset : ?Nat, limit : ?Nat, all : { #No; #Yes }) : async [Event] {
+    guard_query(caller);
     let everything = all == #Yes;
     if (no_paging(offset, limit, everything)) return cap_events(LoggingHelpers.get_events_by_type(event_log, filter));
     let ofType = func(e : Event) : Bool { LoggingHelpers.matches_type(e, filter) };
@@ -4060,7 +4290,7 @@ shared persistent actor class Indexer () = this {
   /// @param icpPriceUSD - Current ICP price in USD (e8s, 8 decimals)
   /// @param userBalanceICG - User's ICG token holdings (e8s, 8 decimals)
   /// @return Estimated reward calculation details
-  public shared query func calculate_estimated_rewards(
+  public shared query ({ caller }) func calculate_estimated_rewards(
     volumeUSD : Nat,
     icpPriceUSD : Nat,
     userBalanceICG : Nat
@@ -4070,6 +4300,7 @@ shared persistent actor class Indexer () = this {
     userSharePercent : Nat;
     userDailyRewardICP : Nat;
   } {
+    guard_query(caller);
     // Validate inputs
     if (volumeUSD == 0 or icpPriceUSD == 0) {
       return {

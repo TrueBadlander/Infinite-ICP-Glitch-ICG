@@ -49,4 +49,8 @@ S=$(q indexer get_recent_snapshots "(0, null)"); echo "$S" | grep -q "vec" && ok
 S=$(q indexer get_recent_team_fee_records "(0, null)"); echo "$S" | grep -q "vec" && ok "get_recent_team_fee_records(0) ok" || bad "teamfee(0)" "$S"
 S=$(q indexer get_events_by_type "(variant { ConfigChanged }, null, null, variant { No })"); [ "$(nevents "$S")" -ge 12 ] && ok "get_events_by_type(ConfigChanged) returns the config events" || bad "by_type" "$S"
 
+echo "== inspect gate covers the new method =="
+G=$(dfx canister $NET call indexer get_events_page "(0, 5)" --update 2>&1)
+echo "$G" | grep -qi "inspect" && ok "get_events_page --update is REFUSED" || bad "get_events_page --update not refused" "$G"
+
 echo; echo "RESULT: passed=$PASS failed=$FAIL"; [ $FAIL -eq 0 ]
