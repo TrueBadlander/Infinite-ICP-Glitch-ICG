@@ -147,13 +147,11 @@ shared persistent actor class Indexer () = this {
 
   // === Reward Distribution Configuration ===
   // Parallel Distribution System:
-  // - distribution_batch_size: How many users to process in each batch
   // - parallel_transfer_limit: How many ICP transfers to execute concurrently
   //   * ICP ledger has a limit of ~50 parallel transfers per block per source account
   //   * Firing transfers in parallel dramatically reduces total distribution time
   //   * Example: 9 users distributed in 0.49s vs 3.71s (7.6x speedup)
-  stable var distribution_batch_size : Nat = 50; // Number of transfers per batch (for parallel execution)
-  stable var parallel_transfer_limit : Nat = 20; // Max parallel transfers per batch (optimized for timer callbacks)
+  stable var parallel_transfer_limit : Nat = 50; // Production-safe: matches NNS/SNS standard (protocol limit is 500)
   stable var min_reward_threshold : Nat = 10_000; // Minimum reward amount (dust threshold)
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_round : Nat = 0; // Track distribution rounds
@@ -396,23 +394,6 @@ shared persistent actor class Indexer () = this {
       ?caller,
     );
   };
-  // === Reward Distribution Configuration ===
-  public shared ({ caller }) func admin_set_distribution_batch_size(size : Nat) : async () {
-    assert_owner(caller);
-    if (size == 0) { D.trap(Types.Errors.BATCH_SIZE_ZERO); };
-    let oldSize = distribution_batch_size;
-    distribution_batch_size := size;
-    log_event(
-      #ConfigChanged({
-        setting = "distribution_batch_size";
-        oldValue = Nat.toText(oldSize);
-        newValue = Nat.toText(size);
-      }),
-      null,
-      ?caller
-    );
-  };
-
 
   /// Configure the maximum number of parallel ICP transfers per batch
   /// 
@@ -2937,7 +2918,7 @@ shared persistent actor class Indexer () = this {
       distributionTimerRunning = distribution_timer_running;
       distributionIntervalMinutes = distribution_interval_minutes;
       swapTimerRunning = swap_timer_running;
-      distributionBatchSize = distribution_batch_size;
+      distributionBatchSize = parallel_transfer_limit;
       parallelTransferLimit = parallel_transfer_limit;
       minRewardThreshold = min_reward_threshold;
       lastDistributionTimestamp = last_distribution_timestamp;
