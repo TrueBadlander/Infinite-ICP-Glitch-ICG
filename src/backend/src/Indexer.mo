@@ -242,6 +242,8 @@ shared persistent actor class Indexer () = this {
     accountHash
   );
 
+  stable var tracked_account_count : Nat = 0;
+
   // Pending Rewards Ledger
   stable var pending_rewards_snapshot : [(Types.Account, Nat)] = [];
   transient var pending_rewards : HashMap.HashMap<Types.Account, Nat> = HashMap.fromIter<Types.Account, Nat>(
@@ -540,7 +542,11 @@ shared persistent actor class Indexer () = this {
         null
       );
     };
-    
+
+    // A failed step may have changed balances before throwing. Refresh the
+    // tracked count on both the success and fallback paths.
+    tracked_account_count := purge_untracked_balances();
+
     // 2. Prepare buffer for Candid-compatible Array
     let out = Buffer.Buffer<{ account : Account; balance : Nat }>(balances.size());
     
@@ -802,7 +808,7 @@ shared persistent actor class Indexer () = this {
     icp_canister_id := ?icp_canister;
     swap_threshold_amount := swap_threshold;
     swap_interval_minutes := swap_interval_minutes_param;
-    purge_untracked_balances();
+    tracked_account_count := purge_untracked_balances();
     log_event(
       #ConfigChanged({
         setting = "swap_config";
@@ -836,7 +842,7 @@ shared persistent actor class Indexer () = this {
     let oldPool = pool_canister_id;
     pool_canister_id := ?pool;
     dex_canister_id := ?pool;  // Keep for backward compatibility (DEPRECATED)
-    purge_untracked_balances();
+    tracked_account_count := purge_untracked_balances();
     log_event(
       #ConfigChanged({
         setting = "pool_canister";
@@ -985,35 +991,39 @@ shared persistent actor class Indexer () = this {
 
   // Internal callback for balance sync timer
   private func balance_sync_timer_callback() : async () {
+    // An idle tick changes nothing in balances, so it skips the O(n) purge.
+    // A failed tick still purges: it may have written some balances before failing.
+    var balancesChanged = true;
     try {
       let result = await step(max_per_tick);
-      
+      balancesChanged := result.transactionsProcessed > 0;
+
       // Reset failure counter on successful sync
-      sync_fail_streak := 0; 
-      
+      sync_fail_streak := 0;
+
       // [LOG OPTIMIZATION]: Only log when there is actual activity.
       // Idle ticks (transactionsProcessed = 0, accountsSynced = 0) are skipped
       // to prevent log spam and preserve space for important events.
       if (result.transactionsProcessed > 0 or result.accountsSynced > 0) {
         log_event(
-          #BalanceSyncCompleted({ 
-            accountsSynced = result.accountsSynced; 
-            transactionsProcessed = result.transactionsProcessed; 
-            lastIndex = lastProcessedIndex; 
-          }), 
+          #BalanceSyncCompleted({
+            accountsSynced = result.accountsSynced;
+            transactionsProcessed = result.transactionsProcessed;
+            lastIndex = lastProcessedIndex;
+          }),
           ?("Automatic sync from timer.\nTracked accounts: " # Nat.toText(balances.size())),
           null
         );
       };
     } catch (e) {
       sync_fail_streak += 1;
-      
+
       log_event(
-        #Error({ message = "Balance sync failed: " # Error.message(e) }),
+        #BalanceSyncFailed({ error = Error.message(e) }),
         ?("Consecutive failures: " # Nat.toText(sync_fail_streak)),
         null
       );
-      
+
       // Auto-pause mechanism: Halt reward distribution if balances are severely out of sync.
       // Prevents distributing rewards based on stale account balances after 3 consecutive failures.
       if (sync_fail_streak >= 3) {
@@ -1025,7 +1035,9 @@ shared persistent actor class Indexer () = this {
         );
       };
     };
-    purge_untracked_balances();
+    if (balancesChanged) {
+      tracked_account_count := purge_untracked_balances();
+    };
   };
 
   // === Distribution Timer (backward compatibility wrappers) ===
@@ -2571,6 +2583,7 @@ shared persistent actor class Indexer () = this {
   public shared ({caller}) func admin_tick() : async () {
     assert_owner(caller);
     let result = await step(max_per_tick);
+    tracked_account_count := purge_untracked_balances();
     
     log_event(#BalanceSyncCompleted({ 
       accountsSynced = result.accountsSynced; 
@@ -3025,35 +3038,67 @@ shared persistent actor class Indexer () = this {
   };
 
   // One indexing step
-  private func step(maxPerTick : Nat) : async { accountsSynced : Nat; transactionsProcessed : Nat } {
-    let token = switch (token_canister) { case (?t) t; case (null) return { accountsSynced = 0; transactionsProcessed = 0 } };
+  private func step(maxPerTick : Nat) : async {
+    accountsSynced : Nat;
+    transactionsProcessed : Nat;
+  } {
+    let token = switch (token_canister) {
+      case (?t) t;
+      case (null) return { accountsSynced = 0; transactionsProcessed = 0 };
+    };
     let svc : Token = actor (Principal.toText(token));
-    let start : Nat = switch (lastProcessedIndex) { case (null) 0; case (?i) i + 1 };
-    if (maxPerTick == 0) return { accountsSynced = 0; transactionsProcessed = 0 };
+    let start : Nat = switch (lastProcessedIndex) {
+      case (null) 0;
+      case (?i) i + 1;
+    };
+    if (maxPerTick == 0) return {
+      accountsSynced = 0;
+      transactionsProcessed = 0;
+    };
     let resp = await svc.get_transactions({ start = start; length = maxPerTick });
 
     // Deduplicate accounts in this batch to minimize downstream balance queries
     let touched = Buffer.Buffer<Account>(16);
+    // Sized for a normal tick (up to 16 transfers); a burst grows it by doubling
+    let seen = HashMap.HashMap<Account, ()>(500, AccountUtils.accountEq, AccountUtils.accountHash);
+
     for (t in resp.transactions.vals()) {
-      switch (t.mint) { case (?m) { addUnique(touched, m.to) }; case (null) {} };
-      switch (t.transfer) { case (?x) { addUnique(touched, x.from); addUnique(touched, x.to) }; case (null) {} };
-      switch (t.burn) { case (?b) { addUnique(touched, b.from) }; case (null) {} };
+      switch (t.mint) { case (?m) { addUnique(touched, seen, m.to) }; case (null) {} };
+      switch (t.transfer) {
+        case (?x) { addUnique(touched, seen, x.from); addUnique(touched, seen, x.to) };
+        case (null) {};
+      };
+      switch (t.burn) {
+        case (?b) { addUnique(touched, seen, b.from) };
+        case (null) {};
+      };
     };
 
     if (touched.size() > 0) {
       let accounts = Buffer.toArray(touched);
       // ICRC-4 limit safeguard
       // Heavy traffic: Token canister trap if we request > 200 balances at once, so we chunk accounts to avoid exceeding canister limits and prevent traps
-      let batchSize : Nat = 200; 
-      // Use our generic chunking utility to fetch balances safely (max 200 per call)
-      await process_in_chunks<Account>(accounts, batchSize, func(chunk: [Account]) : async() {
-        let balancesArr = await svc.icrc4_balance_of_batch({ accounts = chunk });
-        var i : Nat = 0;
-        while (i < chunk.size()) {
-          balances.put(chunk[i], balancesArr[i]);
-          i += 1;
-        };
-      });
+      // [User Optimization]: Token canister max balances raised to 1000, so we can fetch 1000 at a time!
+      let batchSize : Nat = 1000;
+      // Use our generic chunking utility to fetch balances safely (max 1000 per call)
+      await process_in_chunks<Account>(
+        accounts,
+        batchSize,
+        func(chunk : [Account]) : async () {
+          let balancesArr = await svc.icrc4_balance_of_batch({
+            accounts = chunk;
+          });
+          var i : Nat = 0;
+          while (i < chunk.size()) {
+            if (should_track_account(chunk[i])) {
+              balances.put(chunk[i], balancesArr[i]);
+            } else {
+              ignore balances.remove(chunk[i]);
+            };
+            i += 1;
+          };
+        },
+      );
     };
     // Update cursors if we actually processed anything
     if (resp.transactions.size() > 0) {
@@ -3062,7 +3107,10 @@ shared persistent actor class Indexer () = this {
     };
     let syncedCount = touched.size();
     let processedCount = resp.transactions.size();
-    return { accountsSynced = syncedCount; transactionsProcessed = processedCount };
+    return {
+      accountsSynced = syncedCount;
+      transactionsProcessed = processedCount;
+    };
   };
 
   // === Read APIs ===
@@ -3094,16 +3142,10 @@ shared persistent actor class Indexer () = this {
     streakSyncFails : Nat;
   } {
     guard_query(caller);
-    var count : Nat = 0; 
-    for ((account, _) in balances.entries()) { 
-      if (should_track_account(account)) { 
-        count += 1; 
-      }; 
-    };
     {
       token = token_canister;
       lastIndex = lastProcessedIndex;
-      accounts = count;
+      accounts = tracked_account_count;
       updatedAtNanos = last_updated_at_nanos;
       dexCanister = dex_canister_id;
       poolCanister = pool_canister_id;
@@ -3272,9 +3314,9 @@ shared persistent actor class Indexer () = this {
     };
   };
 
-  private func addUnique(buf : Buffer.Buffer<Account>, acc : Account) : () {
+  private func addUnique(buf : Buffer.Buffer<Account>, seen : HashMap.HashMap<Account, ()>, acc : Account) : () {
     if (should_track_account(acc)) {
-      AccountUtils.addUnique(buf, acc);
+      AccountUtils.addUnique(buf, seen, acc);
     } else {
       ignore balances.remove(acc);
     };
@@ -3367,7 +3409,19 @@ shared persistent actor class Indexer () = this {
     true;
   };
 
-  private func purge_untracked_balances() : () {
+  // Count without purging; only postupgrade uses it, since it must not remove balances
+  private func update_tracked_account_count() : () {
+    var count : Nat = 0;
+    for ((account, _) in balances.entries()) {
+      if (should_track_account(account)) {
+        count += 1;
+      };
+    };
+    tracked_account_count := count;
+  };
+
+  // Removes untracked accounts and settled zero balances; returns how many accounts remain (all tracked)
+  private func purge_untracked_balances() : Nat {
     let toRemove = Buffer.Buffer<Account>(8);
     for ((account, balance) in balances.entries()) {
       if (not should_track_account(account)) {
@@ -3392,6 +3446,7 @@ shared persistent actor class Indexer () = this {
     for (account in toRemove.vals()) {
       ignore balances.remove(account);
     };
+    balances.size();
   };
 
   // Distribute ICP rewards proportionally based on user ICG balances (chunked implementation)
@@ -4233,6 +4288,9 @@ shared persistent actor class Indexer () = this {
       accountEq,
       accountHash
     );
+
+    // Initialize tracked account count cache (counts only user accounts, not canisters)
+    update_tracked_account_count();
 
     // Restore pending rewards from snapshot
     // Without this, all pending rewards are lost on every upgrade
