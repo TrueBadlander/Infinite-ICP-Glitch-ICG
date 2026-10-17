@@ -6,6 +6,7 @@ import Time "mo:base/Time";
 import Nat32 "mo:base/Nat32";
 import HashMap "mo:base/HashMap";
 import Hash "mo:base/Hash";
+import Heap "mo:base/Heap";
 import Nat "mo:base/Nat";
 import Nat64 "mo:base/Nat64";
 import Option "mo:base/Option";
@@ -3202,22 +3203,42 @@ shared persistent actor class Indexer () = this {
     };
 
     let feePerTransfer : Nat = 10_000;
-    // Collect all accounts with balances and calculate ICP rewards
-    let tmp = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
-    
+    type RewardRow = { account : Account; balance : Nat; reward : Nat };
+
+    // Top-K selection instead of a full sort: keep only the k = offset + limit
+    // highest rewards in a min-heap while scanning. O(n log k) time, O(k) memory,
+    // and every account is considered, so the page is always the true top slice.
+    let maxPreviewLimit : Nat = 200;
+    let pageLimit = Nat.min(limit, maxPreviewLimit);
+    let k = offset + pageLimit;
+    let topK = Heap.Heap<RewardRow>(func(a, b) { Nat.compare(a.reward, b.reward) });
+    var kept : Nat = 0;
+    var total : Nat = 0;
+
     for ((account, balance) in balances.entries()) {
       if (should_track_account(account) and balance > 0 and totalUserBalances > 0) {
-        // Calculate proportional ICP reward using DistributionCalculations module
         let icpReward = get_user_total_icp_reward(account, balance, totalUserBalances, availableICP);
         if (icpReward.total > feePerTransfer + min_reward_threshold) {
-          let netReward = icpReward.total - feePerTransfer;
-          tmp.add({ account = account; balance = balance; reward = netReward });
+          total += 1;
+          let row : RewardRow = { account = account; balance = balance; reward = icpReward.total - feePerTransfer };
+          if (kept < k) {
+            topK.put(row);
+            kept += 1;
+          } else {
+            switch (topK.peekMin()) {
+              case (?smallest) {
+                if (row.reward > smallest.reward) {
+                  ignore topK.removeMin();
+                  topK.put(row);
+                };
+              };
+              case (null) {};
+            };
+          };
         };
       };
     };
 
-    let total = tmp.size();
-    
     if (offset >= total) {
       return {
         availableICP = availableICP;
@@ -3227,24 +3248,20 @@ shared persistent actor class Indexer () = this {
       };
     };
 
-    // Sort by reward amount in descending order
-    let allAccounts = Buffer.toArray(tmp);
-    let sortedAccounts = Array.sort<{ account : Account; balance : Nat; reward : Nat }>(
-      allAccounts,
-      func(a, b) : { #less; #equal; #greater } {
-        if (a.reward > b.reward) { #less }
-        else if (a.reward < b.reward) { #greater }
-        else { #equal }
-      }
-    );
+    // Drain the heap: removeMin yields ascending order, so index (kept-1-j) is the j-th highest
+    let ascending = Buffer.Buffer<RewardRow>(kept);
+    label drain loop {
+      switch (topK.removeMin()) {
+        case (?row) ascending.add(row);
+        case (null) break drain;
+      };
+    };
 
-    // Paginate results
-    let endExclusive = Nat.min(total, offset + limit);
-    let out = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(endExclusive - offset);
-    var i : Nat = offset;
-    while (i < endExclusive) {
-      out.add(sortedAccounts[i]);
-      i += 1;
+    let out = Buffer.Buffer<RewardRow>(kept - offset);
+    var j : Nat = offset;
+    while (j < kept) {
+      out.add(ascending.get(kept - 1 - j));
+      j += 1;
     };
 
     {
