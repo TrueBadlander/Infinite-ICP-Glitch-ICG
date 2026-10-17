@@ -121,4 +121,59 @@ module LoggingHelpers {
   public func get_events_count(events : [Event]) : Nat {
     events.size();
   };
+  // Get events filtered by type — parameter renders as a dropdown on the ICP Dashboard
+  public func matches_type(e : Event, filter : Types.EventTypeFilter) : Bool {
+    switch (filter, e.eventType) {
+      case (#DistributionStarted,    #DistributionStarted)      true;
+      case (#DistributionCompleted,  #DistributionCompleted(_)) true;
+      case (#DistributionFailed,     #DistributionFailed(_))    true;
+      case (#BalanceSyncCompleted,   #BalanceSyncCompleted(_))  true;
+      case (#BalanceSyncFailed,      #BalanceSyncFailed(_))     true;
+      case (#SwapExecuted,           #SwapExecuted(_))          true;
+      case (#SwapFailed,             #SwapFailed(_))            true;
+      case (#TimerStarted,           #TimerStarted(_))          true;
+      case (#TimerStopped,           #TimerStopped(_))          true;
+      case (#ConfigChanged,          #ConfigChanged(_))         true;
+      case (#Error,                  #Error(_))                 true;
+      case (#Info,                   #Info(_))                  true;
+      case _                                                    false;
+    };
+  };
+
+  public func get_events_by_type(events : [Event], filter : Types.EventTypeFilter) : [Event] {
+    let filtered = Buffer.Buffer<Event>(32);
+    for (e in events.vals()) {
+      if (matches_type(e, filter)) { filtered.add(e) };
+    };
+    // Return most recent first
+    let reversed = Buffer.Buffer<Event>(filtered.size());
+    var i = filtered.size();
+    while (i > 0) {
+      i -= 1;
+      reversed.add(filtered.get(i));
+    };
+    Buffer.toArray(reversed);
+  };
+
+  // One page of the events that satisfy `keep`, most recent first.
+  // `total` counts every match, so a caller can keep paging until offset >= total.
+  public func page_matching(
+    events : [Event],
+    keep : Event -> Bool,
+    offset : Nat,
+    limit : Nat,
+  ) : { events : [Event]; total : Nat } {
+    let out = Buffer.Buffer<Event>(Nat.min(limit, 64));
+    var total : Nat = 0;
+    var i = events.size();
+    while (i > 0) {
+      i -= 1;
+      let e = events[i];
+      if (keep(e)) {
+        if (total >= offset and total < offset + limit) { out.add(e) };
+        total += 1;
+      };
+    };
+    { events = Buffer.toArray(out); total = total };
+  };
 };

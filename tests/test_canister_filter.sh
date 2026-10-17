@@ -233,7 +233,7 @@ if [ "$NEW_ROUND" != "$CURRENT_ROUND" ]; then
     
     if echo "$SNAPSHOT_RESULT" | grep -qiE "error|trap|null"; then
         echo "Warning: Could not get snapshot for round $NEW_ROUND. Getting recent snapshots instead..."
-        SNAPSHOT_RESULT=$(call_query "$INDEXER_CANISTER" "get_recent_snapshots" "(1)" 2>&1)
+        SNAPSHOT_RESULT=$(call_query "$INDEXER_CANISTER" "get_recent_snapshots" "(1, null)" 2>&1)
     fi
     
     echo "$SNAPSHOT_RESULT"
@@ -319,7 +319,7 @@ fi
 
 # Get distribution history
 print_section "Getting Distribution History"
-HISTORY_RESULT=$(call_query "$INDEXER_CANISTER" "get_recent_snapshots" "(10)" 2>&1)
+HISTORY_RESULT=$(call_query "$INDEXER_CANISTER" "get_recent_snapshots" "(10, null)" 2>&1)
 echo "Recent distribution history (last 10 rounds):"
 echo "$HISTORY_RESULT" | head -100
 

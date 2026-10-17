@@ -1,23 +1,8 @@
 {
-  "icg": {
-    "ic": "chgyj-pyaaa-aaaap-qruaa-cai"
+  "icg_ledger": {
+    "ic": "vrmdm-paaaa-aaaae-ahdvq-cai"
   },
   "indexer": {
-    "ic": "udbuc-haaaa-aaaap-qqgkq-cai"
-  },
-  "masa": {
-    "ic": "5x6a7-pyaaa-aaaap-qs62q-cai"
-  },
-  "tcg": {
-    "ic": "v3ibb-jaaaa-aaaap-qqgoq-cai"
-  },
-  "test_canister": {
-    "ic": "qlrec-zaaaa-aaaal-asrja-cai"
-  },
-  "token": {
-    "ic": "ueasw-kyaaa-aaaap-qqgka-cai"
-  },
-  "zolo": {
-    "ic": "koush-diaaa-aaaap-qrksq-cai"
+    "ic": "velsb-oiaaa-aaaae-ahdwa-cai"
   }
 }

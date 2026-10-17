@@ -6,8 +6,10 @@ import Time "mo:base/Time";
 import Nat32 "mo:base/Nat32";
 import HashMap "mo:base/HashMap";
 import Hash "mo:base/Hash";
+import Heap "mo:base/Heap";
 import Nat "mo:base/Nat";
 import Nat64 "mo:base/Nat64";
+import Option "mo:base/Option";
 import Nat8 "mo:base/Nat8";
 import Iter "mo:base/Iter";
 import D "mo:base/Debug";
@@ -18,7 +20,6 @@ import Result "mo:base/Result";
 import Int "mo:base/Int";
 import ExperimentalCycles "mo:base/ExperimentalCycles";
 import Array "mo:base/Array";
-import Trie "mo:base/Trie";
 import Debug "mo:base/Debug";
 import Types "Types";
 import AccountUtils "utils/AccountUtils";
@@ -147,17 +148,14 @@ shared persistent actor class Indexer () = this {
 
   // === Reward Distribution Configuration ===
   // Parallel Distribution System:
-  // - distribution_batch_size: How many users to process in each batch
   // - parallel_transfer_limit: How many ICP transfers to execute concurrently
   //   * ICP ledger has a limit of ~50 parallel transfers per block per source account
   //   * Firing transfers in parallel dramatically reduces total distribution time
   //   * Example: 9 users distributed in 0.49s vs 3.71s (7.6x speedup)
-  stable var distribution_batch_size : Nat = 50; // Number of transfers per batch (for parallel execution)
-  stable var parallel_transfer_limit : Nat = 20; // Max parallel transfers per batch (optimized for timer callbacks)
+  stable var parallel_transfer_limit : Nat = 50; // Production-safe: matches NNS/SNS standard (protocol limit is 500)
   stable var min_reward_threshold : Nat = 10_000; // Minimum reward amount (dust threshold)
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_round : Nat = 0; // Track distribution rounds
-  stable var reward_blacklist : Trie.Trie<Principal, Bool> = Trie.empty(); // Principals to exclude from reward distribution (Bot Wallets)
   stable var sync_fail_streak : Nat = 0; // Track consecutive balance sync failures for auto-pause safety mechanism
   // === Team Fee Configuration ===
   stable var team_fee_account : ?Account = null; // Team's ICP receiving address for fees
@@ -221,6 +219,8 @@ shared persistent actor class Indexer () = this {
   stable var event_log : [Event] = [];
   stable var next_event_id : Nat = 0;
   stable var max_events : Nat = 10_000; // Keep last 10,000 events
+  // Upper bound on rows a single public query may return. limit = 0 means "the maximum".
+  transient let max_query_page_size : Nat = 1_000;
   
   // === Debug/Logging Configuration ===
   stable var debug_mode : Bool = false; // Enable verbose debug logging
@@ -241,6 +241,8 @@ shared persistent actor class Indexer () = this {
     accountEq,
     accountHash
   );
+
+  stable var tracked_account_count : Nat = 0;
 
   // Pending Rewards Ledger
   stable var pending_rewards_snapshot : [(Types.Account, Nat)] = [];
@@ -284,6 +286,205 @@ shared persistent actor class Indexer () = this {
     if (caller != owner and not Principal.isController(caller)) { D.trap(Types.Errors.UNAUTHORIZED); };
   };
 
+  // === Ingress Pre-Check (inspect_message) ===
+  //
+  // Runs on the receiving replica BEFORE consensus for every ingress update call.
+  // A `false` here drops the message at zero cycle cost to this canister, so
+  // unauthorized callers cannot burn cycles by hammering admin-only methods.
+  //
+  // DOS PROTECTION: Query methods MUST NEVER be submitted as update ingress calls.
+  // If a client tries to use --update flag on a query method, we reject it here
+  // to prevent expensive replication and DOS attacks. Query methods are read-only
+  // and should always use the query ingress path (free, not replicated).
+  //
+  // Rules:
+  // - Query methods: REJECTED if submitted as update ingress calls (DOS protection)
+  // - Every update method: requires owner or controller. Anonymous is never either.
+  //
+  // Notes:
+  // - This only filters ingress. Canister-to-canister calls bypass inspect, so
+  //   every admin method MUST still call assert_owner(caller) internally.
+  // - The `msg` variant must name every public method. Adding or renaming one
+  //   without updating this list is a compile error, which is intentional.
+
+  private func is_query_method(method : {
+    #status : () -> ();
+    #cycle_status : () -> ();
+    #get_nonzero_accounts_page : () -> (Nat, Nat);
+    #get_distribution_history : () -> (?Nat, ?Nat);
+    #get_distribution_snapshot : () -> Nat;
+    #get_recent_snapshots : () -> (Nat, ?Nat);
+    #get_distribution_timer_info : () -> ();
+    #get_team_fee_config : () -> ();
+    #get_team_fee_records : () -> (?Nat, ?Nat);
+    #get_team_fee_record : () -> Nat;
+    #get_team_fee_stats : () -> ();
+    #get_token_cycle_status : () -> ();
+    #get_recent_team_fee_records : () -> (Nat, ?Nat);
+    #get_events : () -> (?Nat, ?Nat, { #No; #Yes });
+    #get_recent_events : () -> (Nat, ?Nat);
+    #get_event : () -> Nat;
+    #get_events_range : () -> (Int, Int, ?Nat, ?Nat);
+    #get_events_count : () -> ();
+    #get_events_by_type : () -> (Types.EventTypeFilter, ?Nat, ?Nat, { #No; #Yes });
+    #get_events_page : () -> (Nat, Nat);
+    #calculate_estimated_rewards : () -> (Nat, Nat, Nat);
+    #fetch_and_analyze : () -> ();
+    #admin_set_owner : () -> Principal;
+    #admin_set_token_canister : () -> Principal;
+    #admin_set_parallel_transfer_limit : () -> Nat;
+    #admin_set_min_reward_threshold : () -> Nat;
+    #admin_set_team_fee_account : () -> Account;
+    #admin_remove_team_fee_account : () -> ();
+    #admin_start_token_cycle_timer : () -> ();
+    #admin_stop_token_cycle_timer : () -> ();
+    #admin_set_token_auto_topup : () -> Bool;
+    #admin_set_token_min_cycles : () -> Nat;
+    #admin_set_token_topup_amount : () -> Nat;
+    #admin_set_icp_canister : () -> Principal;
+    #admin_configure_swap : () -> (Principal, Principal, Nat, Nat);
+    #admin_set_swap_zero_for_one : () -> Bool;
+    #admin_set_pool_canister : () -> Principal;
+    #admin_migrate_dex_to_pool : () -> ();
+    #admin_set_token_fees : () -> (Nat, Nat);
+    #admin_start_balance_sync_timer : () -> ();
+    #admin_stop_balance_sync_timer : () -> ();
+    #admin_set_balance_sync_interval : () -> Nat;
+    #admin_reset_sync_index : () -> ();
+    #admin_set_sync_index : () -> Nat;
+    #admin_start_distribution_timer : () -> ();
+    #admin_stop_distribution_timer : () -> ();
+    #admin_set_distribution_interval : () -> Nat;
+    #admin_start_swap_timer : () -> ();
+    #admin_stop_swap_timer : () -> ();
+    #admin_set_auto_topup_enabled : () -> Bool;
+    #admin_set_min_cycles_threshold : () -> Nat;
+    #admin_set_topup_amount_cycles : () -> Nat;
+    #admin_set_min_icp_reserve : () -> Nat;
+    #admin_set_target_canister_for_topup : () -> Principal;
+    #get_can_cycles : () -> Principal;
+    #admin_retry_pending_topup : () -> ();
+    #check_and_topup_cycles : () -> ();
+    #admin_retry_rollback : () -> ();
+    #admin_tick : () -> ();
+    #swap : () -> (SwapDirection, Nat);
+    #get_rewards_preview : () -> (Nat, Nat);
+    #distribute_rewards : () -> ();
+    #admin_flush_pending_team_fee : () -> ();
+    #admin_set_debug_mode : () -> Bool;
+    #admin_set_max_events : () -> Nat;
+    #admin_clear_events : () -> ();
+  }) : Bool {
+    switch (method) {
+      case (#status _) true;
+      case (#cycle_status _) true;
+      case (#get_nonzero_accounts_page _) true;
+      case (#get_distribution_history _) true;
+      case (#get_distribution_snapshot _) true;
+      case (#get_recent_snapshots _) true;
+      case (#get_distribution_timer_info _) true;
+      case (#get_team_fee_config _) true;
+      case (#get_team_fee_records _) true;
+      case (#get_team_fee_record _) true;
+      case (#get_team_fee_stats _) true;
+      case (#get_token_cycle_status _) true;
+      case (#get_recent_team_fee_records _) true;
+      case (#get_events _) true;
+      case (#get_recent_events _) true;
+      case (#get_event _) true;
+      case (#get_events_range _) true;
+      case (#get_events_count _) true;
+      case (#get_events_by_type _) true;
+      case (#get_events_page _) true;
+      case (#calculate_estimated_rewards _) true;
+      case _ false;
+    };
+  };
+
+  system func inspect({
+    caller : Principal;
+    msg : {
+      // ---- query methods (public reads) ----
+      #status : () -> ();
+      #cycle_status : () -> ();
+      #get_nonzero_accounts_page : () -> (Nat, Nat);
+      #get_distribution_history : () -> (?Nat, ?Nat);
+      #get_distribution_snapshot : () -> Nat;
+      #get_recent_snapshots : () -> (Nat, ?Nat);
+      #get_distribution_timer_info : () -> ();
+      #get_team_fee_config : () -> ();
+      #get_team_fee_records : () -> (?Nat, ?Nat);
+      #get_team_fee_record : () -> Nat;
+      #get_team_fee_stats : () -> ();
+      #get_token_cycle_status : () -> ();
+      #get_recent_team_fee_records : () -> (Nat, ?Nat);
+      #get_events : () -> (?Nat, ?Nat, { #No; #Yes });
+      #get_recent_events : () -> (Nat, ?Nat);
+      #get_event : () -> Nat;
+      #get_events_range : () -> (Int, Int, ?Nat, ?Nat);
+      #get_events_count : () -> ();
+      #get_events_by_type : () -> (Types.EventTypeFilter, ?Nat, ?Nat, { #No; #Yes });
+      #get_events_page : () -> (Nat, Nat);
+      #calculate_estimated_rewards : () -> (Nat, Nat, Nat);
+
+      // ---- update methods ----
+      #fetch_and_analyze : () -> ();
+      #admin_set_owner : () -> Principal;
+      #admin_set_token_canister : () -> Principal;
+      #admin_set_parallel_transfer_limit : () -> Nat;
+      #admin_set_min_reward_threshold : () -> Nat;
+      #admin_set_team_fee_account : () -> Account;
+      #admin_remove_team_fee_account : () -> ();
+      #admin_start_token_cycle_timer : () -> ();
+      #admin_stop_token_cycle_timer : () -> ();
+      #admin_set_token_auto_topup : () -> Bool;
+      #admin_set_token_min_cycles : () -> Nat;
+      #admin_set_token_topup_amount : () -> Nat;
+      #admin_set_icp_canister : () -> Principal;
+      #admin_configure_swap : () -> (Principal, Principal, Nat, Nat);
+      #admin_set_swap_zero_for_one : () -> Bool;
+      #admin_set_pool_canister : () -> Principal;
+      #admin_migrate_dex_to_pool : () -> ();
+      #admin_set_token_fees : () -> (Nat, Nat);
+      #admin_start_balance_sync_timer : () -> ();
+      #admin_stop_balance_sync_timer : () -> ();
+      #admin_set_balance_sync_interval : () -> Nat;
+      #admin_reset_sync_index : () -> ();
+      #admin_set_sync_index : () -> Nat;
+      #admin_start_distribution_timer : () -> ();
+      #admin_stop_distribution_timer : () -> ();
+      #admin_set_distribution_interval : () -> Nat;
+      #admin_start_swap_timer : () -> ();
+      #admin_stop_swap_timer : () -> ();
+      #admin_set_auto_topup_enabled : () -> Bool;
+      #admin_set_min_cycles_threshold : () -> Nat;
+      #admin_set_topup_amount_cycles : () -> Nat;
+      #admin_set_min_icp_reserve : () -> Nat;
+      #admin_set_target_canister_for_topup : () -> Principal;
+      #get_can_cycles : () -> Principal;
+      #admin_retry_pending_topup : () -> ();
+      #check_and_topup_cycles : () -> ();
+      #admin_retry_rollback : () -> ();
+      #admin_tick : () -> ();
+      #swap : () -> (SwapDirection, Nat);
+      #get_rewards_preview : () -> (Nat, Nat);
+      #distribute_rewards : () -> ();
+      #admin_flush_pending_team_fee : () -> ();
+      #admin_set_debug_mode : () -> Bool;
+      #admin_set_max_events : () -> Nat;
+      #admin_clear_events : () -> ();
+    }
+  }) : Bool {
+    if (is_query_method(msg)) {
+      // REJECT: Query method submitted as update ingress call (DOS protection)
+      // Query methods should ONLY use the free query ingress path, never replication
+      false;
+    } else {
+      // Update method: owner or controller only. Anonymous is never either.
+      caller == owner or Principal.isController(caller);
+    };
+  };
+
   // === Structured Logging System ===
   
   // Log debug messages (only if debug_mode is enabled)
@@ -324,11 +525,12 @@ shared persistent actor class Indexer () = this {
   };
 
   // Fetches latest missing transactions (with fallback), then returns all valid accounts and balances
-  public shared func fetch_and_analyze() : async {
+  public shared ({caller}) func fetch_and_analyze() : async {
     firstIndex : Nat;
     logLength : Nat;
     accounts : [{ account : Account; balance : Nat }];
   } {
+    assert_owner(caller);
     // 1. Safe Force Sync: Try to get latest data, but don't crash if network is down
     try {
       ignore await step(max_per_tick);
@@ -340,13 +542,17 @@ shared persistent actor class Indexer () = this {
         null
       );
     };
-    
+
+    // A failed step may have changed balances before throwing. Refresh the
+    // tracked count on both the success and fallback paths.
+    tracked_account_count := purge_untracked_balances();
+
     // 2. Prepare buffer for Candid-compatible Array
     let out = Buffer.Buffer<{ account : Account; balance : Nat }>(balances.size());
     
     // 3. Filter and format the data directly from our perfectly synced memory
     for ((account, balance) in balances.entries()) {
-      // should_track_account hides blacklisted bots and the indexer itself
+      // should_track_account hides canisters and the indexer itself
       if (should_track_account(account) and balance > 0) {
         out.add({ account = account; balance = balance });
       };
@@ -375,135 +581,25 @@ shared persistent actor class Indexer () = this {
     );
   };
 
-  public shared ({ caller }) func admin_set_token(p : Principal) : async () {
+  /// Set the token canister ID for cycle monitoring, balance syncing, and reward distribution
+  public shared ({ caller }) func admin_set_token_canister(canister_id : Principal) : async () {
     assert_owner(caller);
     let oldToken = token_canister;
-    token_canister := ?p;
+    token_canister := ?canister_id;
+    token_canister_id := ?canister_id;
     log_event(
       #ConfigChanged({
-        setting = "token_canister";
-        oldValue = switch (oldToken) { case (?t) Principal.toText(t); case (null) "null" };
-        newValue = Principal.toText(p);
+        setting = "token_canister_id";
+        oldValue = switch (oldToken) {
+          case (?id) Principal.toText(id);
+          case (null) "null";
+        };
+        newValue = Principal.toText(canister_id);
       }),
       null,
-      ?caller
+      ?caller,
     );
   };
-
-  public shared ({caller}) func admin_blacklist_add(principals: [Principal]): async() {
-    assert_owner(caller);
-
-    var addedAddresses = "";
-    var skippedAddresses = ""; 
-
-    for (p in principals.vals()) {
-      if (is_blacklisted([p])) {
-        if (skippedAddresses != "") { skippedAddresses #= ", "; };
-        skippedAddresses #= Principal.toText(p);
-      } else {
-        if (addedAddresses != "") { addedAddresses #= ", "; };
-        addedAddresses #= Principal.toText(p);
-
-        reward_blacklist := Trie.put<Principal, Bool>(
-          reward_blacklist, 
-          { key = p; hash = Principal.hash(p) }, 
-          Principal.equal, 
-          true
-        ).0;
-      };
-    };
-
-    if (addedAddresses != "") {
-      log_event(
-        #ConfigChanged({
-          setting = "reward_blacklist";
-          oldValue = "updated";
-          newValue = addedAddresses; 
-        }),
-        null,
-        ?caller
-      );
-    };
-    if (skippedAddresses != "") {
-      log_event(
-        #Info({ message = Types.Errors.PRINCIPAL_ALREADY_BLACKLISTED }),
-        ?skippedAddresses, 
-        ?caller
-      );
-    };
-  };
-
-  public shared ({caller}) func admin_blacklist_remove(principals: [Principal]): async() {
-    assert_owner(caller);
-
-    var removedAddresses = "";
-    var skippedAddresses = ""; 
-
-    for (p in principals.vals()) {
-      if (not is_blacklisted([p])) {
-        if (skippedAddresses != "") { skippedAddresses #= ", "; };
-        skippedAddresses #= Principal.toText(p);
-      } else {
-        if (removedAddresses != "") { removedAddresses #= ", "; };
-        removedAddresses #= Principal.toText(p);
-
-        reward_blacklist := Trie.remove<Principal, Bool>(
-          reward_blacklist, 
-          { key = p; hash = Principal.hash(p) }, 
-          Principal.equal
-        ).0;
-      };
-    };
-    if(removedAddresses!="") {
-      log_event(
-        #ConfigChanged({
-          setting = "reward_blacklist_removal";
-          oldValue = "Prior Blacklist State"; 
-          newValue = removedAddresses; 
-        }),
-        null,
-        ?caller
-      );
-    };
-    if (skippedAddresses != "") {
-      log_event(
-        #Info({ message = Types.Errors.PRINCIPAL_NOT_BLACKLISTED}),
-        ?skippedAddresses, 
-        ?caller
-      );
-    };
-  };
-
-
-  // === Reward Distribution Configuration ===
-  public shared ({ caller }) func admin_set_distribution_batch_size(size : Nat) : async () {
-    assert_owner(caller);
-    if (size == 0) { D.trap(Types.Errors.BATCH_SIZE_ZERO); };
-    let oldSize = distribution_batch_size;
-    distribution_batch_size := size;
-    log_event(
-      #ConfigChanged({
-        setting = "distribution_batch_size";
-        oldValue = Nat.toText(oldSize);
-        newValue = Nat.toText(size);
-      }),
-      null,
-      ?caller
-    );
-  };
-
-  // === Reward Blacklist Helpers ===
-  // Checks if any principal from the input array exists in the blacklist Trie  
-  private func is_blacklisted(principals: [Principal]) : Bool {
-    for (p in principals.vals()) {
-      let key = { key = p; hash = Principal.hash(p) };
-      if (Trie.find<Principal, Bool>(reward_blacklist, key, Principal.equal) != null) {
-        return true; 
-      };
-    };
-    false;
-  };
-
 
   /// Configure the maximum number of parallel ICP transfers per batch
   /// 
@@ -591,27 +687,6 @@ shared persistent actor class Indexer () = this {
     );
   };
 
-  /// Set team fee percentage in basis points
-  /// Examples: 50 = 0.5%, 100 = 1%, 200 = 2%
-  /// Set to 0 to disable fees while keeping account configured
-  public shared ({ caller }) func admin_set_team_fee_percentage(basisPoints : Nat) : async () {
-    assert_owner(caller);
-    if (basisPoints > 1000) { 
-      D.trap("Team fee percentage too high (max 10% = 1000 basis points)"); 
-    };
-    let oldPercentage = team_fee_percentage;
-    team_fee_percentage := basisPoints;
-    log_event(
-      #ConfigChanged({
-        setting = "team_fee_percentage";
-        oldValue = Nat.toText(oldPercentage);
-        newValue = Nat.toText(basisPoints);
-      }),
-      null,
-      ?caller
-    );
-  };
-
   // === Token Cycle Auto Top-up Admin Functions ===
   
   /// Start the token cycle monitoring timer (runs every 60 seconds)
@@ -667,22 +742,6 @@ shared persistent actor class Indexer () = this {
         setting = "token_auto_topup_enabled";
         oldValue = if (oldValue) "true" else "false";
         newValue = if (enabled) "true" else "false";
-      }),
-      null,
-      ?caller
-    );
-  };
-
-  /// Set the token canister ID for cycle monitoring
-  public shared ({ caller }) func admin_set_token_canister_id(canister_id : Principal) : async () {
-    assert_owner(caller);
-    let oldId = token_canister_id;
-    token_canister_id := ?canister_id;
-    log_event(
-      #ConfigChanged({
-        setting = "token_canister_id";
-        oldValue = switch (oldId) { case (?id) Principal.toText(id); case (null) "null" };
-        newValue = Principal.toText(canister_id);
       }),
       null,
       ?caller
@@ -749,30 +808,12 @@ shared persistent actor class Indexer () = this {
     icp_canister_id := ?icp_canister;
     swap_threshold_amount := swap_threshold;
     swap_interval_minutes := swap_interval_minutes_param;
-    purge_untracked_balances();
+    tracked_account_count := purge_untracked_balances();
     log_event(
       #ConfigChanged({
         setting = "swap_config";
         oldValue = "updated";
         newValue = "pool: " # Principal.toText(dex_canister);
-      }),
-      null,
-      ?caller
-    );
-  };
-
-  public shared ({ caller }) func admin_set_swap_burn_rate_percent(ratePercent : Nat) : async () {
-    assert_owner(caller);
-    if (ratePercent >= 100) {
-      D.trap("Swap burn rate must be less than 100%");
-    };
-    let oldRate = swap_burn_rate_percent;
-    swap_burn_rate_percent := ratePercent;
-    log_event(
-      #ConfigChanged({
-        setting = "swap_burn_rate_percent";
-        oldValue = Nat.toText(oldRate);
-        newValue = Nat.toText(ratePercent);
       }),
       null,
       ?caller
@@ -795,11 +836,13 @@ shared persistent actor class Indexer () = this {
   };
 
   public shared ({ caller }) func admin_set_pool_canister(pool : Principal) : async () {
-    assert_owner(caller);
+    if (caller != owner and not Principal.isController(caller)) {
+      D.trap("Unauthorized");
+    };
     let oldPool = pool_canister_id;
     pool_canister_id := ?pool;
     dex_canister_id := ?pool;  // Keep for backward compatibility (DEPRECATED)
-    purge_untracked_balances();
+    tracked_account_count := purge_untracked_balances();
     log_event(
       #ConfigChanged({
         setting = "pool_canister";
@@ -948,35 +991,39 @@ shared persistent actor class Indexer () = this {
 
   // Internal callback for balance sync timer
   private func balance_sync_timer_callback() : async () {
+    // An idle tick changes nothing in balances, so it skips the O(n) purge.
+    // A failed tick still purges: it may have written some balances before failing.
+    var balancesChanged = true;
     try {
       let result = await step(max_per_tick);
-      
+      balancesChanged := result.transactionsProcessed > 0;
+
       // Reset failure counter on successful sync
-      sync_fail_streak := 0; 
-      
+      sync_fail_streak := 0;
+
       // [LOG OPTIMIZATION]: Only log when there is actual activity.
       // Idle ticks (transactionsProcessed = 0, accountsSynced = 0) are skipped
       // to prevent log spam and preserve space for important events.
       if (result.transactionsProcessed > 0 or result.accountsSynced > 0) {
         log_event(
-          #BalanceSyncCompleted({ 
-            accountsSynced = result.accountsSynced; 
-            transactionsProcessed = result.transactionsProcessed; 
-            lastIndex = lastProcessedIndex; 
-          }), 
+          #BalanceSyncCompleted({
+            accountsSynced = result.accountsSynced;
+            transactionsProcessed = result.transactionsProcessed;
+            lastIndex = lastProcessedIndex;
+          }),
           ?("Automatic sync from timer.\nTracked accounts: " # Nat.toText(balances.size())),
           null
         );
       };
     } catch (e) {
       sync_fail_streak += 1;
-      
+
       log_event(
-        #Error({ message = "Balance sync failed: " # Error.message(e) }),
+        #BalanceSyncFailed({ error = Error.message(e) }),
         ?("Consecutive failures: " # Nat.toText(sync_fail_streak)),
         null
       );
-      
+
       // Auto-pause mechanism: Halt reward distribution if balances are severely out of sync.
       // Prevents distributing rewards based on stale account balances after 3 consecutive failures.
       if (sync_fail_streak >= 3) {
@@ -988,7 +1035,9 @@ shared persistent actor class Indexer () = this {
         );
       };
     };
-    purge_untracked_balances();
+    if (balancesChanged) {
+      tracked_account_count := purge_untracked_balances();
+    };
   };
 
   // === Distribution Timer (backward compatibility wrappers) ===
@@ -1203,24 +1252,6 @@ shared persistent actor class Indexer () = this {
         setting = "target_canister_for_topup";
         oldValue = switch (oldValue) { case (?p) Principal.toText(p); case (null) "null" };
         newValue = Principal.toText(canister);
-      }),
-      null,
-      ?caller
-    );
-  };
-
-  public shared ({ caller }) func admin_set_reduced_burn_rate_percent(ratePercent : Nat) : async () {
-    assert_owner(caller);
-    if (ratePercent >= swap_burn_rate_percent) {
-      D.trap("Reduced burn rate must be less than normal burn rate (" # Nat.toText(swap_burn_rate_percent) # "%)");
-    };
-    let oldValue = reduced_burn_rate_percent;
-    reduced_burn_rate_percent := ratePercent;
-    log_event(
-      #ConfigChanged({
-        setting = "reduced_burn_rate_percent";
-        oldValue = Nat.toText(oldValue);
-        newValue = Nat.toText(ratePercent);
       }),
       null,
       ?caller
@@ -2550,7 +2581,9 @@ shared persistent actor class Indexer () = this {
 
   // Manual tick (call from a scheduler every minute)
   public shared ({caller}) func admin_tick() : async () {
+    assert_owner(caller);
     let result = await step(max_per_tick);
+    tracked_account_count := purge_untracked_balances();
     
     log_event(#BalanceSyncCompleted({ 
       accountsSynced = result.accountsSynced; 
@@ -2594,7 +2627,7 @@ shared persistent actor class Indexer () = this {
     direction : SwapDirection,
     amount : Nat
   ) : async ManualSwapResult {
-
+    assert_owner(caller);
 
     let directionName = switch (direction) {
       case (#ICGToICP) "ICG → ICP";
@@ -3005,35 +3038,67 @@ shared persistent actor class Indexer () = this {
   };
 
   // One indexing step
-  private func step(maxPerTick : Nat) : async { accountsSynced : Nat; transactionsProcessed : Nat } {
-    let token = switch (token_canister) { case (?t) t; case (null) return { accountsSynced = 0; transactionsProcessed = 0 } };
+  private func step(maxPerTick : Nat) : async {
+    accountsSynced : Nat;
+    transactionsProcessed : Nat;
+  } {
+    let token = switch (token_canister) {
+      case (?t) t;
+      case (null) return { accountsSynced = 0; transactionsProcessed = 0 };
+    };
     let svc : Token = actor (Principal.toText(token));
-    let start : Nat = switch (lastProcessedIndex) { case (null) 0; case (?i) i + 1 };
-    if (maxPerTick == 0) return { accountsSynced = 0; transactionsProcessed = 0 };
+    let start : Nat = switch (lastProcessedIndex) {
+      case (null) 0;
+      case (?i) i + 1;
+    };
+    if (maxPerTick == 0) return {
+      accountsSynced = 0;
+      transactionsProcessed = 0;
+    };
     let resp = await svc.get_transactions({ start = start; length = maxPerTick });
 
     // Deduplicate accounts in this batch to minimize downstream balance queries
     let touched = Buffer.Buffer<Account>(16);
+    // Sized for a normal tick (up to 16 transfers); a burst grows it by doubling
+    let seen = HashMap.HashMap<Account, ()>(500, AccountUtils.accountEq, AccountUtils.accountHash);
+
     for (t in resp.transactions.vals()) {
-      switch (t.mint) { case (?m) { addUnique(touched, m.to) }; case (null) {} };
-      switch (t.transfer) { case (?x) { addUnique(touched, x.from); addUnique(touched, x.to) }; case (null) {} };
-      switch (t.burn) { case (?b) { addUnique(touched, b.from) }; case (null) {} };
+      switch (t.mint) { case (?m) { addUnique(touched, seen, m.to) }; case (null) {} };
+      switch (t.transfer) {
+        case (?x) { addUnique(touched, seen, x.from); addUnique(touched, seen, x.to) };
+        case (null) {};
+      };
+      switch (t.burn) {
+        case (?b) { addUnique(touched, seen, b.from) };
+        case (null) {};
+      };
     };
 
     if (touched.size() > 0) {
       let accounts = Buffer.toArray(touched);
       // ICRC-4 limit safeguard
       // Heavy traffic: Token canister trap if we request > 200 balances at once, so we chunk accounts to avoid exceeding canister limits and prevent traps
-      let batchSize : Nat = 200; 
-      // Use our generic chunking utility to fetch balances safely (max 200 per call)
-      await process_in_chunks<Account>(accounts, batchSize, func(chunk: [Account]) : async() {
-        let balancesArr = await svc.icrc4_balance_of_batch({ accounts = chunk });
-        var i : Nat = 0;
-        while (i < chunk.size()) {
-          balances.put(chunk[i], balancesArr[i]);
-          i += 1;
-        };
-      });
+      // [User Optimization]: Token canister max balances raised to 1000, so we can fetch 1000 at a time!
+      let batchSize : Nat = 1000;
+      // Use our generic chunking utility to fetch balances safely (max 1000 per call)
+      await process_in_chunks<Account>(
+        accounts,
+        batchSize,
+        func(chunk : [Account]) : async () {
+          let balancesArr = await svc.icrc4_balance_of_batch({
+            accounts = chunk;
+          });
+          var i : Nat = 0;
+          while (i < chunk.size()) {
+            if (should_track_account(chunk[i])) {
+              balances.put(chunk[i], balancesArr[i]);
+            } else {
+              ignore balances.remove(chunk[i]);
+            };
+            i += 1;
+          };
+        },
+      );
     };
     // Update cursors if we actually processed anything
     if (resp.transactions.size() > 0) {
@@ -3042,11 +3107,14 @@ shared persistent actor class Indexer () = this {
     };
     let syncedCount = touched.size();
     let processedCount = resp.transactions.size();
-    return { accountsSynced = syncedCount; transactionsProcessed = processedCount };
+    return {
+      accountsSynced = syncedCount;
+      transactionsProcessed = processedCount;
+    };
   };
 
   // === Read APIs ===
-  public shared query func status() : async {
+  public shared query ({ caller }) func status() : async {
     token : ?Principal;
     lastIndex : ?Nat;
     accounts : Nat;
@@ -3073,16 +3141,11 @@ shared persistent actor class Indexer () = this {
     distributionRound : Nat;
     streakSyncFails : Nat;
   } {
-    var count : Nat = 0; 
-    for ((account, _) in balances.entries()) { 
-      if (should_track_account(account)) { 
-        count += 1; 
-      }; 
-    };
+    guard_query(caller);
     {
       token = token_canister;
       lastIndex = lastProcessedIndex;
-      accounts = count;
+      accounts = tracked_account_count;
       updatedAtNanos = last_updated_at_nanos;
       dexCanister = dex_canister_id;
       poolCanister = pool_canister_id;
@@ -3099,7 +3162,7 @@ shared persistent actor class Indexer () = this {
       distributionTimerRunning = distribution_timer_running;
       distributionIntervalMinutes = distribution_interval_minutes;
       swapTimerRunning = swap_timer_running;
-      distributionBatchSize = distribution_batch_size;
+      distributionBatchSize = parallel_transfer_limit;
       parallelTransferLimit = parallel_transfer_limit;
       minRewardThreshold = min_reward_threshold;
       lastDistributionTimestamp = last_distribution_timestamp;
@@ -3109,7 +3172,7 @@ shared persistent actor class Indexer () = this {
   };
 
   // Query function for cycle management metrics
-  public shared query func cycle_status() : async {
+  public shared query ({ caller }) func cycle_status() : async {
     autoTopupEnabled : Bool;
     minCyclesThreshold : Nat;
     topupAmountCycles : Nat;
@@ -3120,6 +3183,7 @@ shared persistent actor class Indexer () = this {
     cycleTopupCount : Nat;
     reducedBurnRatePercent : Nat;
   } {
+    guard_query(caller);
     {
       autoTopupEnabled = auto_topup_enabled;
       minCyclesThreshold = min_cycles_threshold;
@@ -3133,55 +3197,20 @@ shared persistent actor class Indexer () = this {
     }
   };
 
-  // Public test/utility function: get ICPSwap quote
-  // Note: This is a convenience function for testing. Use get_swap_quote() internally.
-  // Changed from 'shared query' to 'shared' because we need to await the quote call
-  public shared func get_swap_quote_test(amount : Nat, zero : ?Bool) : async Nat {
-    // Ensure pool is configured
-    let pool = switch (pool_canister_id) {
-      case (?p) p;
-      case (null) {
-        switch (dex_canister_id) { case (?d) d; case (null) return 0 };
-      };
-    };
-
-    // Decide direction: use provided or default
-    let direction = switch (zero) { case (?z) z; case (null) swap_zero_for_one };
-
-    // Call ICPSwap quote (query)
-    let poolSvc : SwapPool = actor (Principal.toText(pool));
-    let amountText = Nat.toText(amount);
-    let res = await poolSvc.quote({ amountIn = amountText; zeroForOne = direction; amountOutMinimum = "0" } : SwapArgs);
-    switch (res) { case (#ok(out)) out; case (#err(_)) 0 };
-  };
-
-  // Get ICP balance of indexer canister
-  public shared func get_icp_balance() : async Nat {
-    switch (icp_canister_id) {
-      case (?icp) {
-        let icpLedger : ICPLedger = actor (Principal.toText(icp));
-        let indexerAccount : Account = {
-          owner = Principal.fromActor(this);
-          subaccount = null;
-        };
-        await icpLedger.icrc1_balance_of(indexerAccount);
-      };
-      case (null) { 0 };
-    };
-  };
-
   // Query helpers now in QueryHelpers module
-  public shared query func get_nonzero_accounts_page(offset : Nat, limit : Nat) : async [{ account : Account; balance : Nat }] {
+  public shared query ({ caller })func get_nonzero_accounts_page(offset : Nat, limit : Nat) : async [{ account : Account; balance : Nat }] {
+    assert_owner(caller);
     QueryHelpers.get_accounts_page(balances, offset, limit);
   };
 
   // Get paginated preview of accounts with ICG balances and calculated ICP rewards
-  public shared func get_rewards_preview(offset : Nat, limit : Nat) : async {
+  public shared ({caller}) func get_rewards_preview(offset : Nat, limit : Nat) : async {
     availableICP : Nat;
     totalUserBalances : Nat;
     accounts : [{ account : Account; balance : Nat; reward : Nat }];
     totalAccounts : Nat;
   } {
+    assert_owner(caller);
     let icpCanister = switch (icp_canister_id) {
       case (?icp) icp;
       case (null) {
@@ -3216,22 +3245,42 @@ shared persistent actor class Indexer () = this {
     };
 
     let feePerTransfer : Nat = 10_000;
-    // Collect all accounts with balances and calculate ICP rewards
-    let tmp = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
-    
+    type RewardRow = { account : Account; balance : Nat; reward : Nat };
+
+    // Top-K selection instead of a full sort: keep only the k = offset + limit
+    // highest rewards in a min-heap while scanning. O(n log k) time, O(k) memory,
+    // and every account is considered, so the page is always the true top slice.
+    let maxPreviewLimit : Nat = 200;
+    let pageLimit = Nat.min(limit, maxPreviewLimit);
+    let k = offset + pageLimit;
+    let topK = Heap.Heap<RewardRow>(func(a, b) { Nat.compare(a.reward, b.reward) });
+    var kept : Nat = 0;
+    var total : Nat = 0;
+
     for ((account, balance) in balances.entries()) {
       if (should_track_account(account) and balance > 0 and totalUserBalances > 0) {
-        // Calculate proportional ICP reward using DistributionCalculations module
         let icpReward = get_user_total_icp_reward(account, balance, totalUserBalances, availableICP);
         if (icpReward.total > feePerTransfer + min_reward_threshold) {
-          let netReward = icpReward.total - feePerTransfer;
-          tmp.add({ account = account; balance = balance; reward = netReward });
+          total += 1;
+          let row : RewardRow = { account = account; balance = balance; reward = icpReward.total - feePerTransfer };
+          if (kept < k) {
+            topK.put(row);
+            kept += 1;
+          } else {
+            switch (topK.peekMin()) {
+              case (?smallest) {
+                if (row.reward > smallest.reward) {
+                  ignore topK.removeMin();
+                  topK.put(row);
+                };
+              };
+              case (null) {};
+            };
+          };
         };
       };
     };
 
-    let total = tmp.size();
-    
     if (offset >= total) {
       return {
         availableICP = availableICP;
@@ -3241,24 +3290,20 @@ shared persistent actor class Indexer () = this {
       };
     };
 
-    // Sort by reward amount in descending order
-    let allAccounts = Buffer.toArray(tmp);
-    let sortedAccounts = Array.sort<{ account : Account; balance : Nat; reward : Nat }>(
-      allAccounts,
-      func(a, b) : { #less; #equal; #greater } {
-        if (a.reward > b.reward) { #less }
-        else if (a.reward < b.reward) { #greater }
-        else { #equal }
-      }
-    );
+    // Drain the heap: removeMin yields ascending order, so index (kept-1-j) is the j-th highest
+    let ascending = Buffer.Buffer<RewardRow>(kept);
+    label drain loop {
+      switch (topK.removeMin()) {
+        case (?row) ascending.add(row);
+        case (null) break drain;
+      };
+    };
 
-    // Paginate results
-    let endExclusive = Nat.min(total, offset + limit);
-    let out = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(endExclusive - offset);
-    var i : Nat = offset;
-    while (i < endExclusive) {
-      out.add(sortedAccounts[i]);
-      i += 1;
+    let out = Buffer.Buffer<RewardRow>(kept - offset);
+    var j : Nat = offset;
+    while (j < kept) {
+      out.add(ascending.get(kept - 1 - j));
+      j += 1;
     };
 
     {
@@ -3269,9 +3314,9 @@ shared persistent actor class Indexer () = this {
     };
   };
 
-  private func addUnique(buf : Buffer.Buffer<Account>, acc : Account) : () {
+  private func addUnique(buf : Buffer.Buffer<Account>, seen : HashMap.HashMap<Account, ()>, acc : Account) : () {
     if (should_track_account(acc)) {
-      AccountUtils.addUnique(buf, acc);
+      AccountUtils.addUnique(buf, seen, acc);
     } else {
       ignore balances.remove(acc);
     };
@@ -3291,10 +3336,15 @@ shared persistent actor class Indexer () = this {
   ///   * Derived from public keys
   ///   * Examples: "eiv3a-p7fkw-...", "3rumk-veqtb-..."
   /// 
-  /// - Canister principals: Less than 29 bytes (typically ~10 bytes)
+  /// - Canister principals: 10 bytes
   ///   * Assigned by the IC
   ///   * Examples: "udbuc-haaaa-...", "qbrg2-kaaaa-..."
   /// 
+  /// Assumption: this length check relies on the IC's current behaviour of assigning
+  /// 10-byte canister IDs. The spec does not fix the length of canister IDs (class byte
+  /// 0x01); a 29-byte one would be treated as a user. Signed users are always 29 bytes
+  /// (SHA-224 of the public key + class byte 0x02), so no user is misclassified.
+  ///
   /// This distinction is critical for reward distribution - we only distribute
   /// rewards to real users, not to smart contracts/canisters.
   /// 
@@ -3303,6 +3353,13 @@ shared persistent actor class Indexer () = this {
   private func is_canister_principal(p : Principal) : Bool {
     let blob = Principal.toBlob(p);
     blob.size() < 29
+  };
+
+  // Queries are free only when called from a wallet; calls from other canisters are paid by us
+  private func guard_query(caller : Principal) {
+    if (not Principal.isAnonymous(caller) and is_canister_principal(caller)) {
+      D.trap("Inter-canister query calls are not allowed");
+    };
   };
 
   /// Determine if an account should be tracked for reward distribution
@@ -3348,19 +3405,27 @@ shared persistent actor class Indexer () = this {
       case (null) {};
     };
 
-    if (is_blacklisted([account.owner])){
-      return false;
-    };
-    
     // Allow user principals (29 bytes)
     true;
   };
 
-  private func purge_untracked_balances() : () {
+  // Count without purging; only postupgrade uses it, since it must not remove balances
+  private func update_tracked_account_count() : () {
+    var count : Nat = 0;
+    for ((account, _) in balances.entries()) {
+      if (should_track_account(account)) {
+        count += 1;
+      };
+    };
+    tracked_account_count := count;
+  };
+
+  // Removes untracked accounts and settled zero balances; returns how many accounts remain (all tracked)
+  private func purge_untracked_balances() : Nat {
     let toRemove = Buffer.Buffer<Account>(8);
     for ((account, balance) in balances.entries()) {
       if (not should_track_account(account)) {
-        // Always remove untracked accounts (canisters, blacklisted, self)
+        // Always remove untracked accounts (canisters, self)
         toRemove.add(account);
       } else if (balance == 0) {
         // [FIX]: Only purge zero-balance user accounts if they have NO pending rewards.
@@ -3381,6 +3446,7 @@ shared persistent actor class Indexer () = this {
     for (account in toRemove.vals()) {
       ignore balances.remove(account);
     };
+    balances.size();
   };
 
   // Distribute ICP rewards proportionally based on user ICG balances (chunked implementation)
@@ -3890,44 +3956,39 @@ shared persistent actor class Indexer () = this {
   };
   
   // Query all distribution snapshots (most recent first)
-  public query func get_distribution_history() : async [DistributionSnapshot] {
-    // Reverse to show most recent first
-    let reversed = Buffer.Buffer<DistributionSnapshot>(distribution_snapshots.size());
-    var i = distribution_snapshots.size();
-    while (i > 0) {
-      i -= 1;
-      reversed.add(distribution_snapshots[i]);
-    };
-    Buffer.toArray(reversed);
+  public query ({ caller }) func get_distribution_history(offset : ?Nat, limit : ?Nat) : async [DistributionSnapshot] {
+    guard_query(caller);
+    let n = distribution_snapshots.size();
+    if (no_paging(offset, limit, false)) return newest_first_page(distribution_snapshots, 0, n);
+    newest_first_page(distribution_snapshots, Option.get(offset, 0), page_count(limit, false, n));
   };
   
   // Get specific distribution snapshot by round
-  public query func get_distribution_snapshot(round : Nat) : async ?DistributionSnapshot {
+  public query ({ caller }) func get_distribution_snapshot(round : Nat) : async ?DistributionSnapshot {
+    guard_query(caller);
     Array.find<DistributionSnapshot>(distribution_snapshots, func(s) { s.round == round });
   };
   
   // Get recent snapshots (last N)
-  public query func get_recent_snapshots(limit : Nat) : async [DistributionSnapshot] {
-    let count = if (distribution_snapshots.size() > limit) { limit } else { distribution_snapshots.size() };
-    let result = Buffer.Buffer<DistributionSnapshot>(count);
-    var i = distribution_snapshots.size();
-    var added = 0;
-    while (i > 0 and added < count) {
-      i -= 1;
-      result.add(distribution_snapshots[i]);
-      added += 1;
-    };
-    Buffer.toArray(result);
+  // limit  — max snapshots to return (0 = server default max)
+  // offset — skip this many from the newest (omit for first page)
+  public query ({ caller }) func get_recent_snapshots(
+    limit  : Nat,   // max snapshots; 0 = server default
+    offset : ?Nat,  // snapshots to skip from newest (omit for page 1)
+  ) : async [DistributionSnapshot] {
+    guard_query(caller);
+    newest_first_page(distribution_snapshots, Option.get(offset, 0), clamp_page_limit(limit));
   };
   
   // Get distribution timer information for countdown
-  public query func get_distribution_timer_info() : async {
+  public query ({ caller }) func get_distribution_timer_info() : async {
     nextDistributionTime : Int;
     secondsRemaining : Nat;
     distributionIntervalMinutes : Nat;
     isTimerRunning : Bool;
     lastDistributionTime : Int;
   } {
+    guard_query(caller);
     let now = Time.now();
     let intervalNanos = Int.abs(distribution_interval_minutes * 60 * 1_000_000_000);
     
@@ -3959,13 +4020,14 @@ shared persistent actor class Indexer () = this {
   };
   
   // Get team fee configuration
-  public query func get_team_fee_config() : async {
+  public query ({ caller }) func get_team_fee_config() : async {
     teamFeeAccount : ?Account;
     teamFeePercentage : Nat;
     teamFeePercentageDecimal : Text; // Human-readable (e.g., "0.5%")
     totalFeesCollected : Nat;
     isEnabled : Bool;
   } {
+    guard_query(caller);
     // Note on formatting: We divide by 100 so that 100 is treated as 1%.
     // Instead of using multiple 'if' statements for small numbers, 
     // we rely on simple integer division. Motoko naturally handles 
@@ -3996,19 +4058,22 @@ shared persistent actor class Indexer () = this {
   };
   
   // Get team fee record history
-  public query func get_team_fee_records() : async [TeamFeeRecord] {
-    team_fee_records
+  public query ({ caller }) func get_team_fee_records(offset : ?Nat, limit : ?Nat) : async [TeamFeeRecord] {
+    guard_query(caller);
+    if (no_paging(offset, limit, false)) return team_fee_records;
+    in_order_page(team_fee_records, Option.get(offset, 0), page_count(limit, false, team_fee_records.size()));
   };
   
   // Get team fee record for specific round
-  public query func get_team_fee_record(round : Nat) : async ?TeamFeeRecord {
+  public query ({ caller }) func get_team_fee_record(round : Nat) : async ?TeamFeeRecord {
+    guard_query(caller);
     Array.find<TeamFeeRecord>(team_fee_records, func(tfr) { tfr.round == round })
   };
 
   // === Token Cycle Auto Top-up Query Functions ===
   
   /// Get token cycle auto top-up status and statistics
-  public query func get_token_cycle_status() : async {
+  public query ({ caller }) func get_token_cycle_status() : async {
     timer_running : Bool;
     auto_topup_enabled : Bool;
     token_canister_id : ?Principal;
@@ -4020,6 +4085,7 @@ shared persistent actor class Indexer () = this {
     last_check : Int;
     failures : Nat;
   } {
+    guard_query(caller);
     {
       timer_running = token_cycle_timer_running;
       auto_topup_enabled = token_auto_topup_enabled;
@@ -4034,49 +4100,127 @@ shared persistent actor class Indexer () = this {
     }
   };
   
-  // Get recent team fee records
-  public query func get_recent_team_fee_records(limit : Nat) : async [TeamFeeRecord] {
-    let count = if (limit > team_fee_records.size()) {
-      team_fee_records.size()
-    } else {
-      limit
-    };
-    let result = Buffer.Buffer<TeamFeeRecord>(count);
-    var i = if (team_fee_records.size() > count) {
-      team_fee_records.size() - count
-    } else {
-      0
-    };
-    while (i < team_fee_records.size()) {
-      result.add(team_fee_records[i]);
-      i += 1;
-    };
-    Buffer.toArray(result);
+  // Get recent team fee records, newest first.
+  // limit  — max number of records to return (0 = server default max)
+  // offset — skip this many records from the newest end (for pagination; omit for first page)
+  public query ({ caller }) func get_recent_team_fee_records(
+    limit  : Nat,     // max records to return; 0 = server default
+    offset : ?Nat,    // records to skip from the newest (omit for page 1)
+  ) : async [TeamFeeRecord] {
+    guard_query(caller);
+    let n = team_fee_records.size();
+    let skip = Option.get(offset, 0);
+    if (skip >= n) return [];
+    let end = n - skip;
+    let count = Nat.min(clamp_page_limit(limit), end);
+    Array.subArray<TeamFeeRecord>(team_fee_records, end - count, count);
   };
   
   // === Event Log Query Functions ===
-  
-  // Event query functions now in LoggingHelpers module
-  public query func get_events() : async [Event] {
-    LoggingHelpers.get_events(event_log);
+
+  private func clamp_page_limit(limit : Nat) : Nat {
+    if (limit == 0 or limit > max_query_page_size) max_query_page_size else limit;
   };
-  
-  public query func get_recent_events(limit : Nat) : async [Event] {
-    LoggingHelpers.get_recent_events(event_log, limit);
+
+  // Optional paging shared by the list queries. With no options a method behaves as it always
+  // did. offset skips entries, limit sets the page size (0 or missing = max_query_page_size).
+  // get_events and get_events_by_type also take `all` (#Yes = everything from offset on). The
+  // options only cut a page out of the same list, in the same order, that the method returns
+  // without them. A reply is capped by the IC at about 2 MiB; `all` fails with an error past
+  // that, and paging still works.
+  private func no_paging(offset : ?Nat, limit : ?Nat, all : Bool) : Bool {
+    offset == null and limit == null and not all;
   };
-  
-  public query func get_event(id : Nat) : async ?Event {
+
+  private func page_count(limit : ?Nat, all : Bool, available : Nat) : Nat {
+    if (all) available else clamp_page_limit(Option.get(limit, 0));
+  };
+
+  // Page read from the end of `items` (newest first): offset 0 is the last element.
+  private func newest_first_page<T>(items : [T], offset : Nat, count : Nat) : [T] {
+    let n = items.size();
+    if (offset >= n) return [];
+    let take = Nat.min(count, n - offset);
+    Array.tabulate<T>(take, func(j) { items[n - 1 - offset - j] });
+  };
+
+  // Page in stored order: offset 0 is the first element.
+  private func in_order_page<T>(items : [T], offset : Nat, count : Nat) : [T] {
+    let n = items.size();
+    if (offset >= n) return [];
+    Array.subArray<T>(items, offset, Nat.min(count, n - offset));
+  };
+
+  // Events come back most-recent-first, so capping keeps the newest matches.
+  private func cap_events(events : [Event]) : [Event] {
+    if (events.size() > max_query_page_size) Array.subArray(events, 0, max_query_page_size) else events;
+  };
+
+  // Most recent first. Without options: the newest max_query_page_size events.
+  public query ({ caller }) func get_events(offset : ?Nat, limit : ?Nat, all : { #No; #Yes }) : async [Event] {
+    guard_query(caller);
+    newest_first_page(event_log, Option.get(offset, 0), page_count(limit, all == #Yes, event_log.size()));
+  };
+
+  // Paginated, most-recent-first. offset 0 is the newest event. total is the log size.
+  // offset — 0-based position from the newest event
+  // limit  — page size (0 = server default max)
+  public query ({ caller }) func get_events_page(
+    offset : Nat,  // position from newest (0 = start from the latest)
+    limit  : Nat,  // page size; 0 = server default
+  ) : async { events : [Event]; total : Nat } {
+    guard_query(caller);
+    let n = event_log.size();
+    let pageLimit = clamp_page_limit(limit);
+    if (offset >= n) return { events = []; total = n };
+    let end = Nat.min(n, offset + pageLimit);
+    let out = Buffer.Buffer<Event>(end - offset);
+    var j : Nat = offset;
+    while (j < end) {
+      out.add(event_log[n - 1 - j]);
+      j += 1;
+    };
+    { events = Buffer.toArray(out); total = n };
+  };
+
+  // limit  — max events to return (0 = server default max)
+  // offset — skip this many from newest end (omit for first page)
+  public query ({ caller }) func get_recent_events(
+    limit  : Nat,   // max events; 0 = server default
+    offset : ?Nat,  // events to skip from newest (omit for page 1)
+  ) : async [Event] {
+    guard_query(caller);
+    newest_first_page(event_log, Option.get(offset, 0), clamp_page_limit(limit));
+  };
+
+  public query ({ caller }) func get_event(id : Nat) : async ?Event {
+    guard_query(caller);
     LoggingHelpers.get_event(event_log, id);
   };
-  
-  public query func get_events_range(startTime : Int, endTime : Int) : async [Event] {
-    LoggingHelpers.get_events_range(event_log, startTime, endTime);
+
+  // Without options: the newest max_query_page_size matches (unchanged behavior).
+  // offset / limit page through all matches, most recent first.
+  public query ({ caller }) func get_events_range(startTime : Int, endTime : Int, offset : ?Nat, limit : ?Nat) : async [Event] {
+    guard_query(caller);
+    if (no_paging(offset, limit, false)) return cap_events(LoggingHelpers.get_events_range(event_log, startTime, endTime));
+    let inRange = func(e : Event) : Bool { e.timestamp >= startTime and e.timestamp <= endTime };
+    LoggingHelpers.page_matching(event_log, inRange, Option.get(offset, 0), page_count(limit, false, event_log.size())).events;
   };
-  
-  public query func get_events_count() : async Nat {
+
+  public query ({ caller }) func get_events_count() : async Nat {
+    guard_query(caller);
     LoggingHelpers.get_events_count(event_log);
   };
-  
+
+  // offset / limit page through all matches; all = #Yes returns every match from offset on.
+  public query ({ caller }) func get_events_by_type(filter : Types.EventTypeFilter, offset : ?Nat, limit : ?Nat, all : { #No; #Yes }) : async [Event] {
+    guard_query(caller);
+    let everything = all == #Yes;
+    if (no_paging(offset, limit, everything)) return cap_events(LoggingHelpers.get_events_by_type(event_log, filter));
+    let ofType = func(e : Event) : Bool { LoggingHelpers.matches_type(e, filter) };
+    LoggingHelpers.page_matching(event_log, ofType, Option.get(offset, 0), page_count(limit, everything, event_log.size())).events;
+  };
+
   // Admin: Set debug mode
   public shared ({ caller }) func admin_set_debug_mode(enabled : Bool) : async () {
     assert_owner(caller);
@@ -4114,7 +4258,6 @@ shared persistent actor class Indexer () = this {
     assert_owner(caller);
     let count = event_log.size();
     event_log := [];
-    next_event_id := 0;
     log_event(#Info({ message = "Event log cleared" }), ?("Previous count: " # Nat.toText(count)), ?caller);
   };
 
@@ -4145,6 +4288,9 @@ shared persistent actor class Indexer () = this {
       accountEq,
       accountHash
     );
+
+    // Initialize tracked account count cache (counts only user accounts, not canisters)
+    update_tracked_account_count();
 
     // Restore pending rewards from snapshot
     // Without this, all pending rewards are lost on every upgrade
@@ -4219,7 +4365,7 @@ shared persistent actor class Indexer () = this {
   /// @param icpPriceUSD - Current ICP price in USD (e8s, 8 decimals)
   /// @param userBalanceICG - User's ICG token holdings (e8s, 8 decimals)
   /// @return Estimated reward calculation details
-  public shared func calculate_estimated_rewards(
+  public shared query ({ caller }) func calculate_estimated_rewards(
     volumeUSD : Nat,
     icpPriceUSD : Nat,
     userBalanceICG : Nat
@@ -4229,6 +4375,7 @@ shared persistent actor class Indexer () = this {
     userSharePercent : Nat;
     userDailyRewardICP : Nat;
   } {
+    guard_query(caller);
     // Validate inputs
     if (volumeUSD == 0 or icpPriceUSD == 0) {
       return {
