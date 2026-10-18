@@ -7,6 +7,7 @@ import Nat64 "mo:base/Nat64";
 import Int "mo:base/Int";
 import Blob "mo:base/Blob";
 import Text "mo:base/Text";
+import Memos "../utils/Memos";
 
 module SwapHelpers {
   // Type aliases for convenience
@@ -132,7 +133,7 @@ module SwapHelpers {
             expected_allowance = null;
             expires_at = null;
             fee = null;
-            memo = requestMemo;
+            memo = null;
             created_at_time = null;
             from_subaccount = null;
           });
@@ -140,24 +141,12 @@ module SwapHelpers {
       };
     };
     
-    func buildMemo(amount : Nat, phase : Text) : ?Blob {
-      let timestampNat = Int.abs(Time.now());
-      let memoText =
-        "icg-approve:"
-        # phase
-        # ":amt="
-        # Nat.toText(amount)
-        # ":ts="
-        # Nat.toText(timestampNat);
-      ?Text.encodeUtf8(memoText);
-    };
-    
     // Step 1: Clear existing allowance (set to zero)
     logDebug("approve_token_spending [" # tokenName # "]: Clearing existing allowance (set to 0)");
     let clearTimestamp = Nat64.fromNat(Int.abs(Time.now()));
     let clearResult = await performApprove(
       0,
-      buildMemo(0, "clear"),
+      Memos.approveClear(),
       ?clearTimestamp
     );
     
@@ -244,7 +233,7 @@ module SwapHelpers {
     let approveTimestamp = Nat64.fromNat(Int.abs(Time.now()));
     let approveResult = await performApprove(
       requiredAllowance,
-      buildMemo(requiredAllowance, "set"),
+      Memos.approveSet(),
       ?approveTimestamp
     );
     
