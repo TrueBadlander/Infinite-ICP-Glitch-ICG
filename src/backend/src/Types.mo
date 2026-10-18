@@ -259,13 +259,15 @@ module Types {
   
   // Team Fee Record - Separate type to avoid breaking stable memory compatibility
   public type TeamFeeRecord = {
-    round : Nat;                   // Corresponding distribution round
-    timestamp : Int;               // When fee was collected
-    teamFeeAmount : Nat;           // ICP sent to team (0 if disabled/failed)
-    teamFeeRecipient : ?Account;   // Team address (snapshot)
-    teamFeePercentage : Nat;       // Percentage used (basis points)
-    availableICPBeforeFee : Nat;   // Total ICP before fee deduction
-    success : Bool;                // Whether fee transfer succeeded
+    round : Nat;                    // Corresponding distribution round
+    timestamp : Int;                // When fee was collected
+    teamFeeAmount : Nat;            // ICP sent to team (gross, incl fee)
+    teamFeeRecipient : ?Account;    // Team address (snapshot)
+    teamFeePercentage : Nat;        // Percentage used (basis points)
+    availableICPBeforeFee : Nat;    // Total ICP before fee deduction
+    success : Bool;                 // Whether fee transfer succeeded
+    skipped : Nat;            // Amount deferred this round (below transfer threshold)
+    pendingTotal : Nat;       // Cumulative deferred balance carried forward
   };
   
   // Event Logging System
@@ -275,8 +277,14 @@ module Types {
     #DistributionFailed : { error : Text };
     #BalanceSyncCompleted : { accountsSynced : Nat; transactionsProcessed : Nat; lastIndex : ?Nat };
     #BalanceSyncFailed : { error : Text };
-    #SwapExecuted : { icgAmount : Nat; icpReceived : Nat };
+    #SwapExecuted : { icgAmount : Nat; icpReceived : Nat; burnNet : Nat; burnGross : Nat };
     #SwapFailed : { error : Text };
+    #PoolWithdrawCompleted : { pool : Text; token : Text; amount : Nat; swapTxId : Nat };
+    #PoolWithdrawFailed : { pool : Text; attempted : Nat; error : Text };
+    #RollbackInitiated : { pool : Text; token : Text; amount : Nat; reason : Text };
+    #RollbackCompleted : { pool : Text; recovered : Nat };
+    #RollbackFailed : { pool : Text; amount : Nat };
+    #TeamFeeSkipped : { skipped : Nat; pendingBalance : Nat; round : Nat };
     #TimerStarted : { timer : Text };
     #TimerStopped : { timer : Text };
     #ConfigChanged : { setting : Text; oldValue : Text; newValue : Text };
@@ -293,6 +301,12 @@ module Types {
     #BalanceSyncFailed;
     #SwapExecuted;
     #SwapFailed;
+    #PoolWithdrawCompleted;
+    #PoolWithdrawFailed;
+    #RollbackInitiated;
+    #RollbackCompleted;
+    #RollbackFailed;
+    #TeamFeeSkipped;
     #TimerStarted;
     #TimerStopped;
     #ConfigChanged;

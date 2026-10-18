@@ -131,6 +131,12 @@ module LoggingHelpers {
       case (#BalanceSyncFailed,      #BalanceSyncFailed(_))     true;
       case (#SwapExecuted,           #SwapExecuted(_))          true;
       case (#SwapFailed,             #SwapFailed(_))            true;
+      case (#PoolWithdrawCompleted,  #PoolWithdrawCompleted(_)) true;
+      case (#PoolWithdrawFailed,     #PoolWithdrawFailed(_))    true;
+      case (#RollbackInitiated,      #RollbackInitiated(_))     true;
+      case (#RollbackCompleted,      #RollbackCompleted(_))     true;
+      case (#RollbackFailed,         #RollbackFailed(_))        true;
+      case (#TeamFeeSkipped,         #TeamFeeSkipped(_))        true;
       case (#TimerStarted,           #TimerStarted(_))          true;
       case (#TimerStopped,           #TimerStopped(_))          true;
       case (#ConfigChanged,          #ConfigChanged(_))         true;

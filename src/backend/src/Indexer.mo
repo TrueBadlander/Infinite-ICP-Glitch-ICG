@@ -23,6 +23,7 @@ import Array "mo:base/Array";
 import Debug "mo:base/Debug";
 import Types "Types";
 import AccountUtils "utils/AccountUtils";
+import Memos "utils/Memos";
 import SwapValidation "swap/SwapValidation";
 import SwapHelpers "swap/SwapHelpers";
 import DistributionCalculations "distribution/DistributionCalculations";
@@ -128,6 +129,10 @@ shared persistent actor class Indexer () = this {
   // KEY PRINCIPLE: Team's 0.5% share is NEVER burned or skipped, even in cycle mode
   stable var swap_burn_rate_percent : Nat = 10; // 10% of balance = 0.5% of tax (normal mode)
   stable var total_icg_burned_for_swaps : Nat = 0;
+  // ICG an earlier swap owes the burn: the swap went through but its burn did not (burn error,
+  // or a later step failed first). Burned first on the next swap and never part of its split,
+  // so a failed burn is only delayed instead of 90% of it being re-swapped.
+  stable var pending_burn : Nat = 0;
   
   // === Timer Configuration ===
   stable var balance_sync_interval_minutes : Nat = 3; // Sync balances every 3 minutes
@@ -159,8 +164,10 @@ shared persistent actor class Indexer () = this {
   stable var sync_fail_streak : Nat = 0; // Track consecutive balance sync failures for auto-pause safety mechanism
   // === Team Fee Configuration ===
   stable var team_fee_account : ?Account = null; // Team's ICP receiving address for fees
-  stable var team_fee_percentage : Nat = 50; // Fee in basis points (50 = 0.5%, 100 = 1%)
-  stable var total_team_fees_collected : Nat = 0; // Track total fees collected for team
+  stable var team_fee_percentage : Nat = 50; // Fee in basis points (25 = 0.25%, 50 = 0.5%, 100 = 1%)
+  stable var total_team_fees_collected : Nat = 0; // Track total fees collected for team (gross including fee)
+  stable var total_team_fees_distributed : Nat = 0; // [NEW] Net ICP actually received by team wallet (gross - transfer_fee)
+  stable var pending_team_fee_balance : Nat = 0; // [NEW] Accumulates skipped rounds (below threshold) — auto-sent next round
   
   // === Cycle Management Configuration ===
   stable var auto_topup_enabled : Bool = false; // Enable automatic cycle topping
@@ -2031,35 +2038,56 @@ shared persistent actor class Indexer () = this {
     // Check time interval
     let now = Time.now();
     let intervalNanos = Int.abs(swap_interval_minutes * 60 * 1_000_000_000);
-    
+
     if (last_swap_timestamp > 0 and (now - last_swap_timestamp) < intervalNanos) {
       return; // Not time yet
     };
-    
-    // Get required canister IDs using helper function
+
+    // Auto-retry any pending rollback from a previous failed withdraw.
+    // If a prior swap succeeded but the ICP withdraw failed, the ICP sits in the
+    // pool's unused balance. Attempt recovery silently on every tick until it clears.
+    // This runs before the new swap so recovered ICP joins this round's distribution.
+    // NOTE: calls execute_swap_rollback directly (not admin_retry_rollback) because the
+    // timer has no external caller, so assert_owner in the public function would trap.
+    switch (pending_rollback_pool, pending_rollback_token, pending_rollback_amount) {
+      case (?pool, ?token, ?amount) {
+        // Always use current icp_token_fee — the stored fee may be stale (e.g. captured
+        // when the fee was misconfigured, causing the original failure).
+        ignore await execute_swap_rollback(pool, token, amount, icp_token_fee);
+      };
+      case _ {};
+    };
+
+    // Validate the configuration before any funds move. get_canister_ids() also covers the
+    // ICP ledger id used by the withdraw in Step 4. No await has happened yet, so this event is kept.
     let canisterIds = switch (get_canister_ids()) {
       case (#ok(ids)) ids;
       case (#err(msg)) {
-        log_event(#SwapFailed({ error = msg }), null, null);
+        log_event(
+          #SwapFailed({ error = msg }),
+          ?"Swap skipped before any funds moved. Check admin_set_token_canister, admin_set_pool_canister and admin_set_icp_canister.",
+          null
+        );
         return;
       };
     };
     let token = canisterIds.token;
     let pool = canisterIds.pool;
-    
+    let icpCanisterId = canisterIds.icp;
+
     // Check if we need cycle top-up BEFORE getting balance
     let needsCycleTopup = if (auto_topup_enabled) {
       await should_topup_cycles()
     } else {
       false
     };
-    
+
     // ============================================================================
     // DYNAMIC BURN RATE SELECTION
     // ============================================================================
     // Normal mode: Burn 10% of balance (0.5% of tax), swap 90% (4.5% of tax)
     // Cycle mode:  Burn 5% of balance (0.25% of tax), swap 95% (4.75% of tax)
-    // 
+    //
     // When cycles are needed, we reduce the burn to free up 0.25% of tax for cycle
     // conversion. Team still gets their full 0.5% share from swap proceeds.
     // ============================================================================
@@ -2068,26 +2096,54 @@ shared persistent actor class Indexer () = this {
     } else {
       swap_burn_rate_percent  // 10% of balance = 0.5% of tax (normal mode)
     };
-    
+
     log_debug(
       "[Cycles] Cycle top-up needed: " # (if (needsCycleTopup) "true" else "false")
       # ", using burn rate: " # Nat.toText(actualBurnRate) # "% of balance"
     );
-    
+
     // Get indexer's ICG balance
     let tokenSvc : Token = actor (Principal.toText(token));
     let indexerAccount : Account = {
       owner = Principal.fromActor(this);
       subaccount = null;
     };
-    
-    let icgBalance = await tokenSvc.icrc1_balance_of(indexerAccount);
-    
+
+    let rawIcgBalance = await tokenSvc.icrc1_balance_of(indexerAccount);
+
+    // Burn what earlier swaps owe first. Taken before the await so an overlapping run cannot
+    // burn it twice; put back if the burn fails.
+    var pendingBurnedNow : Nat = 0;
+    if (pending_burn > 0 and rawIcgBalance >= pending_burn) {
+      let toBurn = pending_burn;
+      pending_burn := 0;
+      try {
+        switch (await tokenSvc.burn({ from_subaccount = null; amount = toBurn; memo = Memos.burn(distribution_round + 1); created_at_time = null })) {
+          case (#Ok(_)) {
+            pendingBurnedNow := toBurn;
+            total_icg_burned_for_swaps += toBurn;
+            log_event(#Info({ message = "Burned " # Nat.toText(toBurn) # " ICG owed from an earlier swap" }), null, null);
+          };
+          case (#Err(err)) {
+            pending_burn += toBurn;
+            log_event(#Error({ message = "Pending burn of " # Nat.toText(toBurn) # " ICG failed, retrying next swap: " # transfer_error_to_text(err) }), null, null);
+          };
+        };
+      } catch (e) {
+        pending_burn += toBurn;
+        log_event(#Error({ message = "Pending burn of " # Nat.toText(toBurn) # " ICG failed, retrying next swap: " # Error.message(e) }), null, null);
+      };
+    };
+
+    // ICG owed to the burn is never part of this swap's split
+    let owedToBurn = pendingBurnedNow + pending_burn;
+    let icgBalance : Nat = if (rawIcgBalance > owedToBurn) { rawIcgBalance - owedToBurn } else { 0 };
+
     // Check threshold
     if (icgBalance < swap_threshold_amount) {
       return; // Not enough to swap
     };
-    
+
     // Calculate what we WOULD burn at normal rate (for comparison)
     let normalPlan = switch (compute_icg_swap_plan(icgBalance, swap_burn_rate_percent)) {
       case (#ok(p)) p;
@@ -2102,7 +2158,7 @@ shared persistent actor class Indexer () = this {
         return; // Can't proceed without plan
       };
     };
-    
+
     // Calculate actual plan with dynamic burn rate (5% or 10% of balance)
     let plan = switch (compute_icg_swap_plan(icgBalance, actualBurnRate)) {
       case (#ok(value)) value;
@@ -2119,14 +2175,14 @@ shared persistent actor class Indexer () = this {
     let swapNetAmount = plan.swapNetAmount;
     let burnAmountGross = plan.burnAmount;
     let burnNetAmount = plan.burnNetAmount;
-    
+
     // Calculate extra ICG that went to swap instead of burn (5% difference in cycle mode)
     let extraICGForCycles : Nat = if (needsCycleTopup) {
       normalPlan.burnNetAmount - plan.burnNetAmount  // The difference (net): 0.5% - 0.25% = 0.25%
     } else {
       0
     };
-    
+
     if (needsCycleTopup) {
       log_debug(
         "[Cycles] Extra ICG for cycles: " # Nat.toText(extraICGForCycles)
@@ -2134,7 +2190,7 @@ shared persistent actor class Indexer () = this {
         # " → " # Nat.toText(plan.burnNetAmount) # ", 0.25% of tax)"
       );
     };
-    
+
     if (swapNetAmount == 0) {
       log_event(
         #SwapFailed({ error = "Swap amount is zero after applying burn/fee split" }),
@@ -2143,7 +2199,7 @@ shared persistent actor class Indexer () = this {
       );
       return;
     };
-    
+
     log_debug(
       "Swap burn split - total: "
       # Nat.toText(icgBalance)
@@ -2156,7 +2212,7 @@ shared persistent actor class Indexer () = this {
       # ", swap net: "
       # Nat.toText(swapNetAmount)
     );
-    
+
     // Get quote (optional, for logging and slippage calculation)
     let quoteAmount = await get_swap_quote(pool, swapNetAmount, swap_zero_for_one);
     let minAmountOut = switch (quoteAmount) {
@@ -2167,24 +2223,24 @@ shared persistent actor class Indexer () = this {
       case (null) {
         // [SECURITY FIX]: Abort to prevent Sandwich Attacks
         log_event(#SwapFailed({ error = "Slippage protection failed (Quote returned null)" }), null, null);
-        return; 
+        return;
         //0;  // No slippage protection if quote failed
       };
     };
-    
+
     // === FOUR-STEP SWAP WITHOUT ICRC-2 ===
     // Step 1: Transfer tokens to pool subaccount
     // Step 2: Call pool.deposit() to credit internal balance
     // Step 3: Call pool.swap() to execute the swap
     // Step 4: Call pool.withdraw() to get TICP to indexer wallet
     // Note: Burn happens AFTER swap completes successfully
-    
+
     log_debug("Starting four-step swap process...");
-    
+
     // Step 1: Calculate pool subaccount and transfer tokens
     let poolSubaccount = compute_pool_subaccount(Principal.fromActor(this));
     log_debug("Pool subaccount calculated");
-    
+
     let transferResult = await tokenSvc.icrc1_transfer({
       from_subaccount = null;
       to = {
@@ -2193,14 +2249,14 @@ shared persistent actor class Indexer () = this {
       };
       amount = swapAmountGross;
       fee = null;
-      memo = null;
+      memo = Memos.swap(distribution_round + 1);
       created_at_time = null;
     });
-    
+
     switch (transferResult) {
       case (#Ok(txId)) {
         log_debug("Step 1: Transferred " # Nat.toText(swapNetAmount) # " ICG to pool subaccount, txId: " # Nat.toText(txId));
-        
+
         // Step 2: Deposit to pool (credits internal balance)
         let poolSvc : SwapPool = actor (Principal.toText(pool));
         let depositResult = await poolSvc.deposit({
@@ -2208,21 +2264,23 @@ shared persistent actor class Indexer () = this {
           token = Principal.toText(token);
           amount = swapNetAmount;
         });
-        
+
         switch (depositResult) {
           case (#ok(_)) {
             log_debug("Step 2: Deposit credited to pool balance");
-            
+
             // Step 3: Execute swap
             let amountInText = Nat.toText(swapNetAmount);
             let amountOutMinText = Nat.toText(minAmountOut);
-            
-            let swapResult = await poolSvc.swap({
-              amountIn = amountInText;
-              zeroForOne = swap_zero_for_one;
-              amountOutMinimum = amountOutMinText;
-            } : SwapArgs);
-            
+
+            let swapResult = await poolSvc.swap(
+              {
+                amountIn = amountInText;
+                zeroForOne = swap_zero_for_one;
+                amountOutMinimum = amountOutMinText;
+              } : SwapArgs
+            );
+
             switch (swapResult) {
               case (#ok(txIdOrAmount)) {
                 log_debug("Step 3: Swap executed successfully");
@@ -2230,56 +2288,64 @@ shared persistent actor class Indexer () = this {
                 // If the market price changed during the swap, withdrawing the estimated quote would fail.
                 // Just use the exact actual amount the swap returned to us.
                 let icpReceived = txIdOrAmount;
-                
+
                 // Step 4: Withdraw TICP from pool internal balance to indexer wallet
-                log_debug("Step 4: Withdrawing TICP from pool internal balance...");
-                let icpCanisterId = switch (icp_canister_id) {
-                  case (?icp) icp;
-                  case (null) {
-                    log_event(
-                      #Error({ message = "ICP canister not set for withdraw" }),
-                      null,
-                      null
-                    );
-                    D.trap("ICP canister not configured");
-                  };
-                };
-                
+                log_debug("Step 4: Withdrawing ICP from pool internal balance...");
+                // The ICP ledger id was validated at the top of this function, so this step cannot fail on
+                // configuration. A thrown error from here on is caught below and logged with the state of the funds.
+                var postSwapStep = "withdraw";
+                try {
                 let withdrawResult = await poolSvc.withdraw({
                   fee = icp_token_fee;
                   token = Principal.toText(icpCanisterId);
                   amount = icpReceived;
                 });
-                
+
                 switch (withdrawResult) {
                   case (#ok(_)) {
-                    log_debug("Step 4: Successfully withdrew " # Nat.toText(icpReceived) # " TICP from pool");
+                    log_debug("Step 4: Successfully withdrew " # Nat.toText(icpReceived) # " ICP from pool");
+                    postSwapStep := "team_fee";
                     // [BUG FIX]: Update the swap timestamp only after a fully successful withdrawal.
                     // This prevents the scheduler from sleeping if funds get stranded in the pool.
                     last_swap_timestamp := now;
+                    log_event(
+                      #PoolWithdrawCompleted({
+                        pool = Principal.toText(pool);
+                        token = "ICP";
+                        amount = icpReceived;
+                        swapTxId = txId;
+                      }),
+                      ?(
+                        "Round " # Nat.toText(distribution_round + 1)
+                        # " | ICG sent to pool in block " # Nat.toText(txId)
+                        # " | ICP withdrawn to indexer: " # Nat.toText(icpReceived) # " e8s"
+                      ),
+                      null,
+                    );
                     // ============================================================================
                     // TEAM FEE DISTRIBUTION FROM SWAP PROCEEDS
                     // ============================================================================
                     // The team receives 0.5% of the 5% tax in BOTH normal and cycle modes.
                     // This is taken from the swap proceeds (ICP) before distribution to users.
-                    // 
+                    //
                     // CALCULATION:
                     // - Normal mode: swap 4.5% → team gets 0.5% → (0.5/4.5) = 50/450 = 11.11%
                     // - Cycle mode:  swap 4.75% → team gets 0.5% → (0.5/4.75) = 50/475 = 10.53%
-                    // 
+                    //
                     // IMPORTANT: Team's share is NEVER burned or reallocated, even when cycles
                     // are needed. The cycle conversion comes from the reduced burn amount only.
                     // ============================================================================
                     let swapPercentage = if (needsCycleTopup) { 475 } else { 450 };
                     let teamICPShare = (icpReceived * 50) / swapPercentage; // Team's 0.5% of tax
-                    
+
                     // Transfer team's share if account is configured
                     var actualTeamFee : Nat = 0;
                     switch (team_fee_account) {
                       case (?teamAccount) {
-                        if (teamICPShare > icp_token_fee + min_reward_threshold) {
-                          let teamNetAmount = teamICPShare - icp_token_fee;
-                          
+                        let totalTeamShareToSend = teamICPShare + pending_team_fee_balance;
+                        if (totalTeamShareToSend > icp_token_fee + min_reward_threshold) {
+                          let teamNetAmount = totalTeamShareToSend - icp_token_fee;
+
                           // Get ICP ledger actor for transfer
                           let icpLedgerActor : ICPLedger = actor (Principal.toText(icpCanisterId));
                           let teamTransferResult = await icpLedgerActor.icrc1_transfer({
@@ -2287,190 +2353,302 @@ shared persistent actor class Indexer () = this {
                             to = teamAccount;
                             amount = teamNetAmount;
                             fee = ?icp_token_fee;
-                            memo = null;
+                            memo = Memos.teamFee(distribution_round + 1);
                             created_at_time = null;
                           });
-                          
+
                           switch (teamTransferResult) {
                             case (#Ok(_)) {
-                              actualTeamFee := teamICPShare;
-                              total_team_fees_collected += teamICPShare;
+                              actualTeamFee := totalTeamShareToSend;
+                              total_team_fees_collected += totalTeamShareToSend;
+                              total_team_fees_distributed += teamNetAmount;
+                              pending_team_fee_balance := 0;
                               log_debug("Team fee transferred: " # Nat.toText(teamNetAmount) # " e8s (+ " # Nat.toText(icp_token_fee) # " fee)");
-                              
+
                               // Create team fee record
                               let teamFeeRecord : TeamFeeRecord = {
                                 round = distribution_round + 1;
                                 timestamp = Time.now();
-                                teamFeeAmount = teamICPShare;
+                                teamFeeAmount = totalTeamShareToSend;
                                 teamFeeRecipient = ?teamAccount;
                                 teamFeePercentage = team_fee_percentage;
                                 availableICPBeforeFee = icpReceived;
                                 success = true;
+                                skipped = 0;
+                                pendingTotal = 0;
                               };
-                              
+
                               // Append to team fee records
                               let newTeamFeeRecords = Buffer.Buffer<TeamFeeRecord>(max_team_fee_records);
                               for (tfr in team_fee_records.vals()) {
                                 newTeamFeeRecords.add(tfr);
                               };
                               newTeamFeeRecords.add(teamFeeRecord);
-                              
+
                               if (newTeamFeeRecords.size() > max_team_fee_records) {
-                                let toKeepFees = Buffer.Buffer<TeamFeeRecord>(max_team_fee_records);
-                                var j = newTeamFeeRecords.size() - max_team_fee_records;
-                                while (j < newTeamFeeRecords.size()) {
-                                  toKeepFees.add(newTeamFeeRecords.get(j));
-                                  j += 1;
-                                };
-                                team_fee_records := Buffer.toArray(toKeepFees);
+                                let arr = Buffer.toArray(newTeamFeeRecords);
+                                let startIdx = arr.size() - max_team_fee_records;
+                                team_fee_records := Array.tabulate<TeamFeeRecord>(
+                                  max_team_fee_records,
+                                  func(i) { arr[startIdx + i] },
+                                );
                               } else {
                                 team_fee_records := Buffer.toArray(newTeamFeeRecords);
                               };
                             };
                             case (#Err(err)) {
                               let errText = transfer_error_to_text(err);
+                              pending_team_fee_balance := totalTeamShareToSend;
                               log_event(
-                                #Error({ message = "Team fee transfer from swap failed: " # errText }),
-                                ?("Attempted: " # Nat.toText(teamNetAmount) # " e8s to team"),
-                                null
+                                #Error({
+                                  message = "Team fee transfer from swap failed: " # errText;
+                                }),
+                                ?(
+                                  "Attempted: " # Nat.toText(teamNetAmount)
+                                  # " e8s to team. Pending gross: "
+                                  # Nat.toText(pending_team_fee_balance) # " e8s"
+                                ),
+                                null,
                               );
                             };
+                          };
+                        } else {
+                          pending_team_fee_balance += teamICPShare;
+                          log_event(
+                            #TeamFeeSkipped({
+                              skipped = teamICPShare;
+                              pendingBalance = pending_team_fee_balance;
+                              round = distribution_round + 1;
+                            }),
+                            ?("Below threshold. Accumulated pending: " # Nat.toText(pending_team_fee_balance) # " e8s"),
+                            null,
+                          );
+                          let teamSkipRecord : TeamFeeRecord = {
+                            round = distribution_round + 1;
+                            timestamp = Time.now();
+                            teamFeeAmount = 0;
+                            teamFeeRecipient = ?teamAccount;
+                            teamFeePercentage = team_fee_percentage;
+                            availableICPBeforeFee = icpReceived;
+                            success = false;
+                            skipped = teamICPShare;
+                            pendingTotal = pending_team_fee_balance;
+                          };
+                          let newTeamFeeRecords = Buffer.Buffer<TeamFeeRecord>(max_team_fee_records);
+                          for (record in team_fee_records.vals()) {
+                            newTeamFeeRecords.add(record);
+                          };
+                          newTeamFeeRecords.add(teamSkipRecord);
+                          if (newTeamFeeRecords.size() > max_team_fee_records) {
+                            let arr = Buffer.toArray(newTeamFeeRecords);
+                            let startIdx = arr.size() - max_team_fee_records;
+                            team_fee_records := Array.tabulate<TeamFeeRecord>(
+                              max_team_fee_records,
+                              func(i) { arr[startIdx + i] },
+                            );
+                          } else {
+                            team_fee_records := Buffer.toArray(newTeamFeeRecords);
                           };
                         };
                       };
                       case (null) {};
                     };
-                
-                // Fix: Avoid checking the live balance to prevent a race condition.
-                // Any new incoming taxes during the swap process would get burned by mistake.
-                // Just burn the exact amount we snapshotted at the start.
-                let actualBurnGross = burnAmountGross;
-                let actualBurnNet = burnNetAmount;
-                
-                var burnNote : Text =
-                  if (actualBurnNet == 0) {
-                    if (swap_burn_rate_percent == 0) {
-                      "Burn not required (rate 0)";
+
+                    // Fix: Avoid checking the live balance to prevent a race condition.
+                    // Any new incoming taxes during the swap process would get burned by mistake.
+                    // Just burn the exact amount we snapshotted at the start.
+                    let actualBurnGross = burnAmountGross;
+                    let actualBurnNet = burnNetAmount;
+
+                    postSwapStep := "burn";
+                    var burnNote : Text = if (actualBurnNet == 0) {
+                      if (swap_burn_rate_percent == 0) {
+                        "Burn not required (rate 0)";
+                      } else {
+                        "Balance too low to burn";
+                      };
                     } else {
-                      "Balance too low to burn";
+                      "Burn pending";
                     };
-                  } else {
-                    "Burn pending";
-                  };
-                if (actualBurnNet > 0) {
-                  let burnResult = await tokenSvc.burn({
-                    from_subaccount = null;
-                    amount = actualBurnGross;
-                    memo = null;
-                    created_at_time = null;
-                  });
-                  switch (burnResult) {
-                    case (#Ok(_)) {
-                      total_icg_burned_for_swaps += actualBurnNet;
-                      log_debug(
-                        "Burned "
-                        # Nat.toText(actualBurnNet)
-                        # " ICG as part of swap (gross burn: "
-                        # Nat.toText(actualBurnGross)
-                        # ")."
-                      );
-                      burnNote := "Burned " # Nat.toText(actualBurnNet) # " ICG";
-                    };
-                    case (#Err(err)) {
-                      let errText = transfer_error_to_text(err);
-                      let burnErrorText = "Burn failed after swap: " # errText;
-                      log_event(
-                        #Error({ message = burnErrorText }),
-                        ?(
-                          "Failed burn amount: "
-                          # Nat.toText(actualBurnNet)
-                          # " (gross: "
-                          # Nat.toText(actualBurnGross)
-                          # ")"
-                        ),
-                        null
-                      );
-                      burnNote := "Burn failed (" # errText # ")";
-                    };
-                  };
-                };
-                
-                log_event(
-                  #SwapExecuted({
-                    icgAmount = swapNetAmount;
-                    icpReceived = icpReceived;
-                  }),
-                  ?(
-                    "Swapped via ICPSwap pool: "
-                    # Principal.toText(pool)
-                    # ", TxID: "
-                    # Nat.toText(txIdOrAmount)
-                    # ", "
-                    # burnNote
-                  ),
-                  null
-                );
-                
-                // ============================================================================
-                // CYCLE CONVERSION FROM SWAP PROCEEDS (Cycle Mode Only)
-                // ============================================================================
-                // When cycles are needed, we reduce burn from 0.5% → 0.25% of tax.
-                // The saved 0.25% is swapped and converted to cycles.
-                // 
-                // CALCULATION:
-                // - In cycle mode: swap 4.75% total
-                //   * Team:   0.5% of tax → 50/475 = 10.53% of ICP (transferred above)
-                //   * Cycles: 0.25% of tax → 25/475 = 5.26% of ICP (converted below)
-                //   * Users:  4.0% of tax → remaining 84.21% (stays in indexer)
-                // 
-                // This ensures team always gets their share, while still funding cycles.
-                // ============================================================================
-                if (needsCycleTopup and swapNetAmount > 0) {
-                  let icpForCycles = (icpReceived * 25) / 475; // 0.25% of tax for cycles
-                  let icpForDistribution = icpReceived - actualTeamFee - icpForCycles;
-                  
-                  log_debug(
-                    "[Cycles] Converting " # Nat.toText(icpForCycles) # " e8s ICP to cycles (0.25% of swap)"
-                    # ", keeping " # Nat.toText(icpForDistribution) # " e8s for distribution"
-                  );
-                  
-                  // Convert ICP to cycles immediately (non-blocking)
-                  ignore (async {
-                    try {
-                      let targetCanister = Principal.fromActor(this); // Always top up self
-                      
-                      let result = await topup_canister_with_icp(icpForCycles, targetCanister);
-                      switch (result) {
-                        case (#ok(r)) {
+                    if (actualBurnNet > 0) {
+                      let burnResult = await tokenSvc.burn({
+                        from_subaccount = null;
+                        amount = actualBurnGross;
+                        memo = Memos.burn(distribution_round + 1);
+                        created_at_time = null;
+                      });
+                      switch (burnResult) {
+                        case (#Ok(burnBlock)) {
+                          total_icg_burned_for_swaps += actualBurnNet;
                           log_debug(
-                            "[Cycles] Successfully converted " # Nat.toText(icpForCycles)
-                            # " ICP to " # Nat.toText(r.cyclesDeposited) # " cycles"
+                            "Burned "
+                            # Nat.toText(actualBurnNet)
+                            # " ICG as part of swap (gross burn: "
+                            # Nat.toText(actualBurnGross)
+                            # ")."
                           );
+                          burnNote := "Burned " # Nat.toText(actualBurnNet) # " ICG (block " # Nat.toText(burnBlock) # ")";
                         };
-                        case (#err(e)) {
-                          log_error("[Cycles] Conversion failed: " # e);
+                        case (#Err(err)) {
+                          let errText = transfer_error_to_text(err);
+                          let burnErrorText = "Burn failed after swap: " # errText;
+                          log_event(
+                            #Error({ message = burnErrorText }),
+                            ?(
+                              "Failed burn amount: "
+                              # Nat.toText(actualBurnNet)
+                              # " (gross: "
+                              # Nat.toText(actualBurnGross)
+                              # ")"
+                            ),
+                        null
+                          );
+                          pending_burn += actualBurnGross;
+                          burnNote := "Burn failed (" # errText # "), retrying next swap";
                         };
                       };
-                    } catch (e) {
-                      log_error("[Cycles] Cycle conversion error: " # Error.message(e));
                     };
-                  });
-                };
-              };
-                case (#err(e)) {
-                  let withdrawError = switch (e) {
-                    case (#CommonError) "Common error";
-                    case (#InternalError(msg)) "Internal error: " # msg;
-                    case (#UnsupportedToken(msg)) "Unsupported token: " # msg;
-                    case (#InsufficientFunds) "Insufficient funds";
+
+                    log_event(
+                      #SwapExecuted({
+                        icgAmount = swapNetAmount;
+                        icpReceived = icpReceived;
+                        burnNet = actualBurnNet;
+                        burnGross = actualBurnGross;
+                      }),
+                      ?(
+                        "Swapped via ICPSwap pool: " # Principal.toText(pool)
+                        # " | Round " # Nat.toText(distribution_round + 1)
+                        # " | Sold " # Nat.toText(swapNetAmount) # " ICG for " # Nat.toText(icpReceived) # " e8s ICP"
+                        # " | " # burnNote
+                        # " | Team fee: "
+                        # (if (actualTeamFee > 0) { Nat.toText(actualTeamFee) # " e8s ICP sent" } else { "none this round" })
+                        # " | ICP after team fee: "
+                        # Nat.toText(if (icpReceived > actualTeamFee) { icpReceived - actualTeamFee } else { 0 })
+                      ),
+                  null
+                    );
+
+                    // ============================================================================
+                    // CYCLE CONVERSION FROM SWAP PROCEEDS (Cycle Mode Only)
+                    // ============================================================================
+                    // When cycles are needed, we reduce burn from 0.5% → 0.25% of tax.
+                    // The saved 0.25% is swapped and converted to cycles.
+                    //
+                    // CALCULATION:
+                    // - In cycle mode: swap 4.75% total
+                    //   * Team:   0.5% of tax → 50/475 = 10.53% of ICP (transferred above)
+                    //   * Cycles: 0.25% of tax → 25/475 = 5.26% of ICP (converted below)
+                    //   * Users:  4.0% of tax → remaining 84.21% (stays in indexer)
+                    //
+                    // This ensures team always gets their share, while still funding cycles.
+                    // ============================================================================
+                    if (needsCycleTopup and swapNetAmount > 0) {
+                      let icpForCycles = (icpReceived * 25) / 475; // 0.25% of tax for cycles
+                      let icpForDistribution = if (icpReceived > actualTeamFee + icpForCycles) { icpReceived - actualTeamFee - icpForCycles } else { 0 };
+
+                      log_debug(
+                        "[Cycles] Converting " # Nat.toText(icpForCycles) # " e8s ICP to cycles (0.25% of swap)"
+                        # ", keeping " # Nat.toText(icpForDistribution) # " e8s for distribution"
+                      );
+
+                      // Convert ICP to cycles immediately (non-blocking)
+                      ignore (
+                        async {
+                          try {
+                            let targetCanister = Principal.fromActor(this); // Always top up self
+
+                            let result = await topup_canister_with_icp(icpForCycles, targetCanister);
+                            switch (result) {
+                              case (#ok(r)) {
+                                log_debug(
+                                  "[Cycles] Successfully converted " # Nat.toText(icpForCycles)
+                                  # " ICP to " # Nat.toText(r.cyclesDeposited) # " cycles"
+                                );
+                              };
+                              case (#err(e)) {
+                                log_error("[Cycles] Conversion failed: " # e);
+                              };
+                            };
+                          } catch (e) {
+                            log_error("[Cycles] Cycle conversion error: " # Error.message(e));
+                          };
+                        }
+                      );
+                    };
                   };
-                  log_event(
-                    #Error({ message = "Step 4 withdraw failed: " # withdrawError }),
-                    ?("TICP amount: " # Nat.toText(icpReceived)),
-                    null
-                  );
+                  case (#err(e)) {
+                    let withdrawError = switch (e) {
+                      case (#CommonError) "Common error";
+                      case (#InternalError(msg)) "Internal error: " # msg;
+                      case (#UnsupportedToken(msg)) "Unsupported token: " # msg;
+                      case (#InsufficientFunds) "Insufficient funds";
+                    };
+                    log_event(
+                      #PoolWithdrawFailed({
+                        pool = Principal.toText(pool);
+                        attempted = icpReceived;
+                        error = withdrawError;
+                      }),
+                      ?("ICP amount: " # Nat.toText(icpReceived)),
+                      null,
+                    );
+                    // The swap already executed: the ICP sits in the pool's
+                    // unused balance. Record it so admin_retry_rollback() can
+                    // withdraw it. last_swap_timestamp is intentionally left
+                    // unchanged so the next tick retries.
+                    record_stranded_pool_funds(pool, icpCanisterId, icpReceived, icp_token_fee);
+                    // The burn step was never reached; the next swap burns it first
+                    pending_burn += burnAmountGross;
+                  };
                 };
-              };
+                } catch (ex) {
+                  // A rejected inter-canister call lands here instead of aborting the swap silently.
+                  // Nothing in this block can trap, so the events below are committed. (Traps cannot be caught.)
+                  let exText = Error.message(ex) # " (" # debug_show (Error.code(ex)) # ")";
+                  if (postSwapStep == "withdraw") {
+                    record_stranded_pool_funds(pool, icpCanisterId, icpReceived, icp_token_fee);
+                    pending_burn += burnAmountGross; // burn step never reached
+                    log_event(
+                      #PoolWithdrawFailed({
+                        pool = Principal.toText(pool);
+                        attempted = icpReceived;
+                        error = "Withdraw call failed: " # exText;
+                      }),
+                      ?(
+                        "Swap done: " # Nat.toText(swapNetAmount) # " ICG sold for " # Nat.toText(icpReceived)
+                        # " e8s ICP, credited to the pool's unused balance. The withdraw call failed, so its outcome is unknown:"
+                        # " the ICP is still in the pool, or already in the indexer if only the reply was lost."
+                        # " Team fee and burn were not processed (" # Nat.toText(burnNetAmount) # " ICG stays in the indexer and is burned first on the next swap)."
+                        # " Compare the indexer's ICP balance, then run admin_retry_rollback() if the ICP is still in the pool."
+                      ),
+                      null,
+                    );
+                  } else if (postSwapStep == "team_fee") {
+                    pending_burn += burnAmountGross; // burn step never reached
+                    log_event(
+                      #Error({ message = "Swap proceeds withdrawn, but the team fee transfer call failed: " # exText }),
+                      ?(
+                        "Swap done: " # Nat.toText(swapNetAmount) # " ICG sold for " # Nat.toText(icpReceived)
+                        # " e8s ICP, now in the indexer (withdraw confirmed). The team fee transfer outcome is unknown;"
+                        # " pending team fee balance is unchanged at " # Nat.toText(pending_team_fee_balance) # " e8s."
+                        # " The burn of " # Nat.toText(burnNetAmount) # " ICG was not processed; it is burned first on the next swap. No SwapExecuted event was written."
+                      ),
+                      null,
+                    );
+                  } else {
+                    log_event(
+                      #Error({ message = "Swap and team fee done, but the burn call failed: " # exText }),
+                      ?(
+                        "Swap done: " # Nat.toText(icpReceived) # " e8s ICP is in the indexer and the team fee step finished."
+                        # " The burn of " # Nat.toText(burnAmountGross) # " ICG (gross) has an unknown outcome:"
+                        # " the ICG is still in the indexer unless the burn went through."
+                        # " total_icg_burned_for_swaps was not updated and no SwapExecuted event was written."
+                      ),
+                      null,
+                    );
+                  };
+                };
               };
               case (#err(e)) {
                 let errorText = switch (e) {
@@ -2516,16 +2694,51 @@ shared persistent actor class Indexer () = this {
   };
 
   // Helper function to recover stranded funds that are stuck in the ICP Pool if a swap fails
-  private func execute_swap_rollback(pool: Principal, token: Principal, amount: Nat, fee: Nat) : async () {
+  // Record tokens left in the pool's unused balance after a swap succeeded but
+  // the follow-up withdraw failed. Without this, the ICP is invisible to
+  // admin_retry_rollback() and can only be recovered by a canister upgrade.
+  // If a pending record already exists for the same pool and token, the
+  // amounts are summed so repeated failures do not overwrite each other.
+  private func record_stranded_pool_funds(pool : Principal, token : Principal, amount : Nat, fee : Nat) : () {
+    let samePool = switch (pending_rollback_pool) { case (?p) p == pool; case (null) false };
+    let sameToken = switch (pending_rollback_token) { case (?t) t == token; case (null) false };
+    let previous = switch (pending_rollback_amount) { case (?a) a; case (null) 0 };
+    let total = if (samePool and sameToken) { previous + amount } else { amount };
+
+    pending_rollback_pool := ?pool;
+    pending_rollback_token := ?token;
+    pending_rollback_amount := ?total;
+    pending_rollback_fee := ?fee;
+
+    log_event(
+      #RollbackFailed({ pool = Principal.toText(pool); amount = total }),
+      ?("Withdraw failed after a successful swap. Funds stranded in pool unused balance. Use admin_retry_rollback() to recover."),
+      null,
+    );
+  };
+
+  private func execute_swap_rollback(pool : Principal, token : Principal, amount : Nat, fee : Nat) : async () {
     log_debug("Initiating Rollback: withdrawing " # Nat.toText(amount) # " stranded tokens...");
+
+    log_event(
+      #RollbackInitiated({
+        pool = Principal.toText(pool);
+        token = Principal.toText(token);
+        amount = amount;
+        reason = "swap_failed";
+      }),
+      null,
+      null,
+    );
+
     let poolSvc : SwapPool = actor (Principal.toText(pool));
-    
+
     let rollbackResult = await poolSvc.withdraw({
       fee = fee;
       token = Principal.toText(token);
       amount = amount;
     });
-    
+
     switch (rollbackResult) {
       case (#ok(_)) {
         // [FIX]: Clear pending rollback state on success
@@ -2533,6 +2746,15 @@ shared persistent actor class Indexer () = this {
         pending_rollback_token := null;
         pending_rollback_amount := null;
         pending_rollback_fee := null;
+
+        log_event(
+          #RollbackCompleted({
+            pool = Principal.toText(pool);
+            recovered = amount;
+          }),
+          null,
+          null,
+        );
         log_debug("Rollback successful: Tokens safely returned to wallet.");
       };
       case (#err(_)) {
@@ -2541,7 +2763,12 @@ shared persistent actor class Indexer () = this {
         pending_rollback_token := ?token;
         pending_rollback_amount := ?amount;
         pending_rollback_fee := ?fee;
-        log_event(#Error({ message = "CRITICAL: Rollback failed. Funds are stranded in pool! Use admin_retry_rollback() to recover." }), null, null);
+
+        log_event(
+          #RollbackFailed({ pool = Principal.toText(pool); amount = amount }),
+          ?("CRITICAL: Rollback failed. Funds stranded. Use admin_retry_rollback() to recover."),
+          null,
+        );
       };
     };
   };
@@ -2549,7 +2776,7 @@ shared persistent actor class Indexer () = this {
   // Admin function to manually retry a failed swap rollback
   public shared ({ caller }) func admin_retry_rollback() : async Result.Result<Text, Text> {
     assert_owner(caller);
-    
+
     let pool = switch (pending_rollback_pool) {
       case (null) return #err("No pending rollback to retry");
       case (?p) p;
@@ -2564,14 +2791,14 @@ shared persistent actor class Indexer () = this {
       case (null) return #err("No pending rollback amount");
       case (?a) a;
     };
-    
-    let fee = switch (pending_rollback_fee) {
-      case (null) return #err("No pending rollback fee");
-      case (?f) f;
-    };
-    
+
+    // Always use the current icp_token_fee, not the stored one.
+    // pending_rollback_fee captured the fee at failure time (which may have been wrong).
+    // Retrying with that stale value would fail again for the same reason.
+    let fee = icp_token_fee;
+
     await execute_swap_rollback(pool, token, amount, fee);
-    
+
     if (pending_rollback_pool == null) {
       #ok("Rollback retry successful: funds recovered.")
     } else {
@@ -2633,10 +2860,10 @@ shared persistent actor class Indexer () = this {
       case (#ICGToICP) "ICG → ICP";
       case (#ICPToICG) "ICP → ICG";
     };
-    
+
     log_debug("=== swap [" # directionName # "] START ===");
     log_debug("Requested amount (base units): " # Nat.toText(amount));
-    
+
     // Get required canister IDs
     log_debug("Step 1: Getting canister IDs...");
     let canisterIds = switch (get_canister_ids()) {
@@ -2651,7 +2878,7 @@ shared persistent actor class Indexer () = this {
         return #err(msg);
       };
     };
-    
+
     // Determine token types and configuration
     // Note: For tCG/ICG pool, ICG is token0 and tCG is token1, so:
     // - ICG → tCG: zeroForOne = true (token0 → token1)
@@ -2664,12 +2891,12 @@ shared persistent actor class Indexer () = this {
         (#ICP : { #ICG; #ICP }, #ICG, canisterIds.icp, icp_token_fee, icg_token_fee, false, null);
       };
     };
-    
+
     // Get balance
     log_debug("Step 2: Getting " # (switch (tokenInType) { case (#ICG) "ICG"; case (#ICP) "ICP" }) # " balance...");
     let balance = await get_token_balance(tokenInType, tokenInCanister);
     log_debug("Balance: " # Nat.toText(balance));
-    
+
     // Validate preconditions and determine swap amount
     log_debug("Step 3: Determining swap amount...");
     let grossSwapAmount = switch (validate_swap_preconditions(direction, amount, balance, tokenInFee, threshold)) {
@@ -2686,7 +2913,7 @@ shared persistent actor class Indexer () = this {
     var swapNetAmount = grossSwapAmount;
     var burnAmountGross : Nat = 0;
     var burnNetAmount : Nat = 0;
-    
+
     if (direction == #ICGToICP) {
       switch (compute_icg_swap_plan(grossSwapAmount, swap_burn_rate_percent)) {
         case (#ok(plan)) {
@@ -2708,12 +2935,13 @@ shared persistent actor class Indexer () = this {
           );
         };
         case (#err(msg)) {
-          log_error("ERROR: " # msg);
+          log_error("[Swap] Sell failed — Insufficient balance. The 5% ICG tax must be deducted before selling. " # msg);
+          log_event(#SwapFailed({ error = "[Swap] Sell failed - Insufficient balance. The 5% ICG tax must be deducted before selling. " # msg }), null, null);
           return #err(msg);
-        };
+        };  
       };
     };
-    
+
     // Get quote for slippage protection (optional)
     //let minAmountOut = 0; // No slippage protection for testing
     //let quoteAmount : ?Nat = null;
@@ -2737,22 +2965,22 @@ shared persistent actor class Indexer () = this {
       # ", Min out: "
       # Nat.toText(minAmountOut)
     );
-    
+
     // Execute swap based on direction
     // ICG → ICP: Use 4-step ICRC-1 flow (ICG token doesn't support ICRC-2)
     // ICP → ICG: Use ICRC-2 approval + depositFromAndSwap (ICP supports ICRC-2)
-    
+
     if (direction == #ICGToICP) {
       // === FOUR-STEP ICRC-1 FLOW FOR ICG → ICP ===
       log_debug("Step 4a: Starting 4-step ICRC-1 swap flow for ICG → ICP...");
-      
+
       let poolSvc : SwapPool = actor (Principal.toText(canisterIds.pool));
       let tokenSvc : Token = actor (Principal.toText(tokenInCanister));
-      
+
       // Step 1: Calculate pool subaccount and transfer ICG tokens
       let poolSubaccount = compute_pool_subaccount(Principal.fromActor(this));
       log_debug("Step 4b: Transferring " # Nat.toText(swapAmountGross) # " ICG to pool subaccount...");
-      
+
       let transferResult = await tokenSvc.icrc1_transfer({
         from_subaccount = null;
         to = {
@@ -2761,14 +2989,14 @@ shared persistent actor class Indexer () = this {
         };
         amount = swapAmountGross;
         fee = null;
-        memo = null;
+        memo = Memos.swapManual(distribution_round + 1);
         created_at_time = null;
       });
-      
+
       switch (transferResult) {
         case (#Ok(txId)) {
           log_debug("Step 4c: Transferred ICG to pool subaccount, txId: " # Nat.toText(txId));
-          
+
           // Step 2: Deposit to pool (credits internal balance)
           log_debug("Step 4d: Depositing " # Nat.toText(swapNetAmount) # " ICG to pool...");
           let depositResult = await poolSvc.deposit({
@@ -2776,26 +3004,26 @@ shared persistent actor class Indexer () = this {
             token = Principal.toText(tokenInCanister);
             amount = swapNetAmount;
           });
-          
+
           switch (depositResult) {
             case (#ok(_)) {
               log_debug("Step 4e: Deposit successful");
-              
+
               // Step 3: Execute swap
               log_debug("Step 4f: Executing swap...");
               let amountInText = Nat.toText(swapNetAmount);
               let amountOutMinText = Nat.toText(minAmountOut);
-              
+
               let swapResult = await poolSvc.swap({
                 amountIn = amountInText;
                 zeroForOne = zeroForOne;
                 amountOutMinimum = amountOutMinText;
               });
-              
+
               switch (swapResult) {
                 case (#ok(icpReceived)) {
                   log_debug("Step 4g: Swap successful, received " # Nat.toText(icpReceived) # " ICP");
-                  
+
                   // Step 4: Withdraw ICP to indexer
                   log_debug("Step 4h: Withdrawing " # Nat.toText(icpReceived) # " ICP from pool...");
                   let withdrawResult = await poolSvc.withdraw({
@@ -2803,12 +3031,12 @@ shared persistent actor class Indexer () = this {
                     token = Principal.toText(canisterIds.icp);
                     amount = icpReceived;
                   });
-                  
+
                   switch (withdrawResult) {
                     case (#ok(_)) {
                       log_debug("Step 4i: Withdraw successful");
                       last_swap_timestamp := Time.now();
-                      
+
                       // Handle burn if needed
                       var burnNote : Text = if (burnNetAmount == 0) {
                         if (swap_burn_rate_percent == 0) {
@@ -2819,16 +3047,16 @@ shared persistent actor class Indexer () = this {
                       } else {
                         "Burn pending";
                       };
-                      
+
                       if (burnNetAmount > 0) {
                         log_debug("Step 4j: Burning " # Nat.toText(burnNetAmount) # " ICG...");
                         let burnResult = await tokenSvc.burn({
                           from_subaccount = null;
                           amount = burnNetAmount;
-                          memo = null;
+                          memo = Memos.burnManual(distribution_round + 1);
                           created_at_time = null;
                         });
-                        
+
                         switch (burnResult) {
                           case (#Ok(_)) {
                             total_icg_burned_for_swaps += burnNetAmount;
@@ -2842,26 +3070,30 @@ shared persistent actor class Indexer () = this {
                               ?("Failed burn amount: " # Nat.toText(burnNetAmount) # " (gross: " # Nat.toText(burnAmountGross) # ")"),
                               ?caller
                             );
-                            burnNote := "Burn failed (" # errText # ")";
+                            pending_burn += burnNetAmount;
+                            burnNote := "Burn failed (" # errText # "), retrying next swap";
                           };
                         };
                       };
-                      
+
                       log_event(
                         #SwapExecuted({
                           icgAmount = swapNetAmount;
                           icpReceived = icpReceived;
+                          burnNet = burnNetAmount;
+                          burnGross = burnAmountGross;
                         }),
                         ?("Manual swap " # directionName # " via 4-step ICRC-1 flow, " # burnNote),
                         ?caller
                       );
-                      
+
                       log_debug("=== swap [" # directionName # "] SUCCESS ===");
                       #ok({
-                        icgAmount = swapNetAmount;
-                        icpReceived = icpReceived;
-                        transactionId = txId;
-                      } : ManualSwapOk);
+                          icgAmount = swapNetAmount;
+                          icpReceived = icpReceived;
+                          transactionId = txId;
+                        } : ManualSwapOk
+                      );
                     };
                     case (#err(e)) {
                       let errorText = format_swap_error(e);
@@ -2871,6 +3103,10 @@ shared persistent actor class Indexer () = this {
                         ?("Manual swap " # directionName # " failed at withdraw step"),
                         ?caller
                       );
+                      // The swap already executed: the ICP sits in the pool's
+                      // unused balance. Record it so admin_retry_rollback() can
+                      // withdraw it instead of leaving it stranded.
+                      record_stranded_pool_funds(canisterIds.pool, canisterIds.icp, icpReceived, tokenOutFee);
                       log_debug("=== swap [" # directionName # "] FAILED (Withdraw) ===");
                       #err("Withdraw failed: " # errorText);
                     };
@@ -2919,7 +3155,7 @@ shared persistent actor class Indexer () = this {
     } else {
       // === ICRC-2 APPROVAL FLOW FOR ICP → ICG ===
       log_debug("Step 4: Using ICRC-2 approval flow for ICP → ICG...");
-      
+
       // Approve pool to spend ICP tokens
       log_debug("Step 4a: Approving pool to spend ICP tokens...");
       let approveResult = await approve_token_spending(
@@ -2929,32 +3165,36 @@ shared persistent actor class Indexer () = this {
         swapNetAmount,
         tokenInFee
       );
-      
+
       switch (approveResult) {
         case (#ok(allowance)) {
           log_debug("Step 4b: Approval successful. Allowance: " # Nat.toText(allowance));
-          
+
           // Execute swap using depositFromAndSwap
           log_debug("Step 4c: Calling depositFromAndSwap...");
           let poolSvc : SwapPool = actor (Principal.toText(canisterIds.pool));
-          
+
           let amountInText = Nat.toText(swapNetAmount);
           let amountOutMinText = Nat.toText(minAmountOut);
-          
-          log_debug("Swap params - tokenInFee: " # Nat.toText(tokenInFee) 
-          # ", amountIn: " # amountInText 
-          # ", zeroForOne: " # (if (zeroForOne) "true" else "false") 
-          # ", amountOutMin: " # amountOutMinText 
-          # ", tokenOutFee: " # Nat.toText(tokenOutFee));
-          
-          let swapResult = await poolSvc.depositFromAndSwap({
-            tokenInFee = tokenInFee;
-            amountIn = amountInText;
-            zeroForOne = zeroForOne;
-            amountOutMinimum = amountOutMinText;
-            tokenOutFee = tokenOutFee;
-          } : DepositAndSwapArgs);
-          
+
+          log_debug(
+            "Swap params - tokenInFee: " # Nat.toText(tokenInFee)
+            # ", amountIn: " # amountInText
+            # ", zeroForOne: " # (if (zeroForOne) "true" else "false")
+            # ", amountOutMin: " # amountOutMinText
+            # ", tokenOutFee: " # Nat.toText(tokenOutFee)
+          );
+
+          let swapResult = await poolSvc.depositFromAndSwap(
+            {
+              tokenInFee = tokenInFee;
+              amountIn = amountInText;
+              zeroForOne = zeroForOne;
+              amountOutMinimum = amountOutMinText;
+              tokenOutFee = tokenOutFee;
+            } : DepositAndSwapArgs
+          );
+
           log_debug("Swap result received");
           switch (swapResult) {
             case (#ok(txIdOrAmount)) {
@@ -2963,25 +3203,27 @@ shared persistent actor class Indexer () = this {
                 fee = tokenOutFee;
                 token = Principal.toText(canisterIds.token);
                 amount = txIdOrAmount;
-              }); 
+              });
               switch (withdrawResult) {
                 case (#ok(_)) {
                   last_swap_timestamp := Time.now();
-              
+
                   log_event(
                     #SwapExecuted({
                       icgAmount = txIdOrAmount;
                       icpReceived = swapNetAmount;
+                      burnNet = 0;
+                      burnGross = 0;
                     }),
-                    ?("Manual swap " # directionName # " via ICPSwap depositFromAndSwap, TxID: " # Nat.toText(txIdOrAmount)),
+                    ?("Manual swap " # directionName # " via ICPSwap depositFromAndSwap, amount out: " # Nat.toText(txIdOrAmount)),
                     ?caller
                   );
-                
+
                   log_debug("=== swap [" # directionName # "] SUCCESS ===");
                   #ok({
-                    icgAmount = txIdOrAmount;
-                    icpReceived = swapNetAmount;
-                    transactionId = txIdOrAmount;
+                      icgAmount = txIdOrAmount;
+                      icpReceived = swapNetAmount;
+                      transactionId = txIdOrAmount;
                   } : ManualSwapOk);
                 };
                 case (#err(e)) {
@@ -3784,7 +4026,7 @@ shared persistent actor class Indexer () = this {
       for (promiseInfo in batchPromises.vals()) {
         // This await happens after all transfers are already in flight
         let transferResult = await promiseInfo.promise;
-        
+
         transferResults.add(transferResult);
         
         switch (transferResult) {
@@ -4022,6 +4264,7 @@ shared persistent actor class Indexer () = this {
   // Get team fee configuration
   public query ({ caller }) func get_team_fee_config() : async {
     teamFeeAccount : ?Account;
+    teamFeeAccountPrincipal : ?Text; // owner principal as text — for JSON tab readability
     teamFeePercentage : Nat;
     teamFeePercentageDecimal : Text; // Human-readable (e.g., "0.5%")
     totalFeesCollected : Nat;
@@ -4029,11 +4272,11 @@ shared persistent actor class Indexer () = this {
   } {
     guard_query(caller);
     // Note on formatting: We divide by 100 so that 100 is treated as 1%.
-    // Instead of using multiple 'if' statements for small numbers, 
-    // we rely on simple integer division. Motoko naturally handles 
-    // things like 15 / 100 by safely returning 0, which perfectly 
+    // Instead of using multiple 'if' statements for small numbers,
+    // we rely on simple integer division. Motoko naturally handles
+    // things like 15 / 100 by safely returning 0, which perfectly
     // formats as "0.15%" without any extra logic.
-    // Quick examples: 
+    // Quick examples:
     // - 150 -> whole = 1, remainder = 50 -> "1.50%"
     // - 15  -> whole = 0, remainder = 15 -> "0.15%" (No extra 'if' needed)
     // - 5   -> whole = 0, remainder = 5  -> "0.05%"
@@ -4047,9 +4290,15 @@ shared persistent actor class Indexer () = this {
     } else {
       Nat.toText(whole) # "." # Nat.toText(remainder) # "%"
     };
-    
+
+    let accountPrincipalText : ?Text = switch (team_fee_account) {
+      case (?acc) ?Principal.toText(acc.owner);
+      case (null) null;
+    };
+
     {
       teamFeeAccount = team_fee_account;
+      teamFeeAccountPrincipal = accountPrincipalText;
       teamFeePercentage = team_fee_percentage;
       teamFeePercentageDecimal = percentageDecimal;
       totalFeesCollected = total_team_fees_collected;
@@ -4073,6 +4322,66 @@ shared persistent actor class Indexer () = this {
   // === Token Cycle Auto Top-up Query Functions ===
   
   /// Get token cycle auto top-up status and statistics
+  public query ({ caller }) func get_team_fee_stats() : async {
+    pendingAmount : Nat;
+    totalDistributed : Nat;
+    totalCollectedGross : Nat;
+    canSendNow : Bool;
+  } {
+    guard_query(caller);
+    {
+      pendingAmount = pending_team_fee_balance;
+      totalDistributed = total_team_fees_distributed;
+      totalCollectedGross = total_team_fees_collected;
+      canSendNow = pending_team_fee_balance > icp_token_fee + min_reward_threshold;
+    };
+  };
+
+  public shared ({ caller }) func admin_flush_pending_team_fee() : async Result.Result<Text, Text> {
+    assert_owner(caller);
+
+    if (pending_team_fee_balance <= icp_token_fee) {
+      return #err("Pending balance too small to cover transfer fee");
+    };
+
+    switch (team_fee_account) {
+      case (?teamAccount) {
+        let teamNetAmount = pending_team_fee_balance - icp_token_fee;
+        let icpLedgerActor : ICPLedger = actor (Principal.toText(switch (icp_canister_id) { case (?id) id; case (null) return #err("ICP canister not set") }));
+
+        let transferResult = await icpLedgerActor.icrc1_transfer({
+          from_subaccount = null;
+          to = teamAccount;
+          amount = teamNetAmount;
+          fee = ?icp_token_fee;
+          memo = Memos.teamFlush(distribution_round);
+          created_at_time = null;
+        });
+
+        switch (transferResult) {
+          case (#Ok(_)) {
+            let sentAmount = pending_team_fee_balance;
+            total_team_fees_distributed += teamNetAmount;
+            pending_team_fee_balance := 0;
+
+            log_event(
+              #Info({ message = "Admin flushed pending team fees" }),
+              ?("Sent gross: " # Nat.toText(sentAmount) # " e8s, net: " # Nat.toText(teamNetAmount) # " e8s"),
+              ?caller,
+            );
+            return #ok("Successfully flushed " # Nat.toText(teamNetAmount) # " e8s net to team wallet");
+          };
+          case (#Err(e)) {
+            return #err("Transfer failed: " # transfer_error_to_text(e));
+          };
+        };
+      };
+      case (null) {
+        return #err("Team fee account not configured");
+      };
+    };
+  };
+
   public query ({ caller }) func get_token_cycle_status() : async {
     timer_running : Bool;
     auto_topup_enabled : Bool;
