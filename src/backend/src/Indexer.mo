@@ -3915,6 +3915,8 @@ shared persistent actor class Indexer () = this {
     
     // Increment early(BEFORE the batch loop, NOT after) to ensure batch logs and snapshots share the exact same round number
     distribution_round += 1;
+    // One timestamp for every transfer in this round, so a retry is deduplicated by the ledger
+    let roundCreatedAt : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
     var batchNumber : Nat = 0; 
     label BatchLoop while (offset < totalAccounts) {
       batchNumber += 1;
@@ -3993,8 +3995,8 @@ shared persistent actor class Indexer () = this {
             to = item.account;
             amount = actualReward; // User receives this (their net reward after fee)
             fee = ?feePerTransfer; // Fee is paid by indexer but charged to user's reward
-            memo = null;
-            created_at_time = null;
+            memo = Memos.reward(distribution_round);
+            created_at_time = ?roundCreatedAt;
           });
           
           // Store promise with metadata for later processing
@@ -4025,7 +4027,24 @@ shared persistent actor class Indexer () = this {
       
       for (promiseInfo in batchPromises.vals()) {
         // This await happens after all transfers are already in flight
-        let transferResult = await promiseInfo.promise;
+        let transferResult : TransferResult = try {
+          await promiseInfo.promise
+        } catch (_) {
+          // Unknown outcome: retry with identical arguments; the ledger
+          // answers #Duplicate if the first attempt already went through
+          try {
+            await icpLedger.icrc1_transfer({
+              from_subaccount = null;
+              to = promiseInfo.item.account;
+              amount = promiseInfo.actualReward;
+              fee = ?feePerTransfer;
+              memo = Memos.reward(distribution_round);
+              created_at_time = ?roundCreatedAt;
+            })
+          } catch (_) {
+            #Err(#TemporarilyUnavailable)
+          };
+        };
 
         transferResults.add(transferResult);
         
@@ -4036,6 +4055,13 @@ shared persistent actor class Indexer () = this {
             // Track total distributed: user's net reward + fee they paid
             distributedICP += promiseInfo.actualReward + feePerTransfer;
             // Record successful recipient and reward
+            recipientRewards.add((promiseInfo.item.account, promiseInfo.actualReward));
+          };
+          case (#Err(#Duplicate(_))) {
+            // The earlier attempt already paid this holder
+            successful += 1;
+            batchSuccessful += 1;
+            distributedICP += promiseInfo.actualReward + feePerTransfer;
             recipientRewards.add((promiseInfo.item.account, promiseInfo.actualReward));
           };
           case (#Err(_)) { 
