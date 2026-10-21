@@ -136,7 +136,7 @@ shared persistent actor class Indexer () = this {
   
   // === Timer Configuration ===
   stable var balance_sync_interval_minutes : Nat = 3; // Sync balances every 3 minutes
-  stable var distribution_interval_minutes : Nat = 2; // Distribute rewards every 2 minutes
+  stable var distribution_interval_minutes : Nat = 5; // Distribute rewards every 5 minutes
   
   // Timer state tracking (for restart after upgrades)
   stable var balance_sync_timer_running : Bool = false;
@@ -154,12 +154,10 @@ shared persistent actor class Indexer () = this {
   // === Reward Distribution Configuration ===
   // Parallel Distribution System:
   // - parallel_transfer_limit: How many ICP transfers to execute concurrently
-  //   * ICP ledger has a limit of ~50 parallel transfers per block per source account
-  //   * Firing transfers in parallel dramatically reduces total distribution time
-  //   * Example: 9 users distributed in 0.49s vs 3.71s (7.6x speedup)
   stable var parallel_transfer_limit : Nat = 50; // Production-safe: matches NNS/SNS standard (protocol limit is 500)
   stable var min_reward_threshold : Nat = 10_000; // Minimum reward amount (dust threshold)
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
+  stable var distribution_timer_started_timestamp : Int = 0; // Track when the timer was started
   stable var distribution_round : Nat = 0; // Track distribution rounds
   stable var sync_fail_streak : Nat = 0; // Track consecutive balance sync failures for auto-pause safety mechanism
   // === Team Fee Configuration ===
@@ -200,6 +198,10 @@ shared persistent actor class Indexer () = this {
   stable var last_token_topup_timestamp : Int = 0; // Last token top-up time
   stable var last_token_cycle_check : Int = 0; // Last cycle check time (for monitoring)
   stable var token_topup_failures : Nat = 0; // Failed token top-up attempts
+  stable var token_last_result : Text = ""; // healthy | topped_up | indexer_low | all_refunded | check_failed
+  stable var token_consecutive_failures : Nat = 0; // Failed checks in a row; 0 after a good check
+  stable var last_token_balance_seen : Nat = 0; // Token cycle balance at the last successful query
+  transient var last_token_heartbeat : Int = 0; // Throttle for the daily "healthy" event
 
   // === Pending Swap Rollback for recovery ===
   stable var pending_rollback_pool : ?Principal = null; // Pool canister with stranded funds
@@ -1087,6 +1089,41 @@ shared persistent actor class Indexer () = this {
     };
   };
 
+  private func is_token_cycle_problem(result : Text) : Bool {
+    result == "indexer_low" or result == "all_refunded" or result == "check_failed";
+  };
+
+  // Event policy for the 60 s token cycle check. A problem is logged on its first failed check and then
+  // on every 5th consecutive one (about every 5 min). A healthy check logs nothing, except a one-time
+  // "recovered" after a problem and one heartbeat per day. The current state is always in get_token_cycle_status.
+  private func record_token_cycle_result(result : Text, message : Text, details : Text) : () {
+    let wasProblem = is_token_cycle_problem(token_last_result);
+    token_last_result := result;
+
+    if (is_token_cycle_problem(result)) {
+      token_consecutive_failures += 1;
+      if (token_consecutive_failures == 1 or token_consecutive_failures % 5 == 0) {
+        log_event(
+          #Error({ message = message }),
+          ?(details # " | Consecutive failed checks: " # Nat.toText(token_consecutive_failures)),
+          null
+        );
+      };
+    } else {
+      token_consecutive_failures := 0;
+      if (result == "healthy") {
+        let now = Time.now();
+        if (wasProblem) {
+          log_event(#Info({ message = "Token cycle check recovered: " # message }), null, null);
+          last_token_heartbeat := now;
+        } else if (now - last_token_heartbeat >= 86_400_000_000_000) {
+          log_event(#Info({ message = "Token cycle check healthy (daily heartbeat): " # message }), null, null);
+          last_token_heartbeat := now;
+        };
+      };
+    };
+  };
+
   // Internal callback for token cycle monitoring timer
   private func token_cycle_check_callback() : async () {
     if (not token_auto_topup_enabled) { return };
@@ -1109,7 +1146,8 @@ shared persistent actor class Indexer () = this {
           };
           
           let token_balance = await token_actor.get_cycles_balance();
-          
+          last_token_balance_seen := token_balance;
+
           // Check if below threshold
           if (token_balance < token_min_cycles_threshold) {
             // Check if we have enough cycles to send (keep 100B buffer)
@@ -1134,36 +1172,29 @@ shared persistent actor class Indexer () = this {
                   null,
                   null
                 );
+                record_token_cycle_result("topped_up", "", "");
               } else {
-                log_event(
-                  #Error({ message = "Insufficient cycles to top up token (All refunded)" }),
-                  ?("Indexer balance: " # Nat.toText(our_balance)),
-                  null
+                record_token_cycle_result(
+                  "all_refunded",
+                  "Insufficient cycles to top up token (All refunded)",
+                  "Indexer balance: " # Nat.toText(our_balance)
                 );
                 token_topup_failures += 1;
               };
             } else {
               // Indexer doesn't have enough cycles to send
-              log_event(
-                #Error({ message = "Insufficient Indexer cycles to top up token" }),
-                ?("Our balance: " # Nat.toText(our_balance)),
-                null
+              record_token_cycle_result(
+                "indexer_low",
+                "Insufficient Indexer cycles to top up token",
+                "Our balance: " # Nat.toText(our_balance)
               );
             };
           } else {
             // Token balance is healthy
-            log_event(
-              #Info({ message = "Token cycle check - balance healthy: " # Nat.toText(token_balance) # " cycles" }),
-              ?"Automatic check from timer",
-              null
-            );
+            record_token_cycle_result("healthy", "balance " # Nat.toText(token_balance) # " cycles", "");
           };
         } catch (e) {
-          log_event(
-            #Error({ message = "Token cycle check failed: " # Error.message(e) }),
-            null,
-            null
-          );
+          record_token_cycle_result("check_failed", "Token cycle check failed: " # Error.message(e), "Token query or deposit call failed");
           token_topup_failures += 1;
         };
         token_topup_lock_expires := 0;
@@ -1406,7 +1437,11 @@ shared persistent actor class Indexer () = this {
     let timerId = Timer.recurringTimer<system>(#seconds(intervalSeconds), callback);
     set_timer_id(timerType, ?timerId);
     set_timer_running(timerType, true);
-    
+
+    if (timerType == #Distribution) {
+      distribution_timer_started_timestamp := Time.now();
+    };
+
     log_event(
       #TimerStarted({ timer = get_timer_name(timerType) }),
       ?("Interval: " # Nat.toText(intervalMinutes) # " minutes"),
@@ -1698,9 +1733,14 @@ shared persistent actor class Indexer () = this {
         cycle_topup_count += 1;
         
         log_event(
-          #Info({ message = "Cycle top-up successful" }),
-          ?("Deposited " # Nat.toText(cycles) # " cycles to " # Principal.toText(targetCanister)),
-          null
+          #CycleTopupCompleted({
+            icpSpent = icpAmount;
+            cyclesReceived = cycles;
+            target = Principal.toText(targetCanister);
+            blockIndex = blockIndex;
+          }),
+          ?("Cycle top-up successful. Deposited " # Nat.toText(cycles) # " cycles to " # Principal.toText(targetCanister)),
+          null,
         );
         
         #ok({ cyclesDeposited = cycles; blockIndex = blockIndex });
@@ -1711,9 +1751,13 @@ shared persistent actor class Indexer () = this {
         let errMsg = "CMC notify_top_up failed - ICP held by CMC! Retry with block " # Nat.toText(blockIndex) # ": " # debug_show(e);
         log_error(errMsg);
         log_event(
-          #Error({ message = "Cycle top-up failed" }),
-          ?(errMsg),
-          null
+          #CycleTopupFailed({
+            icpSpent = icpAmount;
+            error = errMsg;
+            blockIndex = ?blockIndex;
+          }),
+          ?("Cycle top-up failed: " # errMsg),
+          null,
         );
         #err(errMsg);
       };
@@ -3839,7 +3883,7 @@ shared persistent actor class Indexer () = this {
           // User's net reward after fee deduction
           let userNetReward = icpReward.total - feePerTransfer;
           accountsWithRewards.add({ account = account; balance = balance; reward = userNetReward });
-          
+
           if (icpReward.pending > 0) { accountsToRemoveFromPending.add(account) };          
         };
       };
@@ -3852,7 +3896,7 @@ shared persistent actor class Indexer () = this {
       if (balance == 0 and pendingAmount > feePerTransfer + min_reward_threshold) {
         let userNetReward = pendingAmount - feePerTransfer;
         accountsWithRewards.add({ account = account; balance = 0; reward = userNetReward });
-        
+
         // Queue the account for safe removal later to avoid Concurrent Modification Trap
         accountsToRemoveFromPending.add(account);
       };
@@ -4073,26 +4117,7 @@ shared persistent actor class Indexer () = this {
           };
         };
       };
-      
-      // Log batch completion with detailed metrics
-      let batchEndTime = Time.now();
-      let batchDurationNanos = batchEndTime - batchStartTime;
-      let batchDurationSeconds = Int.abs(batchDurationNanos) / 1_000_000_000;
-      
-      log_event(
-        #DistributionCompleted({
-          round = distribution_round;
-          totalAccounts = batchSize;
-          successful = batchSuccessful;
-          failed = batchFailed;
-          distributedICP = 0; // Individual batch tracking
-        }),
-        ?("Batch " # Nat.toText(batchNumber) # "/" # Nat.toText((totalAccounts + parallel_transfer_limit - 1) / parallel_transfer_limit) 
-          # ": " # Nat.toText(batchSize) # " transfers in " # Nat.toText(batchDurationSeconds) # "s"
-          # " (Success: " # Nat.toText(batchSuccessful) # ", Failed: " # Nat.toText(batchFailed) # ")"),
-        null
-      );
-      
+
       offset := batchEnd;
     };
 
@@ -4101,20 +4126,25 @@ shared persistent actor class Indexer () = this {
     
     // Update distribution tracking
     last_distribution_timestamp := endTimestamp;
-    
-    // Log distribution completion or failure
-    // Use 'totalAccounts' instead of 'transferResults.size()'.
-    // 'transferResults' ignores skipped users (like those with 0 rewards), 'totalAccounts' is the true total.
-    
-    // if no users have reward or their rewards = transfer fee
+
+    // Build recipients array: [(principal_text, amount)] for all successful transfers
+    let recipientsArr : [(Text, Nat)] = Array.map<(Account, Nat), (Text, Nat)>(
+      Buffer.toArray(recipientRewards),
+      func(r : (Account, Nat)) : (Text, Nat) {
+        (Principal.toText(r.0.owner), r.1);
+      },
+    );
+
+    // Single final log event for the entire distribution round
     if (successful == 0 and failed == 0) {
       log_event(
         #DistributionCompleted({ 
           round = distribution_round;
           totalAccounts = totalAccounts;
-          successful = successful;
-          failed = failed;
-          distributedICP = distributedICP; 
+          successful = 0;
+          failed = 0;
+          distributedICP = 0;
+          recipients = [];
         }),
         ?("Empty Batch: No users qualified for rewards (Zero/Dust balances)."),
         null
@@ -4123,24 +4153,16 @@ shared persistent actor class Indexer () = this {
       // Complete Failure (All attempted transfers failed)
       log_event(
         #DistributionFailed({ error = "All attempted transfers failed" }),
-        ?("Total accounts: " # Nat.toText(totalAccounts) # ", Failed: " # Nat.toText(failed)),
-        null
-      );
-    } else if (failed > 0){
-      // Partial Failure (Some transfers succeeded, some failed)
-      log_event(
-        #DistributionCompleted({
-          round = distribution_round;
-          totalAccounts = totalAccounts;
-          successful = successful;
-          failed = failed;
-          distributedICP = distributedICP;
-        }),
-        ?("WARNING: Partial Failure! ⚠️ " # Nat.toText(failed) # " transfers failed out of " # Nat.toText(totalAccounts) # " accounts."),
-        null
+        ?("Total: " # Nat.toText(totalAccounts) # ", Failed: " # Nat.toText(failed)),
+        null,
       );
     } else {
-      // Complete Success (All transfers processed perfectly)
+      // Partial or full success — one log with ALL recipients
+      let statusNote = if (failed > 0) {
+        "Partial: " # Nat.toText(failed) # " failed";
+      } else {
+        "All succeeded";
+      };
       log_event(
         #DistributionCompleted({
           round = distribution_round;
@@ -4148,9 +4170,10 @@ shared persistent actor class Indexer () = this {
           successful = successful;
           failed = failed;
           distributedICP = distributedICP;
+          recipients = recipientsArr;
         }),
-        ?("All transfers succeeded. Available ICP: " # Nat.toText(availableICP) # ", Total user balances: " # Nat.toText(totalUserBalances)),
-        null
+        ?(statusNote # ". Available ICP: " # Nat.toText(availableICP) # ", Total users: " # Nat.toText(totalAccounts)),
+        null,
       );
     };
     
@@ -4262,12 +4285,20 @@ shared persistent actor class Indexer () = this {
     
     // Optimization: Calculate next distribution time using O(1) division to prevent CPU instruction limit traps (DoS)
     // that sequentially occur in while-loops if the canister was stopped/paused for long periods
-    let nextDistTime = if (last_distribution_timestamp > 0 and intervalNanos > 0) { 
-      let elapsedNat = Int.abs(now - last_distribution_timestamp);
-      let missedIntervals = elapsedNat / intervalNanos;
-      last_distribution_timestamp + ((missedIntervals + 1) * intervalNanos)
+    let anchorTime = if (last_distribution_timestamp > 0) {
+      last_distribution_timestamp;
+    } else if (distribution_timer_started_timestamp > 0) {
+      distribution_timer_started_timestamp;
     } else {
-      now // If never distributed, next is now
+      now;
+    };
+
+    let nextDistTime = if (anchorTime > 0 and intervalNanos > 0) {
+      let elapsedNat = Int.abs(now - anchorTime);
+      let missedIntervals = elapsedNat / intervalNanos;
+      anchorTime + ((missedIntervals + 1) * intervalNanos);
+    } else {
+      now // If never started, next is now
     };
     
     // Calculate seconds remaining (always positive or 0)
@@ -4287,7 +4318,9 @@ shared persistent actor class Indexer () = this {
     };
   };
   
-  // Get team fee configuration
+  // Get team fee configuration.
+  // Note: teamFeeAccountPrincipal duplicates the owner field of teamFeeAccount as Text so
+  // the Candid UI JSON tab can render the response (Principal is not JSON-serialisable).
   public query ({ caller }) func get_team_fee_config() : async {
     teamFeeAccount : ?Account;
     teamFeeAccountPrincipal : ?Text; // owner principal as text — for JSON tab readability
@@ -4345,9 +4378,7 @@ shared persistent actor class Indexer () = this {
     Array.find<TeamFeeRecord>(team_fee_records, func(tfr) { tfr.round == round })
   };
 
-  // === Token Cycle Auto Top-up Query Functions ===
-  
-  /// Get token cycle auto top-up status and statistics
+  // Get comprehensive team fee statistics including pending and distributed
   public query ({ caller }) func get_team_fee_stats() : async {
     pendingAmount : Nat;
     totalDistributed : Nat;
@@ -4363,6 +4394,7 @@ shared persistent actor class Indexer () = this {
     };
   };
 
+  // Manually force-send any accumulated pending team fees
   public shared ({ caller }) func admin_flush_pending_team_fee() : async Result.Result<Text, Text> {
     assert_owner(caller);
 
@@ -4408,6 +4440,8 @@ shared persistent actor class Indexer () = this {
     };
   };
 
+  // === Token Cycle Auto Top-up Query Functions ===
+  /// Get token cycle auto top-up status and statistics
   public query ({ caller }) func get_token_cycle_status() : async {
     timer_running : Bool;
     auto_topup_enabled : Bool;
@@ -4419,6 +4453,9 @@ shared persistent actor class Indexer () = this {
     last_topup : Int;
     last_check : Int;
     failures : Nat;
+    last_result : Text;
+    consecutive_failures : Nat;
+    last_token_balance : Nat;
   } {
     guard_query(caller);
     {
@@ -4432,6 +4469,9 @@ shared persistent actor class Indexer () = this {
       last_topup = last_token_topup_timestamp;
       last_check = last_token_cycle_check;
       failures = token_topup_failures;
+      last_result = token_last_result;
+      consecutive_failures = token_consecutive_failures;
+      last_token_balance = last_token_balance_seen;
     }
   };
   

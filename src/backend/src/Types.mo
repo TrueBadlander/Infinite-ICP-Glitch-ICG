@@ -273,7 +273,7 @@ module Types {
   // Event Logging System
   public type EventType = {
     #DistributionStarted;
-    #DistributionCompleted : { round : Nat; totalAccounts : Nat; successful : Nat; failed : Nat; distributedICP : Nat };
+    #DistributionCompleted : { round : Nat; totalAccounts : Nat; successful : Nat; failed : Nat; distributedICP : Nat; recipients : [(Text, Nat)] };
     #DistributionFailed : { error : Text };
     #BalanceSyncCompleted : { accountsSynced : Nat; transactionsProcessed : Nat; lastIndex : ?Nat };
     #BalanceSyncFailed : { error : Text };
@@ -284,6 +284,8 @@ module Types {
     #RollbackInitiated : { pool : Text; token : Text; amount : Nat; reason : Text };
     #RollbackCompleted : { pool : Text; recovered : Nat };
     #RollbackFailed : { pool : Text; amount : Nat };
+    #CycleTopupCompleted : { icpSpent : Nat; cyclesReceived : Nat; target : Text; blockIndex : Nat };
+    #CycleTopupFailed : { icpSpent : Nat; error : Text; blockIndex : ?Nat };
     #TeamFeeSkipped : { skipped : Nat; pendingBalance : Nat; round : Nat };
     #TimerStarted : { timer : Text };
     #TimerStopped : { timer : Text };
@@ -306,6 +308,8 @@ module Types {
     #RollbackInitiated;
     #RollbackCompleted;
     #RollbackFailed;
+    #CycleTopupCompleted;
+    #CycleTopupFailed;
     #TeamFeeSkipped;
     #TimerStarted;
     #TimerStopped;
