@@ -26,6 +26,7 @@ module SwapValidation {
           };
           balance;
         };
+
         case (#ICPToICG) {
           // For ICP, leave room for fees
           if (balance < tokenFee) {

@@ -170,7 +170,7 @@ After researching ICRC1 implementation and testing extensively:
 
 **With treasury disabled:**
 - ✅ Pool IS registered as DEX (no blocking)
-- ✅ Bot blocking doesn't apply (pool whitelisted)
+- ✅ Bot blocking doesn't apply (pool is a registered DEX)
 - ✅ Tax logic completely skipped (treasury = null)
 - ✅ Should go straight to plain_transfer
 - ❌ **But withdraw STILL fails!**
@@ -374,7 +374,7 @@ You need to either:
 NOT caused by:
 - ✅ ICG token - transfers work perfectly in isolation
 - ✅ Tax system - disabled (treasury = null)
-- ✅ Bot blocking - pool is whitelisted
+- ✅ Bot blocking - pool is a registered DEX
 - ✅ DEX registration - pool is registered
 
 Caused by:

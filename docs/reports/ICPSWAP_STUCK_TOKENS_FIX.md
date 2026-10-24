@@ -189,12 +189,10 @@ dfx canister call icg admin_set_bot_blocking '(false)'
   - Line 877: `admin_remove_dex()` function
 
 - **Analysis Documents:**
-  - [BOT_TRAP_ANALYSIS.md](../BOT_TRAP_ANALYSIS.md) - Explains the bot protection system
   - [SWAP_FAILURE_ANALYSIS.md](../SWAP_FAILURE_ANALYSIS.md) - Details ICRC1 workflow issues
 
 - **Configuration:**
   - [canister_ids.json](../canister_ids.json) - Canister IDs
-
 
 ## Canister IDs Reference
 
