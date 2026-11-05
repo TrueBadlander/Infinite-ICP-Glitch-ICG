@@ -203,6 +203,13 @@ shared persistent actor class Indexer () = this {
   stable var last_token_balance_seen : Nat = 0; // Token cycle balance at the last successful query
   transient var last_token_heartbeat : Int = 0; // Throttle for the daily "healthy" event
 
+  /// Registered Auto-Compounding & Ecosystem Liquidity Vaults.
+  /// Standard canister principals are excluded from rewards by default to avoid diluting users.
+  /// However, approved smart vaults registered here participate in holder distributions
+  /// because they systematically reinvest (compound) all received ICP rewards back into ICG on DEXes,
+  /// driving sustainable buy volume and replenishing the reward pool for all token holders.
+  stable var compounder_vaults : [Principal] = [];
+  
   // === Pending Swap Rollback for recovery ===
   stable var pending_rollback_pool : ?Principal = null; // Pool canister with stranded funds
   stable var pending_rollback_token : ?Principal = null; // Token type to withdraw
@@ -383,6 +390,9 @@ shared persistent actor class Indexer () = this {
     #admin_set_debug_mode : () -> Bool;
     #admin_set_max_events : () -> Nat;
     #admin_clear_events : () -> ();
+    #get_registered_compounder_vaults : () -> ();
+    #admin_register_compounder_vault : () -> Principal;
+    #admin_deregister_compounder_vault : () -> Principal;
   }) : Bool {
     switch (method) {
       case (#status _) true;
@@ -406,6 +416,7 @@ shared persistent actor class Indexer () = this {
       case (#get_events_by_type _) true;
       case (#get_events_page _) true;
       case (#calculate_estimated_rewards _) true;
+      case (#get_registered_compounder_vaults _) true;
       case _ false;
     };
   };
@@ -435,6 +446,7 @@ shared persistent actor class Indexer () = this {
       #get_events_by_type : () -> (Types.EventTypeFilter, ?Nat, ?Nat, { #No; #Yes });
       #get_events_page : () -> (Nat, Nat);
       #calculate_estimated_rewards : () -> (Nat, Nat, Nat);
+      #get_registered_compounder_vaults : () -> ();
 
       // ---- update methods ----
       #fetch_and_analyze : () -> ();
@@ -482,6 +494,8 @@ shared persistent actor class Indexer () = this {
       #admin_set_debug_mode : () -> Bool;
       #admin_set_max_events : () -> Nat;
       #admin_clear_events : () -> ();
+      #admin_register_compounder_vault : () -> Principal;
+      #admin_deregister_compounder_vault : () -> Principal;
     }
   }) : Bool {
     if (is_query_method(msg)) {
@@ -608,6 +622,43 @@ shared persistent actor class Indexer () = this {
       null,
       ?caller,
     );
+  };
+
+    public shared ({ caller }) func admin_register_compounder_vault(vault : Principal) : async Bool {
+    assert_owner(caller);
+    if (not is_registered_compounder_vault(vault)) {
+      compounder_vaults := Array.append(compounder_vaults, [vault]);
+      log_event(
+        #ConfigChanged({
+          setting = "compounder_vault_registered";
+          oldValue = "";
+          newValue = Principal.toText(vault);
+        }),
+        null,
+        ?caller
+      );
+    };
+    return true;
+  };
+
+  public shared ({ caller }) func admin_deregister_compounder_vault(vault : Principal) : async Bool {
+    assert_owner(caller);
+    compounder_vaults := Array.filter<Principal>(compounder_vaults, func(c) { c != vault });
+    log_event(
+      #ConfigChanged({
+        setting = "compounder_vault_deregistered";
+        oldValue = Principal.toText(vault);
+        newValue = "";
+      }),
+      null,
+      ?caller
+    );
+    return true;
+  };
+
+  public query ({ caller }) func get_registered_compounder_vaults() : async [Principal] {
+    guard_query(caller);
+    return compounder_vaults;
   };
 
   /// Configure the maximum number of parallel ICP transfers per batch
@@ -3641,6 +3692,10 @@ shared persistent actor class Indexer () = this {
     blob.size() < 29
   };
 
+  private func is_registered_compounder_vault(p : Principal) : Bool {
+    Array.find<Principal>(compounder_vaults, func(c) { c == p }) != null;
+  };
+
   // Queries are free only when called from a wallet; calls from other canisters are paid by us
   private func guard_query(caller : Principal) {
     if (not Principal.isAnonymous(caller) and is_canister_principal(caller)) {
@@ -3667,7 +3722,11 @@ shared persistent actor class Indexer () = this {
     if (account.owner == Principal.fromActor(this)) {
       return false;
     };
-    
+    // Whitelisted canisters receive rewards like regular users
+    if (is_registered_compounder_vault(account.owner)) {
+      return true;
+    };
+
     // Filter out all canister principals (keep only user principals)
     if (is_canister_principal(account.owner)) {
       return false;
