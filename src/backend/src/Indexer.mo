@@ -20,6 +20,7 @@ import Result "mo:base/Result";
 import Int "mo:base/Int";
 import ExperimentalCycles "mo:base/ExperimentalCycles";
 import Array "mo:base/Array";
+import Set "mo:map/Set";
 import Debug "mo:base/Debug";
 import Types "Types";
 import AccountUtils "utils/AccountUtils";
@@ -220,8 +221,10 @@ shared persistent actor class Indexer () = this {
   public type DistributionSnapshot = Types.DistributionSnapshot;
   
   stable var distribution_snapshots : [DistributionSnapshot] = [];
-  stable var max_snapshots : Nat = 100; // Keep last 100 snapshots
-  
+  stable var max_snapshots : Nat = 100_000; // Keep last 100,000 snapshots (all history)
+  stable var total_user_rewards_distributed : Nat = 0; // Total ICP distributed to users
+  stable var unique_rewarded_wallets = Set.new<Principal>();
+
   // Team Fee Records - Separate from distribution snapshots to avoid breaking stable memory
   public type TeamFeeRecord = Types.TeamFeeRecord;
   
@@ -393,6 +396,7 @@ shared persistent actor class Indexer () = this {
     #get_registered_compounder_vaults : () -> ();
     #admin_register_compounder_vault : () -> Principal;
     #admin_deregister_compounder_vault : () -> Principal;
+    #get_distribution_stats : () -> ();
   }) : Bool {
     switch (method) {
       case (#status _) true;
@@ -417,6 +421,7 @@ shared persistent actor class Indexer () = this {
       case (#get_events_page _) true;
       case (#calculate_estimated_rewards _) true;
       case (#get_registered_compounder_vaults _) true;
+      case (#get_distribution_stats _) true;
       case _ false;
     };
   };
@@ -447,6 +452,7 @@ shared persistent actor class Indexer () = this {
       #get_events_page : () -> (Nat, Nat);
       #calculate_estimated_rewards : () -> (Nat, Nat, Nat);
       #get_registered_compounder_vaults : () -> ();
+      #get_distribution_stats : () -> ();
 
       // ---- update methods ----
       #fetch_and_analyze : () -> ();
@@ -4268,6 +4274,14 @@ shared persistent actor class Indexer () = this {
       topRecipients = topRecipients;
     };
     
+    // Update cumulative distribution totals
+    total_user_rewards_distributed += distributedICP;
+
+    // Add unique rewarded wallet principals to the Set
+    for ((acc, _) in recipientRewards.vals()) {
+      ignore Set.put(unique_rewarded_wallets, Set.phash, acc.owner);
+    };
+
     // Append snapshot to history (keep last max_snapshots)
     let newSnapshots = Buffer.Buffer<DistributionSnapshot>(max_snapshots);
     
@@ -4329,7 +4343,20 @@ shared persistent actor class Indexer () = this {
     guard_query(caller);
     newest_first_page(distribution_snapshots, Option.get(offset, 0), clamp_page_limit(limit));
   };
-  
+  /// Distribution Statistics: total ICP distributed, USD value, total rounds, and unique wallets
+  public query ({ caller }) func get_distribution_stats() : async {
+    totalDistributedICP : Nat;
+    uniqueWalletsRewarded : Nat;
+    totalRoundsCompleted : Nat;
+  } {
+    guard_query(caller);
+    {
+      totalDistributedICP = total_user_rewards_distributed;
+      uniqueWalletsRewarded = Set.size(unique_rewarded_wallets);
+      totalRoundsCompleted = distribution_round;
+    };
+  };
+
   // Get distribution timer information for countdown
   public query ({ caller }) func get_distribution_timer_info() : async {
     nextDistributionTime : Int;
