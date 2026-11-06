@@ -5,6 +5,13 @@
 
 set -euo pipefail
 
+project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$project_root"
+if [[ ! -f dfx.json ]]; then
+    echo "Missing local dfx.json. Run ./scripts/setup_dfx.sh first." >&2
+    exit 1
+fi
+
 # ─────────────────────────────────────────────────────────────────────────────
 # LOGGING SETUP
 # ─────────────────────────────────────────────────────────────────────────────
@@ -136,6 +143,12 @@ if [[ ! "$CONFIRM_ID" =~ ^[Yy]$ ]]; then
     err "Deployment aborted. Switch your identity using 'dfx identity use <name>' and run again."
 fi
 IDENTITY="$CURRENT_IDENTITY"
+
+if [[ -f canister_ids.json ]] && grep -q "\"$TOKEN_CANISTER\"" canister_ids.json; then
+    echo "  Existing IC canister IDs found in canister_ids.json. This run will deploy to them."
+    read -rp "  Type UPGRADE to reuse those canisters: " CONFIRM_EXISTING
+    [[ "$CONFIRM_EXISTING" == "UPGRADE" ]] || err "Deployment aborted."
+fi
 
 echo -e "\n${YELLOW}Please select deployment mode:${NC}"
 read -rp "  Deploy for Testing (T) or Production (P)? [T/p]: " DEPLOY_MODE

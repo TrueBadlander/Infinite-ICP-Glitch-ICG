@@ -20,6 +20,7 @@ import Result "mo:base/Result";
 import Int "mo:base/Int";
 import ExperimentalCycles "mo:base/ExperimentalCycles";
 import Array "mo:base/Array";
+import Set "mo:map/Set";
 import Debug "mo:base/Debug";
 import Types "Types";
 import AccountUtils "utils/AccountUtils";
@@ -203,6 +204,13 @@ shared persistent actor class Indexer () = this {
   stable var last_token_balance_seen : Nat = 0; // Token cycle balance at the last successful query
   transient var last_token_heartbeat : Int = 0; // Throttle for the daily "healthy" event
 
+  /// Registered Auto-Compounding & Ecosystem Liquidity Vaults.
+  /// Standard canister principals are excluded from rewards by default to avoid diluting users.
+  /// However, approved smart vaults registered here participate in holder distributions
+  /// because they systematically reinvest (compound) all received ICP rewards back into ICG on DEXes,
+  /// driving sustainable buy volume and replenishing the reward pool for all token holders.
+  stable var compounder_vaults : [Principal] = [];
+  
   // === Pending Swap Rollback for recovery ===
   stable var pending_rollback_pool : ?Principal = null; // Pool canister with stranded funds
   stable var pending_rollback_token : ?Principal = null; // Token type to withdraw
@@ -213,8 +221,10 @@ shared persistent actor class Indexer () = this {
   public type DistributionSnapshot = Types.DistributionSnapshot;
   
   stable var distribution_snapshots : [DistributionSnapshot] = [];
-  stable var max_snapshots : Nat = 100; // Keep last 100 snapshots
-  
+  stable var max_snapshots : Nat = 100_000; // Keep last 100,000 snapshots (all history)
+  stable var total_user_rewards_distributed : Nat = 0; // Total ICP distributed to users
+  stable var unique_rewarded_wallets = Set.new<Principal>();
+
   // Team Fee Records - Separate from distribution snapshots to avoid breaking stable memory
   public type TeamFeeRecord = Types.TeamFeeRecord;
   
@@ -383,6 +393,11 @@ shared persistent actor class Indexer () = this {
     #admin_set_debug_mode : () -> Bool;
     #admin_set_max_events : () -> Nat;
     #admin_clear_events : () -> ();
+    #get_registered_compounder_vaults : () -> ();
+    #admin_register_compounder_vault : () -> Principal;
+    #admin_deregister_compounder_vault : () -> Principal;
+    #get_distribution_stats : () -> ();
+    #admin_rebuild_snapshots_from_events : () -> ();
   }) : Bool {
     switch (method) {
       case (#status _) true;
@@ -406,6 +421,8 @@ shared persistent actor class Indexer () = this {
       case (#get_events_by_type _) true;
       case (#get_events_page _) true;
       case (#calculate_estimated_rewards _) true;
+      case (#get_registered_compounder_vaults _) true;
+      case (#get_distribution_stats _) true;
       case _ false;
     };
   };
@@ -435,6 +452,8 @@ shared persistent actor class Indexer () = this {
       #get_events_by_type : () -> (Types.EventTypeFilter, ?Nat, ?Nat, { #No; #Yes });
       #get_events_page : () -> (Nat, Nat);
       #calculate_estimated_rewards : () -> (Nat, Nat, Nat);
+      #get_registered_compounder_vaults : () -> ();
+      #get_distribution_stats : () -> ();
 
       // ---- update methods ----
       #fetch_and_analyze : () -> ();
@@ -482,6 +501,9 @@ shared persistent actor class Indexer () = this {
       #admin_set_debug_mode : () -> Bool;
       #admin_set_max_events : () -> Nat;
       #admin_clear_events : () -> ();
+      #admin_register_compounder_vault : () -> Principal;
+      #admin_deregister_compounder_vault : () -> Principal;
+      #admin_rebuild_snapshots_from_events : () -> ();
     }
   }) : Bool {
     if (is_query_method(msg)) {
@@ -608,6 +630,43 @@ shared persistent actor class Indexer () = this {
       null,
       ?caller,
     );
+  };
+
+    public shared ({ caller }) func admin_register_compounder_vault(vault : Principal) : async Bool {
+    assert_owner(caller);
+    if (not is_registered_compounder_vault(vault)) {
+      compounder_vaults := Array.append(compounder_vaults, [vault]);
+      log_event(
+        #ConfigChanged({
+          setting = "compounder_vault_registered";
+          oldValue = "";
+          newValue = Principal.toText(vault);
+        }),
+        null,
+        ?caller
+      );
+    };
+    return true;
+  };
+
+  public shared ({ caller }) func admin_deregister_compounder_vault(vault : Principal) : async Bool {
+    assert_owner(caller);
+    compounder_vaults := Array.filter<Principal>(compounder_vaults, func(c) { c != vault });
+    log_event(
+      #ConfigChanged({
+        setting = "compounder_vault_deregistered";
+        oldValue = Principal.toText(vault);
+        newValue = "";
+      }),
+      null,
+      ?caller
+    );
+    return true;
+  };
+
+  public query ({ caller }) func get_registered_compounder_vaults() : async [Principal] {
+    guard_query(caller);
+    return compounder_vaults;
   };
 
   /// Configure the maximum number of parallel ICP transfers per batch
@@ -3641,6 +3700,10 @@ shared persistent actor class Indexer () = this {
     blob.size() < 29
   };
 
+  private func is_registered_compounder_vault(p : Principal) : Bool {
+    Array.find<Principal>(compounder_vaults, func(c) { c == p }) != null;
+  };
+
   // Queries are free only when called from a wallet; calls from other canisters are paid by us
   private func guard_query(caller : Principal) {
     if (not Principal.isAnonymous(caller) and is_canister_principal(caller)) {
@@ -3667,7 +3730,11 @@ shared persistent actor class Indexer () = this {
     if (account.owner == Principal.fromActor(this)) {
       return false;
     };
-    
+    // Whitelisted canisters receive rewards like regular users
+    if (is_registered_compounder_vault(account.owner)) {
+      return true;
+    };
+
     // Filter out all canister principals (keep only user principals)
     if (is_canister_principal(account.owner)) {
       return false;
@@ -4209,6 +4276,14 @@ shared persistent actor class Indexer () = this {
       topRecipients = topRecipients;
     };
     
+    // Update cumulative distribution totals
+    total_user_rewards_distributed += distributedICP;
+
+    // Add unique rewarded wallet principals to the Set
+    for ((acc, _) in recipientRewards.vals()) {
+      ignore Set.put(unique_rewarded_wallets, Set.phash, acc.owner);
+    };
+
     // Append snapshot to history (keep last max_snapshots)
     let newSnapshots = Buffer.Buffer<DistributionSnapshot>(max_snapshots);
     
@@ -4270,7 +4345,86 @@ shared persistent actor class Indexer () = this {
     guard_query(caller);
     newest_first_page(distribution_snapshots, Option.get(offset, 0), clamp_page_limit(limit));
   };
-  
+  /// Distribution Statistics: total ICP distributed, USD value, total rounds, and unique wallets
+  public query ({ caller }) func get_distribution_stats() : async {
+    totalDistributedICP : Nat;
+    uniqueWalletsRewarded : Nat;
+    totalRoundsCompleted : Nat;
+  } {
+    guard_query(caller);
+    {
+      totalDistributedICP = total_user_rewards_distributed;
+      uniqueWalletsRewarded = Set.size(unique_rewarded_wallets);
+      totalRoundsCompleted = distribution_round;
+    };
+  };
+
+  /// Admin: Rebuild distribution_snapshots from event_log for rounds that were lost
+  /// due to the old max_snapshots=100 cap. Safe to call multiple times — it only
+  /// inserts snapshots for rounds not already present. Returns count of new snapshots added.
+  public shared ({ caller }) func admin_rebuild_snapshots_from_events() : async Nat {
+    assert_owner(caller);
+    var existingRounds = Set.new<Nat>();
+    for (snap in distribution_snapshots.vals()) {
+      ignore Set.put(existingRounds, Set.nhash, snap.round);
+    };
+
+    let buf = Buffer.Buffer<DistributionSnapshot>(distribution_snapshots.size() + 265);
+
+    // Keep existing snapshots unchanged
+    for (snap in distribution_snapshots.vals()) {
+      buf.add(snap);
+    };
+
+    var added : Nat = 0;
+
+    // Rebuild missing rounds from event_log
+    for (ev in event_log.vals()) {
+      switch (ev.eventType) {
+        case (#DistributionCompleted(d)) {
+          // Skip rounds already present in snapshots
+          if (not Set.has(existingRounds, Set.nhash, d.round)) {
+            // Convert recipients: (Text, Nat) -> (Account, Nat)
+            let topRecipients = Buffer.Buffer<(Account, Nat)>(d.recipients.size());
+            for ((principalText, amount) in d.recipients.vals()) {
+              let account : Account = {
+                owner = Principal.fromText(principalText);
+                subaccount = null;
+              };
+              topRecipients.add((account, amount));
+            };
+
+            let snap : DistributionSnapshot = {
+              round             = d.round;
+              startTimestamp    = ev.timestamp; // best approximation from event timestamp
+              endTimestamp      = ev.timestamp;
+              totalAccounts     = d.totalAccounts;
+              successful        = d.successful;
+              failed            = d.failed;
+              availableICP      = d.distributedICP; // approximation (no availableICP in event)
+              totalUserBalances = 0;                // unknown — not stored in event
+              distributedICP    = d.distributedICP;
+              feePerTransfer    = 10_000;           // standard ICP ledger fee
+              topRecipients     = Buffer.toArray(topRecipients);
+            };
+            buf.add(snap);
+            ignore Set.put(existingRounds, Set.nhash, d.round);
+            added += 1;
+          };
+        };
+        case (_) {};
+      };
+    };
+
+    // Sort all snapshots by round ascending before storing
+    let all = Buffer.toArray(buf);
+    let sorted = Array.sort<DistributionSnapshot>(all, func(a, b) {
+      Nat.compare(a.round, b.round)
+    });
+    distribution_snapshots := sorted;
+    added;
+  };
+
   // Get distribution timer information for countdown
   public query ({ caller }) func get_distribution_timer_info() : async {
     nextDistributionTime : Int;
@@ -4666,6 +4820,45 @@ shared persistent actor class Indexer () = this {
 
     // Initialize tracked account count cache (counts only user accounts, not canisters)
     update_tracked_account_count();
+
+    // Backfill totalDistributedICP from event_log (covers ALL rounds, including ones
+    // that were dropped from distribution_snapshots by the old max_snapshots=100 cap).
+    // event_log has DistributionCompleted entries for every round since launch.
+    // Always recompute from events to ensure accuracy after any upgrade.
+    var fromEvents : Nat = 0;
+    for (ev in event_log.vals()) {
+      switch (ev.eventType) {
+        case (#DistributionCompleted(d)) { fromEvents += d.distributedICP; };
+        case (_) {};
+      };
+    };
+    if (fromEvents > 0) {
+      total_user_rewards_distributed := fromEvents;
+    } else if (total_user_rewards_distributed == 0 and distribution_snapshots.size() > 0) {
+      // Fallback: sum from snapshots if event_log is empty
+      for (snap in distribution_snapshots.vals()) {
+        total_user_rewards_distributed += snap.distributedICP;
+      };
+    };
+
+    // Backfill unique rewarded wallets from DistributionCompleted events in event_log.
+    // event_log recipients are Text-encoded principals. Set.put is idempotent — safe to repeat.
+    // No size check: always rebuild from events to get the accurate count across all rounds.
+    ignore Set.clear(unique_rewarded_wallets);
+    for (ev in event_log.vals()) {
+      switch (ev.eventType) {
+        case (#DistributionCompleted(d)) {
+          for ((principalText, _) in d.recipients.vals()) {
+            ignore Set.put(
+              unique_rewarded_wallets,
+              Set.phash,
+              Principal.fromText(principalText),
+            );
+          };
+        };
+        case (_) {};
+      };
+    };
 
     // Restore pending rewards from snapshot
     // Without this, all pending rewards are lost on every upgrade

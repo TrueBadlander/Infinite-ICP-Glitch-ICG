@@ -26,4 +26,23 @@ Distribution snapshots and paged events make the rounds and swap outcomes inspec
 - `tests/` — local and integration tests.
 - `docs/` — design notes, deployment notes, and incident reports.
 
+## Build locally
+
+Install `dfx` and `mops`, then run:
+
+```sh
+mops toolchain init  # one-time setup
+mops install
+./scripts/setup_dfx.sh
+dfx build --check --all
+```
+
+`dfx.json` and `canister_ids.json` are local files and are ignored by Git. `setup_dfx.sh` creates `dfx.json` for the two canisters using the source and Candid files in this repository. It leaves an existing file untouched.
+
+The tests under `tests/` use a local replica or explicitly configured test identities. Read each script before running it; some integration scripts target the IC network.
+
+## Deployment
+
+`scripts/deploy.sh` is an interactive **IC mainnet** deployment script. On a fresh setup it creates canisters, deploys code, mints the initial supply, and configures the Indexer. Review its settings and use the intended dfx identity before running it. If a local `canister_ids.json` already names the canisters, the script requires an extra confirmation before reusing those IDs.
+
 More detailed implementation notes are in [`docs/optimization_docs/`](docs/optimization_docs/) and [`docs/reports/`](docs/reports/).
