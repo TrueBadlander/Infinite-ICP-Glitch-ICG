@@ -397,6 +397,7 @@ shared persistent actor class Indexer () = this {
     #admin_register_compounder_vault : () -> Principal;
     #admin_deregister_compounder_vault : () -> Principal;
     #get_distribution_stats : () -> ();
+    #admin_rebuild_snapshots_from_events : () -> ();
   }) : Bool {
     switch (method) {
       case (#status _) true;
@@ -502,6 +503,7 @@ shared persistent actor class Indexer () = this {
       #admin_clear_events : () -> ();
       #admin_register_compounder_vault : () -> Principal;
       #admin_deregister_compounder_vault : () -> Principal;
+      #admin_rebuild_snapshots_from_events : () -> ();
     }
   }) : Bool {
     if (is_query_method(msg)) {
@@ -4357,6 +4359,72 @@ shared persistent actor class Indexer () = this {
     };
   };
 
+  /// Admin: Rebuild distribution_snapshots from event_log for rounds that were lost
+  /// due to the old max_snapshots=100 cap. Safe to call multiple times — it only
+  /// inserts snapshots for rounds not already present. Returns count of new snapshots added.
+  public shared ({ caller }) func admin_rebuild_snapshots_from_events() : async Nat {
+    assert_owner(caller);
+    var existingRounds = Set.new<Nat>();
+    for (snap in distribution_snapshots.vals()) {
+      ignore Set.put(existingRounds, Set.nhash, snap.round);
+    };
+
+    let buf = Buffer.Buffer<DistributionSnapshot>(distribution_snapshots.size() + 265);
+
+    // Keep existing snapshots unchanged
+    for (snap in distribution_snapshots.vals()) {
+      buf.add(snap);
+    };
+
+    var added : Nat = 0;
+
+    // Rebuild missing rounds from event_log
+    for (ev in event_log.vals()) {
+      switch (ev.eventType) {
+        case (#DistributionCompleted(d)) {
+          // Skip rounds already present in snapshots
+          if (not Set.has(existingRounds, Set.nhash, d.round)) {
+            // Convert recipients: (Text, Nat) -> (Account, Nat)
+            let topRecipients = Buffer.Buffer<(Account, Nat)>(d.recipients.size());
+            for ((principalText, amount) in d.recipients.vals()) {
+              let account : Account = {
+                owner = Principal.fromText(principalText);
+                subaccount = null;
+              };
+              topRecipients.add((account, amount));
+            };
+
+            let snap : DistributionSnapshot = {
+              round             = d.round;
+              startTimestamp    = ev.timestamp; // best approximation from event timestamp
+              endTimestamp      = ev.timestamp;
+              totalAccounts     = d.totalAccounts;
+              successful        = d.successful;
+              failed            = d.failed;
+              availableICP      = d.distributedICP; // approximation (no availableICP in event)
+              totalUserBalances = 0;                // unknown — not stored in event
+              distributedICP    = d.distributedICP;
+              feePerTransfer    = 10_000;           // standard ICP ledger fee
+              topRecipients     = Buffer.toArray(topRecipients);
+            };
+            buf.add(snap);
+            ignore Set.put(existingRounds, Set.nhash, d.round);
+            added += 1;
+          };
+        };
+        case (_) {};
+      };
+    };
+
+    // Sort all snapshots by round ascending before storing
+    let all = Buffer.toArray(buf);
+    let sorted = Array.sort<DistributionSnapshot>(all, func(a, b) {
+      Nat.compare(a.round, b.round)
+    });
+    distribution_snapshots := sorted;
+    added;
+  };
+
   // Get distribution timer information for countdown
   public query ({ caller }) func get_distribution_timer_info() : async {
     nextDistributionTime : Int;
@@ -4752,6 +4820,45 @@ shared persistent actor class Indexer () = this {
 
     // Initialize tracked account count cache (counts only user accounts, not canisters)
     update_tracked_account_count();
+
+    // Backfill totalDistributedICP from event_log (covers ALL rounds, including ones
+    // that were dropped from distribution_snapshots by the old max_snapshots=100 cap).
+    // event_log has DistributionCompleted entries for every round since launch.
+    // Always recompute from events to ensure accuracy after any upgrade.
+    var fromEvents : Nat = 0;
+    for (ev in event_log.vals()) {
+      switch (ev.eventType) {
+        case (#DistributionCompleted(d)) { fromEvents += d.distributedICP; };
+        case (_) {};
+      };
+    };
+    if (fromEvents > 0) {
+      total_user_rewards_distributed := fromEvents;
+    } else if (total_user_rewards_distributed == 0 and distribution_snapshots.size() > 0) {
+      // Fallback: sum from snapshots if event_log is empty
+      for (snap in distribution_snapshots.vals()) {
+        total_user_rewards_distributed += snap.distributedICP;
+      };
+    };
+
+    // Backfill unique rewarded wallets from DistributionCompleted events in event_log.
+    // event_log recipients are Text-encoded principals. Set.put is idempotent — safe to repeat.
+    // No size check: always rebuild from events to get the accurate count across all rounds.
+    ignore Set.clear(unique_rewarded_wallets);
+    for (ev in event_log.vals()) {
+      switch (ev.eventType) {
+        case (#DistributionCompleted(d)) {
+          for ((principalText, _) in d.recipients.vals()) {
+            ignore Set.put(
+              unique_rewarded_wallets,
+              Set.phash,
+              Principal.fromText(principalText),
+            );
+          };
+        };
+        case (_) {};
+      };
+    };
 
     // Restore pending rewards from snapshot
     // Without this, all pending rewards are lost on every upgrade
