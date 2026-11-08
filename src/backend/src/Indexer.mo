@@ -225,6 +225,19 @@ shared persistent actor class Indexer () = this {
   stable var total_user_rewards_distributed : Nat = 0; // Total ICP distributed to users
   stable var unique_rewarded_wallets = Set.new<Principal>();
 
+  // Net ICP actually received by each principal. Keep the top five sorted so
+  // public reads never need to scan events or all rewarded wallets.
+  stable var rewarded_wallet_totals_snapshot : [(Principal, Nat)] = [];
+  stable var top_rewarded_wallets : [(Principal, Nat)] = [];
+  stable var reward_totals_initialized : Bool = false;
+  stable var reward_totals_complete : Bool = false;
+  transient var rewarded_wallet_totals : HashMap.HashMap<Principal, Nat> = HashMap.fromIter<Principal, Nat>(
+    Iter.fromArray(rewarded_wallet_totals_snapshot),
+    rewarded_wallet_totals_snapshot.size(),
+    Principal.equal,
+    Principal.hash,
+  );
+
   // Team Fee Records - Separate from distribution snapshots to avoid breaking stable memory
   public type TeamFeeRecord = Types.TeamFeeRecord;
   
@@ -333,6 +346,7 @@ shared persistent actor class Indexer () = this {
     #get_distribution_history : () -> (?Nat, ?Nat);
     #get_distribution_snapshot : () -> Nat;
     #get_recent_snapshots : () -> (Nat, ?Nat);
+    #get_top_rewarded_wallets : () -> ();
     #get_distribution_timer_info : () -> ();
     #get_team_fee_config : () -> ();
     #get_team_fee_records : () -> (?Nat, ?Nat);
@@ -406,6 +420,7 @@ shared persistent actor class Indexer () = this {
       case (#get_distribution_history _) true;
       case (#get_distribution_snapshot _) true;
       case (#get_recent_snapshots _) true;
+      case (#get_top_rewarded_wallets _) true;
       case (#get_distribution_timer_info _) true;
       case (#get_team_fee_config _) true;
       case (#get_team_fee_records _) true;
@@ -437,6 +452,7 @@ shared persistent actor class Indexer () = this {
       #get_distribution_history : () -> (?Nat, ?Nat);
       #get_distribution_snapshot : () -> Nat;
       #get_recent_snapshots : () -> (Nat, ?Nat);
+      #get_top_rewarded_wallets : () -> ();
       #get_distribution_timer_info : () -> ();
       #get_team_fee_config : () -> ();
       #get_team_fee_records : () -> (?Nat, ?Nat);
@@ -3842,6 +3858,74 @@ shared persistent actor class Indexer () = this {
     pending_rewards.delete(acc);
   };
 
+  private func add_rewarded_wallet_total(wallet : Principal, netReward : Nat) {
+    let previous = switch (rewarded_wallet_totals.get(wallet)) {
+      case (?amount) amount;
+      case (null) 0;
+    };
+    let total = previous + netReward;
+    rewarded_wallet_totals.put(wallet, total);
+
+    // Only this wallet's total changed. Rank at most six candidates, rather
+    // than sorting the entire wallet map after each payment.
+    let candidates = Buffer.Buffer<(Principal, Nat)>(6);
+    for (entry in top_rewarded_wallets.vals()) {
+      if (entry.0 != wallet) { candidates.add(entry) };
+    };
+    candidates.add((wallet, total));
+    let ranked = Array.sort<(Principal, Nat)>(Buffer.toArray(candidates), func(a, b) {
+      if (a.1 > b.1) { #less }
+      else if (a.1 < b.1) { #greater }
+      else { Text.compare(Principal.toText(a.0), Principal.toText(b.0)) };
+    });
+    let count = if (ranked.size() < 5) { ranked.size() } else { 5 };
+    top_rewarded_wallets := Array.tabulate<(Principal, Nat)>(count, func(i) { ranked[i] });
+  };
+
+  // Existing installations have no cumulative wallet totals yet. Rebuild
+  // exactly once from the complete recipient lists in distribution events.
+  // Per-round snapshots contain only top recipients and cannot fill gaps.
+  private func initialize_rewarded_wallet_totals() {
+    if (reward_totals_initialized) { return };
+
+    let eventRounds = Set.new<Nat>();
+    // Event IDs start at zero and advance for every logged event. A gap means
+    // the bounded log was trimmed or cleared, so old wallet totals are unknown.
+    var complete = event_log.size() == next_event_id;
+    var expectedEventId : Nat = 0;
+    for (event in event_log.vals()) {
+      if (event.id != expectedEventId) { complete := false };
+      expectedEventId += 1;
+      switch (event.eventType) {
+        case (#DistributionCompleted(round)) {
+          if (round.round == 0 or round.round > distribution_round or Set.has(eventRounds, Set.nhash, round.round)) {
+            complete := false;
+          } else {
+            ignore Set.put(eventRounds, Set.nhash, round.round);
+            if (round.recipients.size() != round.successful) { complete := false };
+            for ((walletText, amount) in round.recipients.vals()) {
+              add_rewarded_wallet_total(Principal.fromText(walletText), amount);
+            };
+          };
+        };
+        case (_) {};
+      };
+    };
+
+    for (snapshot in distribution_snapshots.vals()) {
+      if (snapshot.round == 0 or snapshot.round > distribution_round) {
+        complete := false;
+      } else {
+        if (snapshot.successful > 0 and not Set.has(eventRounds, Set.nhash, snapshot.round)) {
+          complete := false;
+        };
+      };
+    };
+
+    reward_totals_complete := complete;
+    reward_totals_initialized := true;
+  };
+
   // Implementation shared by both public and internal functions
   /// Core distribution implementation with parallel transfer execution
   /// 
@@ -3878,6 +3962,7 @@ shared persistent actor class Indexer () = this {
     results : [TransferResult];
     distributionRound : Nat;
   } {
+    initialize_rewarded_wallet_totals();
     // Capture start timestamp
     let startTimestamp = Time.now();
     
@@ -4279,6 +4364,12 @@ shared persistent actor class Indexer () = this {
     // Update cumulative distribution totals
     total_user_rewards_distributed += distributedICP;
 
+    // The leaderboard counts only ICP received by holders, excluding ledger
+    // fees. recipientRewards includes successful and duplicate-confirmed pays.
+    for ((account, netReward) in recipientRewards.vals()) {
+      add_rewarded_wallet_total(account.owner, netReward);
+    };
+
     // Add unique rewarded wallet principals to the Set
     for ((acc, _) in recipientRewards.vals()) {
       ignore Set.put(unique_rewarded_wallets, Set.phash, acc.owner);
@@ -4356,6 +4447,25 @@ shared persistent actor class Indexer () = this {
       totalDistributedICP = total_user_rewards_distributed;
       uniqueWalletsRewarded = Set.size(unique_rewarded_wallets);
       totalRoundsCompleted = distribution_round;
+    };
+  };
+
+  /// Top five wallets by cumulative net ICP rewards actually paid.
+  /// If old distribution events are missing, complete=false and no ranking is
+  /// returned: a partial history must not be presented as an all-time total.
+  public query ({ caller }) func get_top_rewarded_wallets() : async {
+    complete : Bool;
+    wallets : [(Text, Nat)];
+  } {
+    guard_query(caller);
+    let complete = if (reward_totals_initialized) { reward_totals_complete } else { distribution_round == 0 };
+    {
+      complete = complete;
+      wallets = if (complete) {
+        Array.map<(Principal, Nat), (Text, Nat)>(top_rewarded_wallets, func(entry) {
+          (Principal.toText(entry.0), entry.1);
+        });
+      } else { [] };
     };
   };
 
@@ -4808,9 +4918,21 @@ shared persistent actor class Indexer () = this {
 
     balances_snapshot := Buffer.toArray(tmp);
     pending_rewards_snapshot := Buffer.toArray(tmpPending);
+
+    let tmpRewardTotals = Buffer.Buffer<(Principal, Nat)>(rewarded_wallet_totals.size());
+    for (entry in rewarded_wallet_totals.entries()) { tmpRewardTotals.add(entry) };
+    rewarded_wallet_totals_snapshot := Buffer.toArray(tmpRewardTotals);
   };
 
   system func postupgrade() {
+    rewarded_wallet_totals := HashMap.fromIter<Principal, Nat>(
+      Iter.fromArray(rewarded_wallet_totals_snapshot),
+      rewarded_wallet_totals_snapshot.size(),
+      Principal.equal,
+      Principal.hash,
+    );
+    initialize_rewarded_wallet_totals();
+
     balances := HashMap.fromIter<Account, Nat>(
       Iter.fromArray(balances_snapshot),
       balances_snapshot.size(),
