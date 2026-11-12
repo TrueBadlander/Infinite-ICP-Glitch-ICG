@@ -223,6 +223,7 @@ shared persistent actor class Indexer () = this {
   stable var distribution_snapshots : [DistributionSnapshot] = [];
   stable var max_snapshots : Nat = 100_000; // Keep last 100,000 snapshots (all history)
   stable var total_user_rewards_distributed : Nat = 0; // Total ICP distributed to users
+  stable var total_net_rewards_distributed : Nat = 0;  // Net ICP actually received by users (excluding fees)
   stable var unique_rewarded_wallets = Set.new<Principal>();
 
   // Net ICP actually received by each principal. Keep the top five sorted so
@@ -4349,6 +4350,7 @@ shared persistent actor class Indexer () = this {
     
     // Update cumulative distribution totals
     total_user_rewards_distributed += distributedICP;
+    total_net_rewards_distributed += distributedICP - (successful * feePerTransfer);
 
     // The leaderboard counts only ICP received by holders, excluding ledger
     // fees. recipientRewards includes successful and duplicate-confirmed pays.
@@ -4424,12 +4426,14 @@ shared persistent actor class Indexer () = this {
   };
   /// Distribution Statistics: total ICP distributed, USD value, total rounds, and unique wallets
   public query ({ caller }) func get_distribution_stats() : async {
+    netDistributedICP : Nat;
     totalDistributedICP : Nat;
     uniqueWalletsRewarded : Nat;
     totalRoundsCompleted : Nat;
   } {
     guard_query(caller);
     {
+      netDistributedICP = total_net_rewards_distributed;
       totalDistributedICP = total_user_rewards_distributed;
       uniqueWalletsRewarded = Set.size(unique_rewarded_wallets);
       totalRoundsCompleted = distribution_round;
@@ -5007,6 +5011,13 @@ shared persistent actor class Indexer () = this {
       accountEq,
       accountHash
     );
+
+    // Backfill cumulative net distributed ICP from wallet totals on first upgrade
+    if (total_net_rewards_distributed == 0 and total_user_rewards_distributed > 0) {
+      for ((_, r) in rewarded_wallet_totals.entries()) {
+        total_net_rewards_distributed += r.total;
+      };
+    };
 
     // Removed purge_untracked_balances() from here
     // Purging immediately after upgrade is dangerous — a bug in should_track_account

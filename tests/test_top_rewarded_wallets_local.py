@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise wallet reward queries and round metadata on a disposable replica.
+"""Exercise wallet reward records and net metrics on a disposable replica.
 
 Run from any directory: python3 tests/test_top_rewarded_wallets_local.py
 Requires dfx and the project's already installed Mops dependencies.
@@ -148,6 +148,7 @@ def check_records(cwd, cumulative, last_paid, latest_round, canister="indexer"):
 
 def check_stats(cwd, cumulative, gross, round_number, canister="indexer"):
     result = call(cwd, canister, "get_distribution_stats", query=True)
+    assert int(result["netDistributedICP"]) == sum(cumulative.values()), result
     assert int(result["totalDistributedICP"]) == gross, result
     assert int(result["totalRoundsCompleted"]) == round_number, result
     return result
@@ -175,7 +176,7 @@ def check_round(cwd, users, cumulative, last_paid, gross, round_number, paid_use
     gross += round_gross
     check_records(cwd, cumulative, last_paid, round_number)
     check_stats(cwd, cumulative, gross, round_number)
-    print(f"PASS: round {round_number}: wallet records, leaderboard metadata and gross totals match ledger deltas")
+    print(f"PASS: round {round_number}: wallet records, leaderboard metadata and net/gross metrics match ledger deltas")
     return gross
 
 
@@ -322,7 +323,7 @@ def main():
             assert leaderboard(work) == before_upgrade, "ranking changed across upgrade"
             check_records(work, cumulative, last_paid, 3)
             check_stats(work, cumulative, gross, 3)
-            print("PASS: wallet records, leaderboard metadata and gross totals survive an Indexer upgrade")
+            print("PASS: wallet records, leaderboard and net/gross metrics survive an Indexer upgrade")
             check_snapshot_upgrade(work, config, cumulative, last_paid, gross, 3, migrated=False)
             check_snapshot_upgrade(work, config, cumulative, last_paid, gross, 3, migrated=True)
         finally:

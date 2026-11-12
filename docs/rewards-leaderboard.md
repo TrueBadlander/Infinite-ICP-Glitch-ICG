@@ -26,3 +26,5 @@ Run this test from the repository root after installing the pinned Mops dependen
 ```bash
 python3 tests/test_top_rewarded_wallets_local.py
 ```
+
+The test compares rewards against actual local ledger balance changes, then checks upgrades from both legacy totals and migrated wallet records with unused migration flags set to false. Stored rewards must be visible before another payout, and repeated upgrades must preserve totals and last-payment metadata.
