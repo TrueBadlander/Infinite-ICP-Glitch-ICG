@@ -366,6 +366,7 @@ shared persistent actor class Indexer () = this {
     #get_distribution_snapshot : () -> Nat;
     #get_recent_snapshots : () -> (Nat, ?Nat);
     #get_top_rewarded_wallets : () -> ();
+    #get_wallet_rewards : () -> Principal;
     #get_distribution_timer_info : () -> ();
     #get_team_fee_config : () -> ();
     #get_team_fee_records : () -> (?Nat, ?Nat);
@@ -440,6 +441,7 @@ shared persistent actor class Indexer () = this {
       case (#get_distribution_snapshot _) true;
       case (#get_recent_snapshots _) true;
       case (#get_top_rewarded_wallets _) true;
+      case (#get_wallet_rewards _) true;
       case (#get_distribution_timer_info _) true;
       case (#get_team_fee_config _) true;
       case (#get_team_fee_records _) true;
@@ -472,6 +474,7 @@ shared persistent actor class Indexer () = this {
       #get_distribution_snapshot : () -> Nat;
       #get_recent_snapshots : () -> (Nat, ?Nat);
       #get_top_rewarded_wallets : () -> ();
+      #get_wallet_rewards : () -> Principal;
       #get_distribution_timer_info : () -> ();
       #get_team_fee_config : () -> ();
       #get_team_fee_records : () -> (?Nat, ?Nat);
@@ -4439,6 +4442,8 @@ shared persistent actor class Indexer () = this {
   public query ({ caller }) func get_top_rewarded_wallets() : async {
     complete : Bool;
     wallets : [(Text, Nat)];
+    latestRound : Nat;
+    lastPaid : [(Text, Nat, Nat)]; // (wallet, round, amount) for each top wallet
   } {
     guard_query(caller);
     let complete = true;
@@ -4447,6 +4452,15 @@ shared persistent actor class Indexer () = this {
       wallets = if (complete) {
         Array.map<(Principal, Nat), (Text, Nat)>(top_rewarded_wallets, func(entry) {
           (Principal.toText(entry.0), entry.1);
+        });
+      } else { [] };
+      latestRound = distribution_round;
+      lastPaid = if (complete) {
+        Array.map<(Principal, Nat), (Text, Nat, Nat)>(top_rewarded_wallets, func(entry) {
+          switch (rewarded_wallet_totals.get(entry.0)) {
+            case (?r) (Principal.toText(entry.0), r.lastRound, r.lastAmount);
+            case (null) (Principal.toText(entry.0), 0, 0);
+          };
         });
       } else { [] };
     };
@@ -4516,6 +4530,32 @@ shared persistent actor class Indexer () = this {
     });
     distribution_snapshots := sorted;
     added;
+  };
+
+  /// Public: a wallet's lifetime rewards and what it received in the latest round.
+  /// Amounts are net ICP in e8s. Totals are per principal (all subaccounts).
+  public query ({ caller }) func get_wallet_rewards(wallet : Principal) : async {
+    complete : Bool;     // always true; historical migration is a deployment prerequisite
+    total : Nat;         // net ICP received across all rounds
+    latestRound : Nat;
+    thisRound : Nat;     // net ICP received in latestRound (0 if not paid in it)
+    lastPaidRound : Nat; // most recent round this wallet was paid (0 if never)
+    pending : Nat;       // owed and carried to the next round, default account
+  } {
+    guard_query(caller);
+    let complete = true;
+    let r : WalletRewardRecord = switch (rewarded_wallet_totals.get(wallet)) {
+      case (?r) r;
+      case (null) { { total = 0; lastRound = 0; lastAmount = 0 } };
+    };
+    {
+      complete = complete;
+      total = r.total;
+      latestRound = distribution_round;
+      thisRound = if (r.lastRound == distribution_round) { r.lastAmount } else { 0 };
+      lastPaidRound = r.lastRound;
+      pending = get_pending_reward({ owner = wallet; subaccount = null });
+    };
   };
 
   // Get distribution timer information for countdown

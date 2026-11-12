@@ -6,6 +6,8 @@ The Indexer query `get_top_rewarded_wallets()` returns:
 record {
   complete : bool;
   wallets : vec record { text; nat };
+  latestRound : nat;
+  lastPaid : vec record { text; nat; nat };
 }
 ```
 
@@ -13,7 +15,9 @@ record {
 
 The Indexer updates each wallet's cumulative total when a distribution completes and keeps the five highest totals cached. The query reads that cache; it does not scan or sort the full event history on each request. The cumulative totals and ranking survive canister upgrades through a stable snapshot.
 
-On the first upgrade that introduces this cache, the Indexer rebuilds earlier totals once from the full recipient lists in `DistributionCompleted` events. Distribution snapshots contain only selected recipients and cannot supply a complete backfill. If the recorded event history is incomplete, the query returns `complete = false` and `wallets = []`, rather than presenting partial totals as an all-time ranking. A client should hide the ranking or label it unavailable in that case.
+`lastPaid` contains `(principal, round, amount)` for each ranked wallet. A wallet's latest-round reward is its last-paid amount only if that round equals `latestRound`; otherwise it received zero in the latest round.
+
+Historical reward migration must already be completed before deploying this version. The query reads the persisted records directly and always returns `complete = true`; this compatibility field is not a check of historical completeness. Unused migration flags remain declared for upgrade compatibility, but no longer hide valid stored rewards. This version does not reconstruct wallet totals or last-payment metadata from events. A legacy total-only snapshot preserves the totals when converted to records, but its last-payment fields start at zero until a later confirmed payment updates them.
 
 ## Local test
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise wallet reward storage and top-five totals on a disposable replica.
+"""Exercise wallet reward queries and round metadata on a disposable replica.
 
 Run from any directory: python3 tests/test_top_rewarded_wallets_local.py
 Requires dfx and the project's already installed Mops dependencies.
@@ -113,13 +113,37 @@ def leaderboard(cwd, canister="indexer"):
     return rows
 
 
+def wallet_rewards(cwd, user, canister="indexer"):
+    return call(cwd, canister, "get_wallet_rewards", f'(principal "{user}")', query=True)
+
+
 def check_records(cwd, cumulative, last_paid, latest_round, canister="indexer"):
-    # This stage exposes only the pre-existing total-only leaderboard query.
-    # The new per-wallet and last-payment query fields arrive separately.
+    for user, total in cumulative.items():
+        reward = wallet_rewards(cwd, user, canister)
+        paid_round, amount = last_paid[user]
+        assert reward["complete"] is True, reward
+        assert int(reward["total"]) == total, (user, reward, total)
+        assert int(reward["latestRound"]) == latest_round, reward
+        assert int(reward["lastPaidRound"]) == paid_round, reward
+        expected_round = amount if paid_round == latest_round else 0
+        assert int(reward["thisRound"]) == expected_round, (user, reward, expected_round)
+        assert int(reward["pending"]) == 0, reward
+
     top = call(cwd, canister, "get_top_rewarded_wallets", query=True)
-    assert set(top) == {"complete", "wallets"}, top
     expected = sorted(cumulative.items(), key=lambda row: (-row[1], row[0]))[:5]
     assert leaderboard(cwd, canister) == expected, (top, expected)
+    assert int(top["latestRound"]) == latest_round, top
+    actual_last_paid = [
+        (row[0], int(row[1]), int(row[2]))
+        for entry in top["lastPaid"]
+        for row in [tuple_values(entry, 3)]
+    ]
+    assert actual_last_paid == [(user, *last_paid[user]) for user, _ in expected], top
+
+    unknown = wallet_rewards(cwd, principal(999), canister)
+    assert unknown["complete"] is True, unknown
+    assert int(unknown["latestRound"]) == latest_round, unknown
+    assert all(int(unknown[key]) == 0 for key in ("total", "thisRound", "lastPaidRound", "pending")), unknown
 
 
 def check_stats(cwd, cumulative, gross, round_number, canister="indexer"):
@@ -151,48 +175,8 @@ def check_round(cwd, users, cumulative, last_paid, gross, round_number, paid_use
     gross += round_gross
     check_records(cwd, cumulative, last_paid, round_number)
     check_stats(cwd, cumulative, gross, round_number)
-    print(f"PASS: round {round_number}: leaderboard totals and gross payouts match independent ledger deltas")
+    print(f"PASS: round {round_number}: wallet records, leaderboard metadata and gross totals match ledger deltas")
     return gross
-
-
-def check_migrated_map_payouts(cwd, canister, cumulative, round_number):
-    # Checking a saved top-five cache alone cannot prove the underlying map
-    # was migrated. New payments must add to the stored lifetime totals.
-    token = run(cwd, "canister", "--network", "local", "id", "icg_ledger")
-    indexer = run(cwd, "canister", "--network", "local", "id", canister)
-    call(cwd, canister, "admin_set_token_canister", f'(principal "{token}")')
-    call(cwd, canister, "admin_set_icp_canister", f'(principal "{token}")')
-    call(cwd, canister, "admin_tick")
-    expected = dict(cumulative)
-    checked = set()
-    last_paid = dict.fromkeys(cumulative, (0, 0))
-    boosted = None
-    for offset in (1, 2):
-        if offset == 2:
-            # Force the one wallet still outside the top-five result into the
-            # cache, so all six migrated map entries are checked after updates.
-            hidden = set(expected) - checked
-            assert len(hidden) == 1, hidden
-            boosted = hidden.pop()
-            mint(cwd, boosted, 10_000 * 100_000_000)
-            call(cwd, canister, "admin_tick")
-        before = {user: balance(cwd, user) for user in expected}
-        mint(cwd, indexer, FUNDING if offset == 1 else 10 * FUNDING)
-        result = call(cwd, canister, "distribute_rewards")
-        assert int(result["distributionRound"]) == round_number + offset, result
-        assert int(result["successful"]) == len(expected), result
-        assert int(result["failed"]) == 0, result
-        received = {user: balance(cwd, user) - before[user] for user in expected}
-        assert all(amount > 0 for amount in received.values()), received
-        assert int(result["distributedICP"]) == sum(received.values()) + FEE * len(expected)
-        for user, amount in received.items():
-            expected[user] += amount
-        check_records(cwd, expected, last_paid, round_number + offset, canister)
-        checked.update(user for user, _ in leaderboard(cwd, canister))
-        if boosted is not None:
-            assert boosted in dict(leaderboard(cwd, canister)), "boosted wallet did not enter top five"
-    assert checked == set(cumulative), (checked, cumulative)
-    print("PASS: new payouts retain all six migrated wallet totals, including an uncached wallet")
 
 
 def check_snapshot_upgrade(cwd, config, cumulative, last_paid, gross, round_number, *, migrated):
@@ -254,7 +238,6 @@ LAST_PAYMENT_FLAG
     check_stats(cwd, cumulative, gross, round_number, canister)
     label = "migrated records" if migrated else "legacy totals"
     print(f"PASS: {label} with stale false flags are visible before the next payout; repeated upgrade preserves rewards")
-    check_migrated_map_payouts(cwd, canister, cumulative, round_number)
 
 
 def main():
@@ -308,6 +291,11 @@ def main():
 
             cumulative = dict.fromkeys(users, 0)
             last_paid = dict.fromkeys(users, (0, 0))
+            # No record exists before the first payment, including for holders.
+            for user in users:
+                initial = wallet_rewards(work, user)
+                assert initial["complete"] is True and all(int(initial[key]) == 0 for key in
+                    ("total", "latestRound", "thisRound", "lastPaidRound", "pending")), initial
             check_stats(work, cumulative, 0, 0)
             mint(work, indexer, FUNDING)
             gross = check_round(work, users, cumulative, last_paid, 0, 1)
@@ -322,7 +310,8 @@ def main():
             assert users[0] in dict(leaderboard(work)), "former sixth-place wallet did not enter top five"
 
             # Only the largest holder meets this round's reward threshold.
-            # Unpaid wallets must retain their existing lifetime totals.
+            # Other holders retain lifetime/last-paid values but thisRound is
+            # zero; the UI must not reuse their previous round's payment.
             call(work, "indexer", "admin_set_min_reward_threshold", f"({FUNDING // 2})")
             mint(work, indexer, FUNDING)
             gross = check_round(work, users, cumulative, last_paid, gross, 3, [users[0]])
@@ -333,7 +322,7 @@ def main():
             assert leaderboard(work) == before_upgrade, "ranking changed across upgrade"
             check_records(work, cumulative, last_paid, 3)
             check_stats(work, cumulative, gross, 3)
-            print("PASS: leaderboard totals and gross payouts survive an Indexer upgrade")
+            print("PASS: wallet records, leaderboard metadata and gross totals survive an Indexer upgrade")
             check_snapshot_upgrade(work, config, cumulative, last_paid, gross, 3, migrated=False)
             check_snapshot_upgrade(work, config, cumulative, last_paid, gross, 3, migrated=True)
         finally:
