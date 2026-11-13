@@ -3675,6 +3675,30 @@ shared persistent actor class Indexer () = this {
       };
     };
 
+    // A holder can sell all ICG yet still be owed a reward from an earlier
+    // round. Include that pending claim in the same preview as distribution.
+    for ((account, pendingAmount) in pending_rewards.entries()) {
+      let balance = switch (balances.get(account)) { case (?b) b; case (null) 0 };
+      if (balance == 0 and should_track_account(account) and pendingAmount > feePerTransfer + min_reward_threshold) {
+        total += 1;
+        let row : RewardRow = { account = account; balance = 0; reward = pendingAmount - feePerTransfer };
+        if (kept < k) {
+          topK.put(row);
+          kept += 1;
+        } else {
+          switch (topK.peekMin()) {
+            case (?smallest) {
+              if (row.reward > smallest.reward) {
+                ignore topK.removeMin();
+                topK.put(row);
+              };
+            };
+            case (null) {};
+          };
+        };
+      };
+    };
+
     if (offset >= total) {
       return {
         availableICP = availableICP;
@@ -4016,27 +4040,13 @@ shared persistent actor class Indexer () = this {
     // Calculate total user ICG balances (for proportional distribution)
     let totalUserBalances = calculate_total_user_balances();
 
-    if (totalUserBalances == 0) {
-      return {
-        totalAccounts = 0;
-        successful = 0;
-        failed = 0;
-        availableICP = availableICP;
-        totalUserBalances = 0;
-        distributedICP = 0;
-        feePerTransfer = feePerTransfer;
-        results = [];
-        distributionRound = distribution_round;
-      };
-    };
-
     // Collect all accounts with balances and calculate rewards
     // Fee is charged to users (deducted from their reward), so we don't pay fees
     // User's net reward = calculated_reward - feePerTransfer
     let accountsWithRewards = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
 
     for ((account, balance) in balances.entries()) {
-      if (should_track_account(account) and balance > 0) {
+      if (should_track_account(account) and balance > 0 and totalUserBalances > 0) {
         // Calculate proportional ICP reward: (user_balance / total_balances) * available_ICP
         // Add any previously failed/pending rewards for this account
         let icpReward= get_user_total_icp_reward(account, balance, totalUserBalances, newRewardPool);        

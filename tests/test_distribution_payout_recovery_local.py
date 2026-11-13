@@ -141,15 +141,45 @@ def test_recovery(work, user, indexer):
     assert after - before == ICP // 2 - FEE
     print("PASS: partial payment preserves exactly the unpaid shortfall")
 
-    credit(work, indexer, ICP // 2)
+    # Selling or burning all ICG must not forfeit a previously owed reward.
+    pending_only = debt(work, user)
+    token_balance = int(call(work, "icg_ledger", "icrc1_balance_of",
+                             f"({account(user)})", query=True))
+    burned = json.loads(run(
+        work, "canister", "--network", "local", "call", "icg_ledger", "burn",
+        "(record { amount = " + str(token_balance) +
+        "; from_subaccount = null; memo = null; created_at_time = null })",
+        "--impersonate", user, "--output", "json",
+    ))
+    assert "Ok" in str(burned), burned
+    call(work, "indexer", "admin_tick")
+    assert int(call(work, "icg_ledger", "icrc1_balance_of",
+                    f"({account(user)})", query=True)) == 0
+    credit(work, indexer, pending_only)
+    preview = call(work, "indexer", "get_rewards_preview", "(0, 10)")
+    assert int(preview["totalUserBalances"]) == 0, preview
+    assert int(preview["totalAccounts"]) == 1, preview
+    assert len(preview["accounts"]) == 1, preview
+    row = preview["accounts"][0]
+    assert row["account"]["owner"] == user, row
+    assert int(row["balance"]) == 0, row
+    assert int(row["reward"]) == pending_only - FEE, row
+    assert debt(work, user) == pending_only
+    assert committed(work) == 2
+    print("PASS: pending-only preview includes a zero-holding wallet")
+
     set_actions(work)
-    completed_debt = call(work, "indexer", "distribute_rewards")
-    assert int(completed_debt["successful"]) == 1, completed_debt
+    before = int(call(work, "faulty_icp", "icrc1_balance_of",
+                      f"({account(user)})", query=True))
+    ghost_round = call(work, "indexer", "distribute_rewards")
+    after = int(call(work, "faulty_icp", "icrc1_balance_of",
+                     f"({account(user)})", query=True))
+    assert int(ghost_round["totalUserBalances"]) == 0, ghost_round
+    assert int(ghost_round["successful"]) == 1, ghost_round
+    assert after - before == pending_only - FEE
     assert debt(work, user) == 0
     assert committed(work) == 3
-    assert int(call(work, "faulty_icp", "icrc1_balance_of",
-                    f"({account(user)})", query=True)) == 2 * ICP - 3 * FEE
-    print("PASS: replenished funds pay the remaining debt exactly once")
+    print("PASS: zero-holding wallet receives its outstanding pending reward")
 
 
 def main():
