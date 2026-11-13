@@ -111,17 +111,45 @@ def test_recovery(work, user, indexer):
                     f"({account(user)})", query=True)) == ICP - FEE
     print("PASS: overlapping ingress did not start a second payout")
 
-    # The finished round must release the lock so another round can pay.
+    # A definite failure creates one gross pending claim. Repeating the same
+    # failed payout must neither allocate the held ICP again nor double debt.
     credit(work, indexer, ICP)
+    set_actions(work, "Insufficient")
+    failed = call(work, "indexer", "distribute_rewards")
+    assert int(failed["failed"]) == 1, failed
+    assert debt(work, user) == ICP
+    assert committed(work) == 1
+    set_actions(work, "Insufficient")
+    failed_again = call(work, "indexer", "distribute_rewards")
+    assert int(failed_again["failed"]) == 1, failed_again
+    assert debt(work, user) == ICP, "a repeated failure counted old debt again"
+    assert committed(work) == 1
+    print("PASS: repeated known failures preserve one pending claim")
+
+    # Reduce the ledger balance below the pending claim. Only half can be
+    # paid, and the remaining gross claim must survive for another round.
+    call(work, "faulty_icp", "admin_debit", f"({account(indexer)}, {ICP // 2})")
     set_actions(work)
-    next_round = call(work, "indexer", "distribute_rewards")
-    assert int(next_round["successful"]) == 1, next_round
-    assert int(next_round["distributionRound"]) == 2, next_round
+    before = int(call(work, "faulty_icp", "icrc1_balance_of",
+                      f"({account(user)})", query=True))
+    partial = call(work, "indexer", "distribute_rewards")
+    assert int(partial["successful"]) == 1, partial
+    assert debt(work, user) == ICP // 2, debt(work, user)
     assert committed(work) == 2
+    after = int(call(work, "faulty_icp", "icrc1_balance_of",
+                     f"({account(user)})", query=True))
+    assert after - before == ICP // 2 - FEE
+    print("PASS: partial payment preserves exactly the unpaid shortfall")
+
+    credit(work, indexer, ICP // 2)
+    set_actions(work)
+    completed_debt = call(work, "indexer", "distribute_rewards")
+    assert int(completed_debt["successful"]) == 1, completed_debt
     assert debt(work, user) == 0
+    assert committed(work) == 3
     assert int(call(work, "faulty_icp", "icrc1_balance_of",
-                    f"({account(user)})", query=True)) == 2 * (ICP - FEE)
-    print("PASS: completed round released the lock for the next payout")
+                    f"({account(user)})", query=True)) == 2 * ICP - 3 * FEE
+    print("PASS: replenished funds pay the remaining debt exactly once")
 
 
 def main():

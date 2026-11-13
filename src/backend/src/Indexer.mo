@@ -3621,6 +3621,10 @@ shared persistent actor class Indexer () = this {
       subaccount = null;
     };
     let availableICP = await icpLedger.icrc1_balance_of(indexerAccount);
+    // Pending rewards are claims on funds already held by the Indexer.
+    // Only the remainder can create new proportional rewards this round.
+    let pendingICP = reserved_pending_icp();
+    let newRewardPool = if (availableICP > pendingICP) { availableICP - pendingICP } else { 0 };
 
     // Calculate total user ICG balances
     let totalUserBalances = calculate_total_user_balances();
@@ -3649,7 +3653,7 @@ shared persistent actor class Indexer () = this {
 
     for ((account, balance) in balances.entries()) {
       if (should_track_account(account) and balance > 0 and totalUserBalances > 0) {
-        let icpReward = get_user_total_icp_reward(account, balance, totalUserBalances, availableICP);
+        let icpReward = get_user_total_icp_reward(account, balance, totalUserBalances, newRewardPool);
         if (icpReward.total > feePerTransfer + min_reward_threshold) {
           total += 1;
           let row : RewardRow = { account = account; balance = balance; reward = icpReward.total - feePerTransfer };
@@ -3864,11 +3868,10 @@ shared persistent actor class Indexer () = this {
     await distribute_rewards_impl();
   };
   
-  // Put: Adds a new failed reward to any existing pending reward.
-  // This automatically handles the scenario where a user fails for MULTIPLE rounds.
-  private func save_pending_reward(acc : Account, amount : Nat) {
-    let currentPending = switch (pending_rewards.get(acc)) { case (?v) v; case (null) 0 };
-    pending_rewards.put(acc, currentPending + amount);
+  // The amount includes any older pending debt included in this payout.
+  // Replace it so a failed or partial attempt does not count that debt twice.
+  private func set_pending_reward(acc : Account, amount : Nat) {
+    pending_rewards.put(acc, amount);
   };
 
   // Read: Returns the user's pending reward safely (0 if none).
@@ -3885,6 +3888,12 @@ shared persistent actor class Indexer () = this {
   // Delete: Safely removes the user's debt once it has been processed.
   private func clear_pending_reward(acc : Account) {
     pending_rewards.delete(acc);
+  };
+
+  private func reserved_pending_icp() : Nat {
+    var reserved : Nat = 0;
+    for ((_, amount) in pending_rewards.entries()) { reserved += amount };
+    reserved;
   };
 
   private func add_rewarded_wallet_total(wallet : Principal, netReward : Nat, round : Nat) {
@@ -3985,6 +3994,10 @@ shared persistent actor class Indexer () = this {
       subaccount = null;
     };
     let availableICP = await icpLedger.icrc1_balance_of(indexerAccount);
+    // Pending rewards are claims on funds already held by the Indexer.
+    // Only the remainder can create new proportional rewards this round.
+    let pendingICP = reserved_pending_icp();
+    let newRewardPool = if (availableICP > pendingICP) { availableICP - pendingICP } else { 0 };
 
     if (availableICP == 0) {
       return {
@@ -4021,13 +4034,12 @@ shared persistent actor class Indexer () = this {
     // Fee is charged to users (deducted from their reward), so we don't pay fees
     // User's net reward = calculated_reward - feePerTransfer
     let accountsWithRewards = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
-    let accountsToRemoveFromPending = Buffer.Buffer<Account>(16);
 
     for ((account, balance) in balances.entries()) {
       if (should_track_account(account) and balance > 0) {
         // Calculate proportional ICP reward: (user_balance / total_balances) * available_ICP
         // Add any previously failed/pending rewards for this account
-        let icpReward= get_user_total_icp_reward(account, balance, totalUserBalances, availableICP);        
+        let icpReward= get_user_total_icp_reward(account, balance, totalUserBalances, newRewardPool);        
         // Deduct fee from user's reward (they pay the fee, not us)
         // Only include rewards that are above threshold + fee (so user gets something after fee)
         if (icpReward.total > feePerTransfer + min_reward_threshold) {
@@ -4035,7 +4047,6 @@ shared persistent actor class Indexer () = this {
           let userNetReward = icpReward.total - feePerTransfer;
           accountsWithRewards.add({ account = account; balance = balance; reward = userNetReward });
 
-          if (icpReward.pending > 0) { accountsToRemoveFromPending.add(account) };          
         };
       };
     };
@@ -4048,14 +4059,7 @@ shared persistent actor class Indexer () = this {
         let userNetReward = pendingAmount - feePerTransfer;
         accountsWithRewards.add({ account = account; balance = 0; reward = userNetReward });
 
-        // Queue the account for safe removal later to avoid Concurrent Modification Trap
-        accountsToRemoveFromPending.add(account);
       };
-    };
-
-    for (acc in accountsToRemoveFromPending.vals()) {
-      // Safely clear the pending reward now that it's queued for distribution
-      clear_pending_reward(acc);
     };
 
     if (accountsWithRewards.size() == 0) {
@@ -4112,6 +4116,7 @@ shared persistent actor class Indexer () = this {
     // Increment early(BEFORE the batch loop, NOT after) to ensure batch logs and snapshots share the exact same round number
     distribution_round += 1;
     let round = distribution_round;
+    var sendFailed = false;
 
     // One timestamp for every transfer in this round, so a retry is deduplicated by the ledger
     let roundCreatedAt : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
@@ -4127,7 +4132,7 @@ shared persistent actor class Indexer () = this {
         var j = offset;
         while (j < totalAccounts) {
           let remainingItem = accountsWithRewards.get(j);
-          save_pending_reward(remainingItem.account, remainingItem.reward + feePerTransfer);
+          set_pending_reward(remainingItem.account, remainingItem.reward + feePerTransfer);
           j += 1;
         };
 
@@ -4180,38 +4185,42 @@ shared persistent actor class Indexer () = this {
           0;
         };
         
-        if (actualReward > 0) {
-          // ⚡️ CRITICAL: Fire transfer WITHOUT awaiting (parallel execution)
-          // 
-          // In Motoko, when you call an async function without immediately awaiting,
-          // it returns a promise that starts executing in the background.
-          // We collect all promises and await them together later.
-          // 
-          // This is the key to parallel execution!
-          let promise = icpLedger.icrc1_transfer({
-            from_subaccount = null; // From indexer's default subaccount
-            to = item.account;
-            amount = actualReward; // User receives this (their net reward after fee)
-            fee = ?feePerTransfer; // Fee is paid by indexer but charged to user's reward
-            memo = Memos.reward(round);
-            created_at_time = ?roundCreatedAt;
-          });
-          
-          // Store promise with metadata for later processing
-          batchPromises.add({
-            promise = promise;
-            item = item;
-            actualReward = actualReward;
-          });
-          
-          // OPTIMIZATION: Track balance locally instead of querying ledger
-          // We know exactly how much each transfer costs, so we can cache it
-          currentBalance -= actualReward + feePerTransfer;
+        if (actualReward > 0 and not sendFailed) {
+          // Retain only the unpaid shortfall while this attempt is in flight.
+          if (actualReward < item.reward) {
+            set_pending_reward(item.account, item.reward - actualReward);
+          } else {
+            clear_pending_reward(item.account);
+          };
+
+          let sent = try {
+            ?icpLedger.icrc1_transfer({
+              from_subaccount = null;
+              to = item.account;
+              amount = actualReward;
+              fee = ?feePerTransfer;
+              memo = Memos.reward(round);
+              created_at_time = ?roundCreatedAt;
+            })
+          } catch (_) { null };   // call never left the canister: definitely not paid
+
+          switch (sent) {
+            case (?promise) {
+              batchPromises.add({ promise = promise; item = item; actualReward = actualReward });
+              currentBalance -= actualReward + feePerTransfer;
+            };
+            case (null) {
+              set_pending_reward(item.account, item.reward + feePerTransfer);
+              sendFailed := true;
+              failed += 1;
+              batchFailed += 1;
+            };
+          };
         } else {
           // Transfer skipped due to insufficient balance. Save total amount (reward + fee) as pending debt.
           failed += 1;
           batchFailed += 1;
-          save_pending_reward(item.account, item.reward + feePerTransfer);
+          set_pending_reward(item.account, item.reward + feePerTransfer);
         };
         
         i += 1;
@@ -4267,7 +4276,7 @@ shared persistent actor class Indexer () = this {
             batchFailed += 1;
             currentBalance += promiseInfo.actualReward + feePerTransfer;
             // Ledger transfer failed. Save total amount (reward + fee) as pending to retry next round
-            save_pending_reward(promiseInfo.item.account, promiseInfo.actualReward + feePerTransfer);
+            set_pending_reward(promiseInfo.item.account, promiseInfo.item.reward + feePerTransfer);
           };
         };
       };
