@@ -305,6 +305,12 @@ shared persistent actor class Indexer () = this {
     accountHash
   );
 
+  // Transfers sent but not confirmed; settled at the start of each round
+  stable var unknown_transfers : [UnknownTransfer] = [];
+  // Unknown transfers past the 24h dedup window; need a manual ledger check
+  stable var unresolved_transfers : [UnknownTransfer] = [];
+
+
   // All types are now imported from Types.mo module
   // Type aliases for convenience (using Types from Types.mo)
   type Account = Types.Account;
@@ -326,6 +332,7 @@ shared persistent actor class Indexer () = this {
   type Dex = Types.Dex;
   type TransferError = Types.TransferError;
   type TransferResult = Types.TransferResult;
+  type UnknownTransfer = Types.UnknownTransfer;
   type WalletRewardRecord = Types.WalletRewardRecord;
   type ICPLedger = Types.ICPLedger;
   type CyclesManagementCanister = Types.CyclesManagementCanister;
@@ -373,6 +380,7 @@ shared persistent actor class Indexer () = this {
     #get_distribution_snapshot : () -> Nat;
     #get_recent_snapshots : () -> (Nat, ?Nat);
     #get_top_rewarded_wallets : () -> ();
+    #get_unknown_transfers : () -> ();
     #get_wallet_rewards : () -> Principal;
     #get_distribution_timer_info : () -> ();
     #get_team_fee_config : () -> ();
@@ -448,6 +456,7 @@ shared persistent actor class Indexer () = this {
       case (#get_distribution_snapshot _) true;
       case (#get_recent_snapshots _) true;
       case (#get_top_rewarded_wallets _) true;
+      case (#get_unknown_transfers _) true;
       case (#get_wallet_rewards _) true;
       case (#get_distribution_timer_info _) true;
       case (#get_team_fee_config _) true;
@@ -481,6 +490,7 @@ shared persistent actor class Indexer () = this {
       #get_distribution_snapshot : () -> Nat;
       #get_recent_snapshots : () -> (Nat, ?Nat);
       #get_top_rewarded_wallets : () -> ();
+      #get_unknown_transfers : () -> ();
       #get_wallet_rewards : () -> Principal;
       #get_distribution_timer_info : () -> ();
       #get_team_fee_config : () -> ();
@@ -3620,7 +3630,11 @@ shared persistent actor class Indexer () = this {
       owner = Principal.fromActor(this);
       subaccount = null;
     };
-    let availableICP = await icpLedger.icrc1_balance_of(indexerAccount);
+    let ledgerBalance = await icpLedger.icrc1_balance_of(indexerAccount);
+    // An uncertain transfer may already have spent these funds, or may still
+    // need them. Do not allocate that liability to another holder.
+    let reservedICP = reserved_unknown_icp();
+    let availableICP = if (ledgerBalance > reservedICP) { ledgerBalance - reservedICP } else { 0 };
     // Pending rewards are claims on funds already held by the Indexer.
     // Only the remainder can create new proportional rewards this round.
     let pendingICP = reserved_pending_icp();
@@ -3914,6 +3928,19 @@ shared persistent actor class Indexer () = this {
     pending_rewards.delete(acc);
   };
 
+  private func remove_unknown_transfer(t : UnknownTransfer) {
+    unknown_transfers := Array.filter<UnknownTransfer>(unknown_transfers, func(x) {
+      x.round != t.round or x.created_at_time != t.created_at_time or not accountEq(x.account, t.account)
+    });
+  };
+
+  private func reserved_unknown_icp() : Nat {
+    var reserved : Nat = 0;
+    for (t in unknown_transfers.vals()) { reserved += t.amount + t.fee };
+    for (t in unresolved_transfers.vals()) { reserved += t.amount + t.fee };
+    reserved;
+  };
+
   private func reserved_pending_icp() : Nat {
     var reserved : Nat = 0;
     for ((_, amount) in pending_rewards.entries()) { reserved += amount };
@@ -4017,9 +4044,11 @@ shared persistent actor class Indexer () = this {
       owner = Principal.fromActor(this);
       subaccount = null;
     };
-    let availableICP = await icpLedger.icrc1_balance_of(indexerAccount);
-    // Pending rewards are claims on funds already held by the Indexer.
-    // Only the remainder can create new proportional rewards this round.
+    let ledgerBalance = await icpLedger.icrc1_balance_of(indexerAccount);
+    // Unknown ledger outcomes remain a liability until they are resolved.
+    let reservedICP = reserved_unknown_icp();
+    let availableICP = if (ledgerBalance > reservedICP) { ledgerBalance - reservedICP } else { 0 };
+    // Prior pending debts use this balance before any new proportional award.
     let pendingICP = reserved_pending_icp();
     let newRewardPool = if (availableICP > pendingICP) { availableICP - pendingICP } else { 0 };
 
@@ -4044,12 +4073,11 @@ shared persistent actor class Indexer () = this {
     // Fee is charged to users (deducted from their reward), so we don't pay fees
     // User's net reward = calculated_reward - feePerTransfer
     let accountsWithRewards = Buffer.Buffer<{ account : Account; balance : Nat; reward : Nat }>(32);
-
     for ((account, balance) in balances.entries()) {
       if (should_track_account(account) and balance > 0 and totalUserBalances > 0) {
         // Calculate proportional ICP reward: (user_balance / total_balances) * available_ICP
         // Add any previously failed/pending rewards for this account
-        let icpReward= get_user_total_icp_reward(account, balance, totalUserBalances, newRewardPool);        
+        let icpReward= get_user_total_icp_reward(account, balance, totalUserBalances, newRewardPool);
         // Deduct fee from user's reward (they pay the fee, not us)
         // Only include rewards that are above threshold + fee (so user gets something after fee)
         if (icpReward.total > feePerTransfer + min_reward_threshold) {
@@ -4095,6 +4123,9 @@ shared persistent actor class Indexer () = this {
     
     // Track recipients and their actual rewards for snapshot
     let recipientRewards = Buffer.Buffer<(Account, Nat)>(accountsWithRewards.size());
+    // Keep confirmed transfers in the durable journal until all round totals
+    // are written. An upgrade between ledger replies can then settle them.
+    let confirmedTransfers = Buffer.Buffer<UnknownTransfer>(accountsWithRewards.size());
     
     let totalAccounts = accountsWithRewards.size();
     var offset : Nat = 0;
@@ -4127,6 +4158,7 @@ shared persistent actor class Indexer () = this {
     distribution_round += 1;
     let round = distribution_round;
     var sendFailed = false;
+    var unknownCount : Nat = 0;
 
     // One timestamp for every transfer in this round, so a retry is deduplicated by the ledger
     let roundCreatedAt : Nat64 = Nat64.fromNat(Int.abs(Time.now()));
@@ -4173,6 +4205,7 @@ shared persistent actor class Indexer () = this {
         promise: async TransferResult;
         item: { account: Account; balance: Nat; reward: Nat };
         actualReward: Nat;
+        transfer: UnknownTransfer;
       }>(batchSize);
       
       var i = offset;
@@ -4194,9 +4227,19 @@ shared persistent actor class Indexer () = this {
           // Not enough for fee, skip
           0;
         };
-        
+
         if (actualReward > 0 and not sendFailed) {
-          // Retain only the unpaid shortfall while this attempt is in flight.
+          let transfer : UnknownTransfer = {
+            account = item.account;
+            amount = actualReward;
+            fee = feePerTransfer;
+            memo = Memos.reward(round);
+            created_at_time = roundCreatedAt;
+            round = round;
+          };
+          // Persist the exact transfer before the asynchronous call. Keep
+          // only the unpaid shortfall in pending_rewards while it is in flight.
+          unknown_transfers := Array.append<UnknownTransfer>(unknown_transfers, [transfer]);
           if (actualReward < item.reward) {
             set_pending_reward(item.account, item.reward - actualReward);
           } else {
@@ -4206,20 +4249,21 @@ shared persistent actor class Indexer () = this {
           let sent = try {
             ?icpLedger.icrc1_transfer({
               from_subaccount = null;
-              to = item.account;
-              amount = actualReward;
-              fee = ?feePerTransfer;
-              memo = Memos.reward(round);
-              created_at_time = ?roundCreatedAt;
+              to = transfer.account;
+              amount = transfer.amount;
+              fee = ?transfer.fee;
+              memo = transfer.memo;
+              created_at_time = ?transfer.created_at_time;
             })
           } catch (_) { null };   // call never left the canister: definitely not paid
 
           switch (sent) {
             case (?promise) {
-              batchPromises.add({ promise = promise; item = item; actualReward = actualReward });
+              batchPromises.add({ promise = promise; item = item; actualReward = actualReward; transfer = transfer });
               currentBalance -= actualReward + feePerTransfer;
             };
             case (null) {
+              remove_unknown_transfer(transfer);
               set_pending_reward(item.account, item.reward + feePerTransfer);
               sendFailed := true;
               failed += 1;
@@ -4244,54 +4288,92 @@ shared persistent actor class Indexer () = this {
       
       for (promiseInfo in batchPromises.vals()) {
         // This await happens after all transfers are already in flight
-        let transferResult : TransferResult = try {
-          await promiseInfo.promise
+        var firstAttemptUnknown = false;
+        let transferResult : ?TransferResult = try {
+          ?(await promiseInfo.promise)
         } catch (_) {
           // Unknown outcome: retry with identical arguments; the ledger
           // answers #Duplicate if the first attempt already went through
+          firstAttemptUnknown := true;
           try {
-            await icpLedger.icrc1_transfer({
+            ?(await icpLedger.icrc1_transfer({
               from_subaccount = null;
-              to = promiseInfo.item.account;
-              amount = promiseInfo.actualReward;
-              fee = ?feePerTransfer;
-              memo = Memos.reward(round);
-              created_at_time = ?roundCreatedAt;
-            })
+              to = promiseInfo.transfer.account;
+              amount = promiseInfo.transfer.amount;
+              fee = ?promiseInfo.transfer.fee;
+              memo = promiseInfo.transfer.memo;
+              created_at_time = ?promiseInfo.transfer.created_at_time;
+            }))
           } catch (_) {
-            #Err(#TemporarilyUnavailable)
+            null // Still unknown: may or may not have been paid
           };
         };
 
-        transferResults.add(transferResult);
-        
         switch (transferResult) {
-          case (#Ok(_)) { 
-            successful += 1;
-            batchSuccessful += 1;
-            // Track total distributed: user's net reward + fee they paid
-            distributedICP += promiseInfo.actualReward + feePerTransfer;
-            // Record successful recipient and reward
-            recipientRewards.add((promiseInfo.item.account, promiseInfo.actualReward));
+          case (null) {
+            // The transfer stays in the durable journal for later settlement.
+            unknownCount += 1;
           };
-          case (#Err(#Duplicate(_))) {
-            // The earlier attempt already paid this holder
-            successful += 1;
-            batchSuccessful += 1;
-            distributedICP += promiseInfo.actualReward + feePerTransfer;
-            recipientRewards.add((promiseInfo.item.account, promiseInfo.actualReward));
-          };
-          case (#Err(_)) { 
-            failed += 1;
-            batchFailed += 1;
-            currentBalance += promiseInfo.actualReward + feePerTransfer;
-            // Ledger transfer failed. Save total amount (reward + fee) as pending to retry next round
-            set_pending_reward(promiseInfo.item.account, promiseInfo.item.reward + feePerTransfer);
+          case (?result) {
+            switch (result) {
+              case (#Ok(_)) {
+                confirmedTransfers.add(promiseInfo.transfer);
+                transferResults.add(result);
+                successful += 1;
+                batchSuccessful += 1;
+                distributedICP += promiseInfo.actualReward + feePerTransfer;
+                recipientRewards.add((promiseInfo.item.account, promiseInfo.actualReward));
+              };
+              case (#Err(#Duplicate(_))) {
+                confirmedTransfers.add(promiseInfo.transfer);
+                transferResults.add(result);
+                successful += 1;
+                batchSuccessful += 1;
+                distributedICP += promiseInfo.actualReward + feePerTransfer;
+                recipientRewards.add((promiseInfo.item.account, promiseInfo.actualReward));
+              };
+              case (#Err(#TooOld)) {
+                transferResults.add(result);
+                if (firstAttemptUnknown) {
+                  // The original may have paid before deduplication expired.
+                  remove_unknown_transfer(promiseInfo.transfer);
+                  unresolved_transfers := Array.append<UnknownTransfer>(unresolved_transfers, [promiseInfo.transfer]);
+                  unknownCount += 1;
+                } else {
+                  remove_unknown_transfer(promiseInfo.transfer);
+                  set_pending_reward(promiseInfo.item.account, promiseInfo.item.reward + feePerTransfer);
+                  failed += 1;
+                  batchFailed += 1;
+                  currentBalance += promiseInfo.actualReward + feePerTransfer;
+                };
+              };
+              case (#Err(_)) {
+                transferResults.add(result);
+                if (firstAttemptUnknown) {
+                  // A failed retry cannot establish whether the first call paid.
+                  unknownCount += 1;
+                } else {
+                  remove_unknown_transfer(promiseInfo.transfer);
+                  set_pending_reward(promiseInfo.item.account, promiseInfo.item.reward + feePerTransfer);
+                  failed += 1;
+                  batchFailed += 1;
+                  currentBalance += promiseInfo.actualReward + feePerTransfer;
+                };
+              };
+            };
           };
         };
       };
 
       offset := batchEnd;
+    };
+
+    if (unknownCount > 0) {
+      log_event(
+        #Info({ message = "Transfers with unknown outcome queued for settlement" }),
+        ?("Round " # Nat.toText(round) # ": " # Nat.toText(unknownCount) # " unknown"),
+        null,
+      );
     };
 
     // Capture end timestamp
@@ -4309,9 +4391,9 @@ shared persistent actor class Indexer () = this {
     );
 
     // Single final log event for the entire distribution round
-    if (successful == 0 and failed == 0) {
+    if (successful == 0 and failed == 0 and unknownCount == 0) {
       log_event(
-        #DistributionCompleted({ 
+        #DistributionCompleted({
           round = round;
           totalAccounts = totalAccounts;
           successful = 0;
@@ -4420,7 +4502,14 @@ shared persistent actor class Indexer () = this {
     } else {
       distribution_snapshots := Buffer.toArray(newSnapshots);
     };
-    
+
+    // All confirmed transfers are reflected in the round totals and snapshot.
+    // Keep the journal until this point so an upgrade between replies can
+    // recover any payment whose aggregate update did not finish.
+    for (transfer in confirmedTransfers.vals()) {
+      remove_unknown_transfer(transfer);
+    };
+
     {
       totalAccounts = totalAccounts; //'transferResults' ignores skipped users, 'totalAccounts' is the true total.
       successful = successful;
@@ -4502,6 +4591,15 @@ shared persistent actor class Indexer () = this {
         });
       } else { [] };
     };
+  };
+
+  /// Owner: transfers awaiting settlement, and ones that need a manual ledger check
+  public query ({ caller }) func get_unknown_transfers() : async {
+    pending : [UnknownTransfer];
+    needs_manual_check : [UnknownTransfer];
+  } {
+    assert_owner(caller);
+    { pending = unknown_transfers; needs_manual_check = unresolved_transfers };
   };
 
   /// Admin: Rebuild distribution_snapshots from event_log for rounds that were lost

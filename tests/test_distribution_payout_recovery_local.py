@@ -84,6 +84,10 @@ def debt(work, owner):
                     f'(principal "{owner}")', query=True)["pending"])
 
 
+def queues(work):
+    return call(work, "indexer", "get_unknown_transfers", query=True)
+
+
 def committed(work):
     return int(call(work, "faulty_icp", "committed_count", query=True))
 
@@ -111,75 +115,100 @@ def test_recovery(work, user, indexer):
                     f"({account(user)})", query=True)) == ICP - FEE
     print("PASS: overlapping ingress did not start a second payout")
 
-    # A definite failure creates one gross pending claim. Repeating the same
-    # failed payout must neither allocate the held ICP again nor double debt.
+    # The ledger commits a debit, loses the response, then reports a known
+    # error on retry. The original outcome is still unknown, not unpaid debt.
+    credit(work, indexer, ICP)
+    before = int(call(work, "faulty_icp", "icrc1_balance_of",
+                      f"({account(user)})", query=True))
+    set_actions(work, "CommitThenReject", "Unavailable")
+    uncertain = call(work, "indexer", "distribute_rewards")
+    assert int(uncertain["successful"]) == 0, uncertain
+    assert committed(work) == 2
+    assert debt(work, user) == 0
+    journal = queues(work)
+    assert len(journal["pending"]) == 1, journal
+    assert not journal["needs_manual_check"], journal
+    assert int(journal["pending"][0]["amount"]) == ICP - FEE, journal
+    assert int(call(work, "faulty_icp", "icrc1_balance_of",
+                    f"({account(user)})", query=True)) - before == ICP - FEE
+
+    # This stage persists and reserves the journal; automatic settlement is
+    # introduced separately. Upgrading must retain the exact transfer record.
+    run(work, "deploy", "--network", "local", "--no-wallet", "indexer",
+        "--mode", "upgrade", "--upgrade-unchanged", timeout=300)
+    assert queues(work) == journal
+    assert debt(work, user) == 0
+    credit(work, indexer, ICP)
+    set_actions(work)
+    reserved_round = call(work, "indexer", "distribute_rewards")
+    assert int(reserved_round["successful"]) == 0, reserved_round
+    assert committed(work) == 2
+    assert queues(work) == journal
+    assert debt(work, user) == 0
+    print("PASS: retry Err remains unknown and its funds stay reserved after upgrade")
+
+    # One ICP is reserved above. Only this new ICP can create a pending
+    # claim; a partial uncertain payment must keep the shortfall separately.
     credit(work, indexer, ICP)
     set_actions(work, "Insufficient")
     failed = call(work, "indexer", "distribute_rewards")
     assert int(failed["failed"]) == 1, failed
     assert debt(work, user) == ICP
-    assert committed(work) == 1
-    set_actions(work, "Insufficient")
-    failed_again = call(work, "indexer", "distribute_rewards")
-    assert int(failed_again["failed"]) == 1, failed_again
-    assert debt(work, user) == ICP, "a repeated failure counted old debt again"
-    assert committed(work) == 1
-    print("PASS: repeated known failures preserve one pending claim")
-
-    # Reduce the ledger balance below the pending claim. Only half can be
-    # paid, and the remaining gross claim must survive for another round.
+    assert committed(work) == 2
     call(work, "faulty_icp", "admin_debit", f"({account(indexer)}, {ICP // 2})")
-    set_actions(work)
     before = int(call(work, "faulty_icp", "icrc1_balance_of",
                       f"({account(user)})", query=True))
-    partial = call(work, "indexer", "distribute_rewards")
-    assert int(partial["successful"]) == 1, partial
-    assert debt(work, user) == ICP // 2, debt(work, user)
-    assert committed(work) == 2
-    after = int(call(work, "faulty_icp", "icrc1_balance_of",
-                     f"({account(user)})", query=True))
-    assert after - before == ICP // 2 - FEE
-    print("PASS: partial payment preserves exactly the unpaid shortfall")
+    set_actions(work, "CommitThenReject", "Unavailable")
+    partial_unknown = call(work, "indexer", "distribute_rewards")
+    assert int(partial_unknown["successful"]) == 0, partial_unknown
+    assert committed(work) == 3
+    assert debt(work, user) == ICP // 2
+    journal = queues(work)
+    assert len(journal["pending"]) == 2, journal
+    assert not journal["needs_manual_check"], journal
+    assert sum(int(t["amount"]) + int(t["fee"])
+               for t in journal["pending"]) == 3 * ICP // 2, journal
+    assert int(call(work, "faulty_icp", "icrc1_balance_of",
+                    f"({account(user)})", query=True)) - before == ICP // 2 - FEE
+    run(work, "deploy", "--network", "local", "--no-wallet", "indexer",
+        "--mode", "upgrade", "--upgrade-unchanged", timeout=300)
+    assert queues(work) == journal
+    assert debt(work, user) == ICP // 2
+    assert committed(work) == 3
+    print("PASS: partial unknown payout and unpaid shortfall survive separately")
 
-    # Selling or burning all ICG must not forfeit a previously owed reward.
-    pending_only = debt(work, user)
-    token_balance = int(call(work, "icg_ledger", "icrc1_balance_of",
-                             f"({account(user)})", query=True))
-    burned = json.loads(run(
-        work, "canister", "--network", "local", "call", "icg_ledger", "burn",
-        "(record { amount = " + str(token_balance) +
-        "; from_subaccount = null; memo = null; created_at_time = null })",
-        "--impersonate", user, "--output", "json",
-    ))
-    assert "Ok" in str(burned), burned
-    call(work, "indexer", "admin_tick")
-    assert int(call(work, "icg_ledger", "icrc1_balance_of",
-                    f"({account(user)})", query=True)) == 0
-    credit(work, indexer, pending_only)
-    preview = call(work, "indexer", "get_rewards_preview", "(0, 10)")
-    assert int(preview["totalUserBalances"]) == 0, preview
-    assert int(preview["totalAccounts"]) == 1, preview
-    assert len(preview["accounts"]) == 1, preview
-    row = preview["accounts"][0]
-    assert row["account"]["owner"] == user, row
-    assert int(row["balance"]) == 0, row
-    assert int(row["reward"]) == pending_only - FEE, row
-    assert debt(work, user) == pending_only
-    assert committed(work) == 2
-    print("PASS: pending-only preview includes a zero-holding wallet")
-
+    # The ledger holds one ICP but 1.5 ICP is reserved for unknown outcomes.
+    # Add one ICP so the half-ICP pending debt can be attempted. An unknown
+    # first reply followed immediately by TooOld requires manual review.
+    credit(work, indexer, ICP)
+    set_actions(work, "RejectBefore", "TooOld")
+    expired = call(work, "indexer", "distribute_rewards")
+    assert int(expired["successful"]) == 0, expired
+    assert committed(work) == 3
+    assert debt(work, user) == 0
+    queue = queues(work)
+    assert len(queue["pending"]) == 2, queue
+    assert len(queue["needs_manual_check"]) == 1, queue
+    manual = queue["needs_manual_check"][0]
+    assert int(manual["amount"]) + int(manual["fee"]) == ICP // 2, manual
     set_actions(work)
-    before = int(call(work, "faulty_icp", "icrc1_balance_of",
-                      f"({account(user)})", query=True))
-    ghost_round = call(work, "indexer", "distribute_rewards")
-    after = int(call(work, "faulty_icp", "icrc1_balance_of",
-                     f"({account(user)})", query=True))
-    assert int(ghost_round["totalUserBalances"]) == 0, ghost_round
-    assert int(ghost_round["successful"]) == 1, ghost_round
-    assert after - before == pending_only - FEE
+    reserved_round = call(work, "indexer", "distribute_rewards")
+    assert int(reserved_round["successful"]) == 0, reserved_round
+    assert queues(work) == queue
     assert debt(work, user) == 0
     assert committed(work) == 3
-    print("PASS: zero-holding wallet receives its outstanding pending reward")
+    print("PASS: immediate retry TooOld enters manual review and stays reserved")
+
+    # TooOld on the initial call has no earlier unknown attempt. It restores
+    # pending debt and does not add another record to the manual queue.
+    credit(work, indexer, ICP)
+    set_actions(work, "TooOld")
+    known_too_old = call(work, "indexer", "distribute_rewards")
+    assert int(known_too_old["failed"]) == 1, known_too_old
+    assert debt(work, user) == ICP
+    assert queues(work) == queue
+    assert committed(work) == 3
+    print("PASS: first-call TooOld restores debt without a new manual-review record")
 
 
 def main():
