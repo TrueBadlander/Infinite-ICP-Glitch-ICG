@@ -289,6 +289,15 @@ module Types {
     #DistributionStarted;
     #DistributionCompleted : { round : Nat; totalAccounts : Nat; successful : Nat; failed : Nat; distributedICP : Nat; recipients : [(Text, Nat)] };
     #DistributionFailed : { error : Text };
+
+    // === Unknown Transfer Settled ===
+    #UnknownTransferSettled : {
+      originalRound : Nat;
+      settledAtRound : Nat;
+      wallet : Principal;
+      amount : Nat;
+    };
+
     #BalanceSyncCompleted : { accountsSynced : Nat; transactionsProcessed : Nat; lastIndex : ?Nat };
     #BalanceSyncFailed : { error : Text };
     #SwapExecuted : { icgAmount : Nat; icpReceived : Nat; burnNet : Nat; burnGross : Nat };
@@ -313,6 +322,7 @@ module Types {
     #DistributionStarted;
     #DistributionCompleted;
     #DistributionFailed;
+    #UnknownTransferSettled;
     #BalanceSyncCompleted;
     #BalanceSyncFailed;
     #SwapExecuted;

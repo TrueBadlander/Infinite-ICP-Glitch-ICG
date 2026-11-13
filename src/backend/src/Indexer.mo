@@ -3977,6 +3977,66 @@ shared persistent actor class Indexer () = this {
     top_rewarded_wallets := Array.tabulate<(Principal, Nat)>(count, func(i) { ranked[i] });
   };
 
+  // Re-sends each unknown-outcome transfer with identical arguments. The ledger
+  // answers #Duplicate if the original went through, so nobody is paid twice.
+  // Only called from distribute_rewards_inner, inside the distribution lock.
+  private func settle_unknown_transfers(icpLedger : ICPLedger) : async* () {
+    for (t in unknown_transfers.vals()) {
+      let result : ?TransferResult = try {
+        ?(await icpLedger.icrc1_transfer({
+          from_subaccount = null;
+          to = t.account;
+          amount = t.amount;
+          fee = ?t.fee;
+          memo = t.memo;
+          created_at_time = ?t.created_at_time;
+        }))
+      } catch (_) { null };
+
+      let resolved = switch (result) {
+        case (null) { false }; // Still unknown; try again next round
+        case (?#Ok(_) or ?#Err(#Duplicate(_))) {
+          // Paid exactly once: count it now
+          add_rewarded_wallet_total(t.account.owner, t.amount, t.round);
+          ignore Set.put(unique_rewarded_wallets, Set.phash, t.account.owner);
+          total_net_rewards_distributed += t.amount;
+          total_user_rewards_distributed += t.amount + t.fee;
+          log_event(
+            #UnknownTransferSettled({
+              originalRound = t.round;
+              settledAtRound = distribution_round;
+              wallet = t.account.owner;
+              amount = t.amount;
+            }),
+            null,
+            null,
+          );
+          true;
+        };
+        case (?#Err(#TooOld)) {
+          // Past the ledger's 24h dedup window: cannot tell if it was paid.
+          // Never auto-pay; keep it for a manual ledger check.
+          unresolved_transfers := Array.append<UnknownTransfer>(unresolved_transfers, [t]);
+          log_event(
+            #Info({ message = "Unknown transfer past dedup window; check ledger manually" }),
+            ?(Principal.toText(t.account.owner) # " round " # Nat.toText(t.round) # " amount " # Nat.toText(t.amount)),
+            null,
+          );
+          true;
+        };
+        case (?#Err(_)) {
+          // An error from this retry cannot resolve the earlier unknown attempt.
+          false;
+        };
+      };
+
+      if (resolved) {
+        remove_unknown_transfer(t);
+      };
+    };
+  };
+
+
   // Implementation shared by both public and internal functions
   /// Core distribution implementation with parallel transfer execution
   /// 
@@ -4038,6 +4098,10 @@ shared persistent actor class Indexer () = this {
     // This value is consistent across ICP ledger and doesn't change
     // Savings: 1 async call (~200ms)
     let feePerTransfer : Nat = 10_000;
+
+    // Settle transfers whose outcome was unknown in an earlier round,
+    // before reading the balance this round distributes.
+    await* settle_unknown_transfers(icpLedger);
 
     // Get indexer canister's ICP balance (accumulated from swaps)
     let indexerAccount : Account = {
@@ -5095,45 +5159,6 @@ shared persistent actor class Indexer () = this {
 
     // Initialize tracked account count cache (counts only user accounts, not canisters)
     update_tracked_account_count();
-
-    // Backfill totalDistributedICP from event_log (covers ALL rounds, including ones
-    // that were dropped from distribution_snapshots by the old max_snapshots=100 cap).
-    // event_log has DistributionCompleted entries for every round since launch.
-    // Always recompute from events to ensure accuracy after any upgrade.
-    var fromEvents : Nat = 0;
-    for (ev in event_log.vals()) {
-      switch (ev.eventType) {
-        case (#DistributionCompleted(d)) { fromEvents += d.distributedICP; };
-        case (_) {};
-      };
-    };
-    if (fromEvents > 0) {
-      total_user_rewards_distributed := fromEvents;
-    } else if (total_user_rewards_distributed == 0 and distribution_snapshots.size() > 0) {
-      // Fallback: sum from snapshots if event_log is empty
-      for (snap in distribution_snapshots.vals()) {
-        total_user_rewards_distributed += snap.distributedICP;
-      };
-    };
-
-    // Backfill unique rewarded wallets from DistributionCompleted events in event_log.
-    // event_log recipients are Text-encoded principals. Set.put is idempotent — safe to repeat.
-    // No size check: always rebuild from events to get the accurate count across all rounds.
-    ignore Set.clear(unique_rewarded_wallets);
-    for (ev in event_log.vals()) {
-      switch (ev.eventType) {
-        case (#DistributionCompleted(d)) {
-          for ((principalText, _) in d.recipients.vals()) {
-            ignore Set.put(
-              unique_rewarded_wallets,
-              Set.phash,
-              Principal.fromText(principalText),
-            );
-          };
-        };
-        case (_) {};
-      };
-    };
 
     // Restore pending rewards from snapshot
     // Without this, all pending rewards are lost on every upgrade
