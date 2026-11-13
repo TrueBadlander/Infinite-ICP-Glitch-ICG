@@ -151,6 +151,7 @@ shared persistent actor class Indexer () = this {
   transient var balance_sync_timer_id : ?Timer.TimerId = null;
   transient var distribution_timer_id : ?Timer.TimerId = null;
   transient var swap_timer_id : ?Timer.TimerId = null;
+  transient var distribution_in_progress : Bool = false;
 
   // === Reward Distribution Configuration ===
   // Parallel Distribution System:
@@ -330,6 +331,11 @@ shared persistent actor class Indexer () = this {
   type CyclesManagementCanister = Types.CyclesManagementCanister;
   type NotifyTopUpResult = Types.NotifyTopUpResult;
   type NotifyError = Types.NotifyError;
+  type DistributionResult = {
+    totalAccounts : Nat; successful : Nat; failed : Nat; availableICP : Nat;
+    totalUserBalances : Nat; distributedICP : Nat; feePerTransfer : Nat;
+    results : [TransferResult]; distributionRound : Nat;
+  };
 
   // Error constants are now in Types.Errors module
   // Using Types.Errors for all error messages
@@ -3936,17 +3942,26 @@ shared persistent actor class Indexer () = this {
   ///   * 1000 users: ~10 seconds (20 batches × 0.5s)
   /// 
   /// @return Distribution results including success/failure counts and detailed metrics
-  private func distribute_rewards_impl() : async {
-    totalAccounts : Nat;
-    successful : Nat;
-    failed : Nat;
-    availableICP : Nat;
-    totalUserBalances : Nat;
-    distributedICP : Nat;
-    feePerTransfer : Nat;
-    results : [TransferResult];
-    distributionRound : Nat;
-  } {
+  private func distribute_rewards_impl() : async DistributionResult {
+    if (distribution_in_progress) {
+      return {
+        totalAccounts = 0;
+        successful = 0;
+        failed = 0;
+        availableICP = 0;
+        totalUserBalances = 0;
+        distributedICP = 0;
+        feePerTransfer = 10_000;
+        results = [];
+        distributionRound = distribution_round
+      };
+    };
+    distribution_in_progress := true;
+    try { await* distribute_rewards_inner() }
+    finally { distribution_in_progress := false };
+  };
+
+  private func distribute_rewards_inner() : async* DistributionResult {
     // Capture start timestamp
     let startTimestamp = Time.now();
     
@@ -4178,7 +4193,7 @@ shared persistent actor class Indexer () = this {
             to = item.account;
             amount = actualReward; // User receives this (their net reward after fee)
             fee = ?feePerTransfer; // Fee is paid by indexer but charged to user's reward
-            memo = Memos.reward(distribution_round);
+            memo = Memos.reward(round);
             created_at_time = ?roundCreatedAt;
           });
           
@@ -4221,7 +4236,7 @@ shared persistent actor class Indexer () = this {
               to = promiseInfo.item.account;
               amount = promiseInfo.actualReward;
               fee = ?feePerTransfer;
-              memo = Memos.reward(distribution_round);
+              memo = Memos.reward(round);
               created_at_time = ?roundCreatedAt;
             })
           } catch (_) {
@@ -4278,7 +4293,7 @@ shared persistent actor class Indexer () = this {
     if (successful == 0 and failed == 0) {
       log_event(
         #DistributionCompleted({ 
-          round = distribution_round;
+          round = round;
           totalAccounts = totalAccounts;
           successful = 0;
           failed = 0;
@@ -4304,7 +4319,7 @@ shared persistent actor class Indexer () = this {
       };
       log_event(
         #DistributionCompleted({
-          round = distribution_round;
+          round = round;
           totalAccounts = totalAccounts;
           successful = successful;
           failed = failed;
@@ -4335,7 +4350,7 @@ shared persistent actor class Indexer () = this {
     
     // Create distribution snapshot (team fees now handled during swap, not distribution)
     let snapshot : DistributionSnapshot = {
-      round = distribution_round;
+      round = round;
       startTimestamp = startTimestamp;
       endTimestamp = endTimestamp;
       totalAccounts = totalAccounts;
@@ -4396,7 +4411,7 @@ shared persistent actor class Indexer () = this {
       distributedICP = distributedICP;
       feePerTransfer = feePerTransfer;
       results = Buffer.toArray(transferResults);
-      distributionRound = distribution_round;
+      distributionRound = round;
     };
   };
   
