@@ -9,10 +9,15 @@
 
 | Area | Implementation | Limit |
 | --- | --- | --- |
+| Event history | New `#DistributionCompleted` events keep the stable `recipients` field but store `[]`. | Older events retain their existing data until normal event retention removes them. |
 | Wallet totals | A hash map stores `{ total; lastRound; lastAmount }` per principal. The top-five list is updated when an actual payment is confirmed. | A map lookup is average O(1); the full wallet map is serialized in `preupgrade` and restored on upgrade. |
 | Upgrade history | The previous unconditional `event_log` backfill loops are absent from `postupgrade`. | Upgrade cost can still grow with balances, pending rewards, and wallet totals. No guarantee against every possible upgrade memory failure. |
 | Public queries | `get_wallet_rewards` reports lifetime net rewards, latest-round reward, last paid round, and pending reward for the default account. | The new record format cannot recover a legacy wallet's last paid round from lifetime totals alone. |
 | Owner query | `get_unknown_transfers` reports transfers awaiting a result and transfers requiring manual review. | Only the owner can call it. |
+
+## Event and snapshot storage
+
+The `recipients` field remains in `Types.EventType` so existing stable event records keep their shape. Future distribution events set it to an empty array. Paid recipients are still held temporarily within the active distribution round for accounting, the top-ten snapshot, and wallet-total updates. The code does not retain a full recipient list in each new event.
 
 ## Wallet record upgrade
 
