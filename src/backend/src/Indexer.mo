@@ -4617,28 +4617,12 @@ shared persistent actor class Indexer () = this {
     };
 
     // Append snapshot to history (keep last max_snapshots)
-    let newSnapshots = Buffer.Buffer<DistributionSnapshot>(max_snapshots);
-    
-    // Add existing snapshots
-    for (s in distribution_snapshots.vals()) {
-      newSnapshots.add(s);
-    };
-    
-    // Add new snapshot
-    newSnapshots.add(snapshot);
-    
-    // Keep only last max_snapshots records
-    if (newSnapshots.size() > max_snapshots) {
-      let toKeep = Buffer.Buffer<DistributionSnapshot>(max_snapshots);
-      var i = newSnapshots.size() - max_snapshots;
-      while (i < newSnapshots.size()) {
-        toKeep.add(newSnapshots.get(i));
-        i += 1;
-      };
-      distribution_snapshots := Buffer.toArray(toKeep);
-    } else {
-      distribution_snapshots := Buffer.toArray(newSnapshots);
-    };
+    let all = distribution_snapshots.size() + 1;
+    let drop = if (all > max_snapshots) { all - max_snapshots } else { 0 };
+    distribution_snapshots := Array.tabulate<DistributionSnapshot>(all - drop, func(i) {
+      let j = i + drop;
+      if (j < distribution_snapshots.size()) { distribution_snapshots[j] } else { snapshot }
+    });
 
     // All confirmed transfers are reflected in the round totals and snapshot.
     // Keep the journal until this point so an upgrade between replies can

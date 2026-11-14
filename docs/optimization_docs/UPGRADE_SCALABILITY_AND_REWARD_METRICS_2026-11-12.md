@@ -10,6 +10,7 @@
 | Area | Implementation | Limit |
 | --- | --- | --- |
 | Event history | New `#DistributionCompleted` events keep the stable `recipients` field but store `[]`. | Older events retain their existing data until normal event retention removes them. |
+| Snapshot retention | `Array.tabulate` creates one exact-size array of at most `max_snapshots` entries per round. | This still copies up to 100,000 snapshots per round: O(number of retained snapshots), not constant time or constant total memory. |
 | Wallet totals | A hash map stores `{ total; lastRound; lastAmount }` per principal. The top-five list is updated when an actual payment is confirmed. | A map lookup is average O(1); the full wallet map is serialized in `preupgrade` and restored on upgrade. |
 | Upgrade history | The previous unconditional `event_log` backfill loops are absent from `postupgrade`. | Upgrade cost can still grow with balances, pending rewards, and wallet totals. No guarantee against every possible upgrade memory failure. |
 | Public queries | `get_wallet_rewards` reports lifetime net rewards, latest-round reward, last paid round, and pending reward for the default account. | The new record format cannot recover a legacy wallet's last paid round from lifetime totals alone. |
@@ -18,6 +19,8 @@
 ## Event and snapshot storage
 
 The `recipients` field remains in `Types.EventType` so existing stable event records keep their shape. Future distribution events set it to an empty array. Paid recipients are still held temporarily within the active distribution round for accounting, the top-ten snapshot, and wallet-total updates. The code does not retain a full recipient list in each new event.
+
+Snapshot retention uses `Array.tabulate` to keep the newest `max_snapshots` entries. This removes the intermediate buffers used by the old implementation, but each round still allocates a new array and copies the retained references. The memory cost is proportional to the number of retained snapshots.
 
 ## Wallet record upgrade
 
