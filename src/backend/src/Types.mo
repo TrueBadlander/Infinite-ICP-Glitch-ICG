@@ -67,9 +67,8 @@ module Types {
       { 
         start : Nat; 
         length : Nat; 
-        callback : shared ([{ start : Nat; length : Nat }]) -> async {
-          archived_blocks : [{ id : Nat; block : {}}]; 
-          log_length : Nat
+        callback : shared query ({ start : Nat; length : Nat }) -> async {
+          transactions : [Transaction]
         } 
       }
     ];

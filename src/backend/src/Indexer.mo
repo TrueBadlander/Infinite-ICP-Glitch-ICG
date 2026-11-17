@@ -3521,12 +3521,63 @@ shared persistent actor class Indexer () = this {
     };
     let resp = await svc.get_transactions({ start = start; length = maxPerTick });
 
+    // Legacy get_transactions returns live transactions and archive references
+    // separately. Only consume a contiguous prefix starting at our cursor: an
+    // unavailable archive must never let a later archive/live page skip history.
+    let end = Nat.min(start + maxPerTick, resp.log_length);
+    // Token.mo exposes the first retained ledger index, even when this request
+    // starts later; its returned live array starts at max(request start, first_index).
+    let firstLive = Nat.max(start, resp.first_index);
+    let transactions = Buffer.Buffer<Types.Transaction>(Nat.min(maxPerTick, 500));
+    var next = start;
+    label collect while (next < end) {
+      if (next >= firstLive) {
+        let offset = next - firstLive;
+        if (offset < resp.transactions.size()) {
+          let count = Nat.min(end - next, resp.transactions.size() - offset);
+          var i = 0;
+          while (i < count) {
+            transactions.add(resp.transactions[offset + i]);
+            i += 1;
+          };
+          next += count;
+          break collect;
+        };
+      };
+
+      // Archive references are not guaranteed to be ordered. Find the range
+      // covering exactly the next transaction, including a partially read range.
+      var found = false;
+      label ranges for (archive in resp.archived_transactions.vals()) {
+        let archiveEnd = archive.start + archive.length;
+        if (archive.start <= next and next < archiveEnd) {
+          found := true;
+          let length = Nat.min(end - next, archiveEnd - next);
+          let page = await archive.callback({ start = next; length = length });
+          let count = Nat.min(length, page.transactions.size());
+          var i = 0;
+          while (i < count) {
+            transactions.add(page.transactions[i]);
+            i += 1;
+          };
+          next += count;
+          // Retry from this exact position next tick if the archive caps its page.
+          if (count < length) break collect;
+          break ranges;
+        };
+      };
+      if (not found) break collect;
+    };
+    if (start < end and transactions.size() == 0) {
+      throw Error.reject("Transaction history unavailable at index " # Nat.toText(start));
+    };
+
     // Deduplicate accounts in this batch to minimize downstream balance queries
     let touched = Buffer.Buffer<Account>(16);
     // Sized for a normal tick (up to 16 transfers); a burst grows it by doubling
     let seen = HashMap.HashMap<Account, ()>(500, AccountUtils.accountEq, AccountUtils.accountHash);
 
-    for (t in resp.transactions.vals()) {
+    for (t in transactions.vals()) {
       switch (t.mint) { case (?m) { addUnique(touched, seen, m.to) }; case (null) {} };
       switch (t.transfer) {
         case (?x) { addUnique(touched, seen, x.from); addUnique(touched, seen, x.to) };
@@ -3552,6 +3603,9 @@ shared persistent actor class Indexer () = this {
           let balancesArr = await svc.icrc4_balance_of_batch({
             accounts = chunk;
           });
+          if (balancesArr.size() != chunk.size()) {
+            throw Error.reject("Token returned an incomplete balance batch");
+          };
           var i : Nat = 0;
           while (i < chunk.size()) {
             if (should_cache_account(chunk[i])) {
@@ -3565,12 +3619,12 @@ shared persistent actor class Indexer () = this {
       );
     };
     // Update cursors if we actually processed anything
-    if (resp.transactions.size() > 0) {
-      lastProcessedIndex := ?(start + (resp.transactions.size() - 1));
+    if (transactions.size() > 0) {
+      lastProcessedIndex := ?(next - 1);
       last_updated_at_nanos := Time.now();
     };
     let syncedCount = touched.size();
-    let processedCount = resp.transactions.size();
+    let processedCount = transactions.size();
     return {
       accountsSynced = syncedCount;
       transactionsProcessed = processedCount;

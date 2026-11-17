@@ -59,3 +59,20 @@ The production Token and Indexer run unchanged against a controlled ICP ledger.
 - Balances and tax deltas are logged to stdout for audit purposes.
 - Extend or duplicate scripts for staging/local networks as required.
 
+## Archive indexing (local only)
+
+Run `python3 tests/test_archive_indexing_local.py` with Python 3.11+, `dfx`,
+and the pinned Mops dependencies installed. The script creates an ephemeral
+local network and test canisters in a temporary directory, then stops them.
+It does not use the project's deployment configuration or call mainnet.
+
+The test verifies the archive callback's Candid interface against the pinned
+ICRC-3 library, account discovery from archived mint/transfer/burn transactions,
+partial and empty archive pages, unordered archive references, missing ranges,
+archive and balance-query failures, retries, nonzero cursors, and the per-tick
+transaction limit. Live transactions cannot move the cursor past an unread archive.
+
+The fix preserves the current sync cursor. If older indexing skipped archived
+history, the owner can call `admin_reset_sync_index` and resume normal sync ticks
+to discover those accounts; resetting the cursor does not clear balances.
+
