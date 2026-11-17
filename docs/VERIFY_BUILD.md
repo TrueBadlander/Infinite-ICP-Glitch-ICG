@@ -1,0 +1,49 @@
+# Canister Build Verification
+
+The verification script builds the backend canisters in a standardized, isolated container, queries the IC mainnet for currently installed module hashes, and compares them. It makes no deployment or state-changing canister call.
+
+## How to Run
+
+Ensure Docker is running, then execute from the repository root:
+
+```bash
+./scripts/verify-build.sh
+```
+
+Everything runs inside an isolated container (`linux/amd64`):
+- Standardized toolchain versions (`dfx 0.32.0`, `ic-mops 0.45.3`, `moc 0.14.14`).
+- Canister bytecode compilation (`dfx build --network ic`).
+- Mainnet hash queries directly from within the container.
+- Verification of SHA-256 hashes for raw and gzip artifacts.
+
+No local installation of `dfx`, `mops`, or Motoko is required on the host machine.
+
+## Exit Codes
+
+| Code | Meaning |
+| :--- | :--- |
+| **0** | Build succeeded and all hashes match mainnet. |
+| **1** | Build succeeded but one or more hashes differ from mainnet. |
+| **2** | Tool or environment error: Docker not available, build failure, or query failure. |
+
+> [!NOTE]
+> A mismatch (exit 1) can occur due to unreleased local changes, pending canister upgrades, or toolchain version differences.
+
+## Manual Inspection
+
+Read the current on-chain module hashes:
+
+```bash
+dfx canister --network ic info velsb-oiaaa-aaaae-ahdwa-cai   # Indexer
+dfx canister --network ic info vrmdm-paaaa-aaaae-ahdvq-cai   # Token
+```
+
+Build via Docker and inspect hashes manually:
+
+```bash
+docker build --platform linux/amd64 -f Dockerfile.reproducible -t icg-build-compare .
+docker run --rm --platform linux/amd64 --entrypoint /bin/bash icg-build-compare -lc \
+  'sha256sum /build/.dfx/ic/canisters/indexer/indexer.wasm \
+             /build/.dfx/ic/canisters/indexer/indexer.wasm.gz \
+             /build/.dfx/ic/canisters/icg_ledger/icg_ledger.wasm'
+```

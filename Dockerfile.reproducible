@@ -1,0 +1,46 @@
+# Reproducible build container for cross-platform verification (Mac, Linux, Windows)
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV DFX_VERSION=0.32.0
+ENV DFX_MOC_PATH=moc-wrapper
+ENV PATH="/usr/local/bin:${PATH}"
+
+# Install minimal system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    tar \
+    gzip \
+    nodejs \
+    npm \
+    && rm -rf /var/lib/apt/lists/*
+
+# 1. Install DFX 0.32.0 binary directly (fast & deterministic)
+RUN curl -fsSL "https://github.com/dfinity/sdk/releases/download/${DFX_VERSION}/dfx-${DFX_VERSION}-x86_64-linux.tar.gz" | \
+    tar -xz -C /usr/local/bin && \
+    chmod +x /usr/local/bin/dfx
+
+# 2. Install Mops via official npm package (globally accessible)
+RUN npm install -g ic-mops@0.45.3 --omit=dev
+
+RUN dfx --version && mops --version
+
+WORKDIR /build
+
+COPY mops.toml mops.lock ./
+COPY scripts/setup_dfx.sh ./scripts/setup_dfx.sh
+RUN bash scripts/setup_dfx.sh && \
+    printf '%s\n' \
+      '{' \
+      '  "icg_ledger": { "ic": "vrmdm-paaaa-aaaae-ahdvq-cai" },' \
+      '  "indexer": { "ic": "velsb-oiaaa-aaaae-ahdwa-cai" }' \
+      '}' > canister_ids.json
+
+COPY src/ ./src/
+COPY canisters/ ./canisters/
+
+RUN mops toolchain init
+RUN mops install --lock ignore && dfx build --network ic
+
+CMD ["/bin/bash", "-lc", "sha256sum .dfx/ic/canisters/indexer/indexer.wasm .dfx/ic/canisters/indexer/indexer.wasm.gz .dfx/ic/canisters/icg_ledger/icg_ledger.wasm"]
