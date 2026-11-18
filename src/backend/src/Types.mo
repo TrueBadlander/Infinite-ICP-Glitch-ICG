@@ -257,6 +257,9 @@ module Types {
     topRecipients : [(Account, Nat)]; // Top 20 addresses and their rewards
   };
   
+  // Per-wallet reward stats: lifetime total and the most recent paid round
+  public type WalletRewardRecord = { total : Nat; lastRound : Nat; lastAmount : Nat };
+
   // Team Fee Record - Separate type to avoid breaking stable memory compatibility
   public type TeamFeeRecord = {
     round : Nat;                    // Corresponding distribution round
