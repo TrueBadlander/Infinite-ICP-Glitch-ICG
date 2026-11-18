@@ -266,6 +266,24 @@ shared persistent actor class Indexer () = this {
     AccountUtils.accountEq(a, b);
   };
 
+  // === Reward Exclusion Registry ===
+  // Protocol and operational accounts excluded from holder rewards to protect user yields
+  stable var reward_excluded_accounts : [Principal] = [];
+
+  private func is_excluded_from_rewards(p : Principal) : Bool {
+    var lo = 0;
+    var hi = reward_excluded_accounts.size();
+    while (lo < hi) {
+      let mid = (lo + hi) / 2;
+      switch (Principal.compare(p, reward_excluded_accounts[mid])) {
+        case (#equal) return true;
+        case (#less) hi := mid;
+        case (#greater) lo := mid + 1;
+      };
+    };
+    false;
+  };
+
   stable var balances_snapshot : [(Types.Account, Nat)] = [];
   transient var balances : HashMap.HashMap<Types.Account, Nat> = HashMap.fromIter<Types.Account, Nat>(
     Iter.fromArray(balances_snapshot),
@@ -410,6 +428,10 @@ shared persistent actor class Indexer () = this {
     #get_registered_compounder_vaults : () -> ();
     #admin_register_compounder_vault : () -> Principal;
     #admin_deregister_compounder_vault : () -> Principal;
+    #admin_set_reward_excluded_accounts : () -> [Principal];
+    #admin_add_reward_excluded_account : () -> Principal;
+    #admin_remove_reward_excluded_account : () -> Principal;
+    #get_reward_excluded_accounts : () -> ();
     #get_distribution_stats : () -> ();
     #admin_rebuild_snapshots_from_events : () -> ();
   }) : Bool {
@@ -434,6 +456,7 @@ shared persistent actor class Indexer () = this {
       case (#get_events_range _) true;
       case (#get_events_count _) true;
       case (#get_events_by_type _) true;
+      case (#get_reward_excluded_accounts _) true;
       case (#get_events_page _) true;
       case (#calculate_estimated_rewards _) true;
       case (#get_registered_compounder_vaults _) true;
@@ -515,6 +538,10 @@ shared persistent actor class Indexer () = this {
       #distribute_rewards : () -> ();
       #admin_flush_pending_team_fee : () -> ();
       #admin_set_debug_mode : () -> Bool;
+      #admin_set_reward_excluded_accounts : () -> [Principal];
+      #admin_add_reward_excluded_account : () -> Principal;
+      #admin_remove_reward_excluded_account : () -> Principal;
+      #get_reward_excluded_accounts : () -> ();
       #admin_set_max_events : () -> Nat;
       #admin_clear_events : () -> ();
       #admin_register_compounder_vault : () -> Principal;
@@ -1019,6 +1046,42 @@ shared persistent actor class Indexer () = this {
       case (#ok(_)) {};
       case (#err(msg)) D.trap(msg);
     };
+  };
+
+  /// Admin: Set the list of accounts excluded from receiving rewards
+  public shared ({ caller }) func admin_set_reward_excluded_accounts(accounts : [Principal]) : async Bool {
+    assert_owner(caller);
+    reward_excluded_accounts := Array.sort<Principal>(accounts, Principal.compare);
+    tracked_account_count := purge_untracked_balances();
+    return true;
+  };
+
+  /// Admin: Add a single account to excluded list
+  public shared ({ caller }) func admin_add_reward_excluded_account(account : Principal) : async Bool {
+    assert_owner(caller);
+    if (not is_excluded_from_rewards(account)) {
+      reward_excluded_accounts := Array.sort<Principal>(
+        Array.append<Principal>(reward_excluded_accounts, [account]),
+        Principal.compare
+      );
+      tracked_account_count := purge_untracked_balances();
+    };
+    return true;
+  };
+
+  /// Admin: Remove an account from excluded list
+  public shared ({ caller }) func admin_remove_reward_excluded_account(account : Principal) : async Bool {
+    assert_owner(caller);
+    reward_excluded_accounts := Array.filter<Principal>(reward_excluded_accounts, func(p) { p != account });
+    update_tracked_account_count();
+    return true;
+  };
+
+  /// Admin: Get the list of accounts excluded from receiving rewards
+  public query ({ caller }) func get_reward_excluded_accounts() : async [Principal] {
+    guard_query(caller);
+    assert_owner(caller);
+    return reward_excluded_accounts;
   };
 
   /// Reset the sync index to force complete reprocessing of all token transactions
@@ -3451,7 +3514,7 @@ shared persistent actor class Indexer () = this {
           });
           var i : Nat = 0;
           while (i < chunk.size()) {
-            if (should_track_account(chunk[i])) {
+            if (should_cache_account(chunk[i])) {
               balances.put(chunk[i], balancesArr[i]);
             } else {
               ignore balances.remove(chunk[i]);
@@ -3676,7 +3739,7 @@ shared persistent actor class Indexer () = this {
   };
 
   private func addUnique(buf : Buffer.Buffer<Account>, seen : HashMap.HashMap<Account, ()>, acc : Account) : () {
-    if (should_track_account(acc)) {
+    if (should_cache_account(acc)) {
       AccountUtils.addUnique(buf, seen, acc);
     } else {
       ignore balances.remove(acc);
@@ -3685,9 +3748,14 @@ shared persistent actor class Indexer () = this {
 
   // === Reward Distribution ===
   
-  // Calculate total balances - now in DistributionCalculations module
+  // Excluded accounts stay in balances so they can become eligible again,
+  // but their holdings must not dilute the current holders' rewards.
   private func calculate_total_user_balances() : Nat {
-    DistributionCalculations.calculate_total_user_balances(balances);
+    var total : Nat = 0;
+    for ((account, balance) in balances.entries()) {
+      if (should_track_account(account)) { total += balance };
+    };
+    total;
   };
 
   /// Check if a principal belongs to a canister or a user
@@ -3727,7 +3795,9 @@ shared persistent actor class Indexer () = this {
     };
   };
 
-  /// Determine if an account should be tracked for reward distribution
+  /// Determine if an account should be cached during balance sync.
+  /// Excluded users remain cached so removing an exclusion restores their
+  /// current holdings without replaying historical token transactions.
   /// 
   /// Filtering rules:
   /// 1. Exclude the indexer canister itself (self)
@@ -3741,12 +3811,12 @@ shared persistent actor class Indexer () = this {
   /// 
   /// @param account - Account to evaluate
   /// @return true if account should be tracked, false otherwise
-  private func should_track_account(account : Account) : Bool {
+  private func should_cache_account(account : Account) : Bool {
     // Filter out indexer canister itself
     if (account.owner == Principal.fromActor(this)) {
       return false;
     };
-    // Whitelisted canisters receive rewards like regular users
+    // Registered vaults remain cached even when temporarily reward-excluded.
     if (is_registered_compounder_vault(account.owner)) {
       return true;
     };
@@ -3778,7 +3848,13 @@ shared persistent actor class Indexer () = this {
     true;
   };
 
-  // Count without purging; only postupgrade uses it, since it must not remove balances
+  /// Eligibility is separate from the balance cache: excluded balances must
+  /// not dilute the distribution denominator or receive new rewards.
+  private func should_track_account(account : Account) : Bool {
+    should_cache_account(account) and not is_excluded_from_rewards(account.owner);
+  };
+
+  // Refresh the eligible count without removing cached balances.
   private func update_tracked_account_count() : () {
     var count : Nat = 0;
     for ((account, _) in balances.entries()) {
@@ -3789,11 +3865,14 @@ shared persistent actor class Indexer () = this {
     tracked_account_count := count;
   };
 
-  // Removes untracked accounts and settled zero balances; returns how many accounts remain (all tracked)
+  // Remove non-cacheable and settled zero balances; return eligible count.
   private func purge_untracked_balances() : Nat {
     let toRemove = Buffer.Buffer<Account>(8);
+    var eligibleCount : Nat = 0;
     for ((account, balance) in balances.entries()) {
-      if (not should_track_account(account)) {
+      let eligible = should_track_account(account);
+      if (eligible) { eligibleCount += 1 };
+      if (not should_cache_account(account)) {
         // Always remove untracked accounts (canisters, self)
         toRemove.add(account);
       } else if (balance == 0) {
@@ -3809,13 +3888,14 @@ shared persistent actor class Indexer () = this {
         };
         if (not hasPending) {
           toRemove.add(account);
+          if (eligible) { eligibleCount -= 1 };
         };
       };
     };
     for (account in toRemove.vals()) {
       ignore balances.remove(account);
     };
-    balances.size();
+    eligibleCount;
   };
 
   // Distribute ICP rewards proportionally based on user ICG balances (chunked implementation)
@@ -4045,7 +4125,7 @@ shared persistent actor class Indexer () = this {
     for ((account, pendingAmount) in pending_rewards.entries()) {
       let balance = switch (balances.get(account)) { case (?b) b; case (null) 0 };
 
-      if (balance == 0 and pendingAmount > feePerTransfer + min_reward_threshold) {
+      if (balance == 0 and should_track_account(account) and pendingAmount > feePerTransfer + min_reward_threshold) {
         let userNetReward = pendingAmount - feePerTransfer;
         accountsWithRewards.add({ account = account; balance = 0; reward = userNetReward });
 
@@ -4907,7 +4987,7 @@ shared persistent actor class Indexer () = this {
     let tmpPending = Buffer.Buffer<(Account, Nat)>(32);
     
     for ((k, v) in balances.entries()) {
-      if (should_track_account(k)) {
+      if (should_cache_account(k)) {
         tmp.add((k, v));
       };
     };
