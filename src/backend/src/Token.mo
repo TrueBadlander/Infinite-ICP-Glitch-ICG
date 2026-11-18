@@ -208,6 +208,10 @@ shared ({ caller = _owner }) actor class Token(
       #admin_update_icrc1 : () -> [ICRC1.UpdateLedgerInfoRequest];
       #admin_update_icrc4 : () -> [ICRC4.UpdateLedgerInfoRequest];
       #admin_update_owner : () -> Principal;
+      #admin_set_fee_exempt_accounts : () -> [Principal];
+      #admin_add_fee_exempt_account : () -> Principal;
+      #admin_remove_fee_exempt_account : () -> Principal;
+      #get_fee_exempt_accounts : () -> ();
       #get_registered_dexes : () -> ();
       #get_tax_config : () -> ();
       #getUpgradeError : () -> ();
@@ -244,6 +248,7 @@ shared ({ caller = _owner }) actor class Token(
       case (#get_launch_timestamp _) true;
       case (#get_treasury_account _) true;
       case (#get_indexer_account _) true;
+      case (#get_fee_exempt_accounts _) true;
       case (#is_registered_dex_public _) true;
       case (#get_registered_dexes _) true;
       case (#get_tax_config _) true;
@@ -305,6 +310,10 @@ shared ({ caller = _owner }) actor class Token(
       #admin_update_icrc1 : () -> [ICRC1.UpdateLedgerInfoRequest];
       #admin_update_icrc4 : () -> [ICRC4.UpdateLedgerInfoRequest];
       #admin_update_owner : () -> Principal;
+      #admin_set_fee_exempt_accounts : () -> [Principal];
+      #admin_add_fee_exempt_account : () -> Principal;
+      #admin_remove_fee_exempt_account : () -> Principal;
+      #get_fee_exempt_accounts : () -> ();
       #get_registered_dexes : () -> ();
       #get_tax_config : () -> ();
       #getUpgradeError : () -> ();
@@ -363,6 +372,25 @@ shared ({ caller = _owner }) actor class Token(
   // Launch countdown timer config (in milliseconds)
   stable var launch_timestamp : Int = 0;
 
+
+  // === Fee Exemption Registry ===
+  // Accounts exempt from transfer fees/tax (e.g., liquidity routers, arbitrage, protocol ops)
+  stable var fee_exempt_accounts : [Principal] = [];
+
+  private func is_fee_exempt(p : Principal) : Bool {
+    if (is_registered_dex(p)) return true;
+    var lo = 0;
+    var hi = fee_exempt_accounts.size();
+    while (lo < hi) {
+      let mid = (lo + hi) / 2;
+      switch (Principal.compare(p, fee_exempt_accounts[mid])) {
+        case (#equal) return true;
+        case (#less) hi := mid;
+        case (#greater) lo := mid + 1;
+      };
+    };
+    false;
+  };
 
   let #v0_1_0(#data(icrc1_state_current)) = icrc1_migration_state;
 
@@ -690,8 +718,8 @@ shared ({ caller = _owner }) actor class Token(
       };
     };
 
-    // STEP 2: BUY-SIDE TAX - When registered DEX transfers (pool → user) during launch (DEX → user)
-    if (is_registered_dex(caller) and treasury_account != null) {
+    // STEP 2: BUY-SIDE TAX - When registered DEX transfers (pool → user) and not fee_exempt during launch (DEX → user)
+    if (is_registered_dex(caller) and treasury_account != null and not is_fee_exempt(args.to.owner)) {
       // Check if this transfer should skip tax (indexer account involved)
       if (should_skip_tax_for_dex_transfer(args, caller)) {
         return await plain_transfer(caller, args);
@@ -781,7 +809,7 @@ shared ({ caller = _owner }) actor class Token(
       return user_result;
     }
     // STEP 3: SELL-SIDE TAX - When user transfers TO a DEX (user → pool)
-    else if (not is_registered_dex(caller) and is_registered_dex(args.to.owner) and treasury_account != null) {
+    else if (not is_registered_dex(caller) and is_registered_dex(args.to.owner) and treasury_account != null and not is_fee_exempt(caller)) {
       // User pays ADDITIONAL 5% tax on top of transfer amount when selling to DEX
       let transfer_fee = icrc1().fee();
       let tax_amount = calculate_tax(args.amount);
@@ -1234,6 +1262,38 @@ shared ({ caller = _owner }) actor class Token(
       recipient_receives = transfer_amount; // Recipient gets FULL amount (no deduction)
       total_balance_needed = total_balance_needed; // What you need in balance
     };
+  };
+
+  /// Admin: Set or replace the full list of fee-exempt accounts (sorted for binary search)
+  public shared ({ caller }) func admin_set_fee_exempt_accounts(accounts : [Principal]) : async Bool {
+    if (caller != owner) { D.trap("Unauthorized") };
+    fee_exempt_accounts := Array.sort<Principal>(accounts, Principal.compare);
+    return true;
+  };
+
+  /// Admin: Add a single account to the fee-exempt list
+  public shared ({ caller }) func admin_add_fee_exempt_account(account : Principal) : async Bool {
+    if (caller != owner) { D.trap("Unauthorized") };
+    if (not is_fee_exempt(account)) {
+      fee_exempt_accounts := Array.sort<Principal>(
+        Array.append<Principal>(fee_exempt_accounts, [account]),
+        Principal.compare
+      );
+    };
+    return true;
+  };
+
+  /// Admin: Remove an account from fee-exempt list
+  public shared ({ caller }) func admin_remove_fee_exempt_account(account : Principal) : async Bool {
+    if (caller != owner) { D.trap("Unauthorized") };
+    fee_exempt_accounts := Array.filter<Principal>(fee_exempt_accounts, func(p) { p != account });
+    return true;
+  };
+
+  /// Admin: Get the list of fee-exempt accounts
+  public query ({ caller }) func get_fee_exempt_accounts() : async [Principal] {
+    if (caller != owner) { D.trap("Unauthorized") };
+    return fee_exempt_accounts;
   };
 
   // ============================================================================
