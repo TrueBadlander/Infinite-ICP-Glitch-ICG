@@ -1,0 +1,39 @@
+# A controlled build environment for comparing local Wasm with deployed modules.
+# This is not a fully pinned, byte-for-byte reproducible release environment.
+FROM node:24.16.0-bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV DFX_VERSION=0.32.0
+ENV PATH="/root/.local/share/dfx/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    build-essential \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN DFX_VERSION=${DFX_VERSION} sh -ci "$(curl -fsSL https://internetcomputer.org/install.sh)"
+RUN npm install -g ic-mops@0.45.3
+RUN dfx --version && mops --version
+
+WORKDIR /build
+
+# The repository ignores dfx.json and canister_ids.json. Generate the former
+# from its tracked setup script and use the public mainnet IDs for this build.
+COPY mops.toml mops.lock ./
+COPY scripts/setup_dfx.sh ./scripts/setup_dfx.sh
+RUN bash scripts/setup_dfx.sh && \
+    printf '%s\n' \
+      '{' \
+      '  "icg_ledger": { "ic": "vrmdm-paaaa-aaaae-ahdvq-cai" },' \
+      '  "indexer": { "ic": "velsb-oiaaa-aaaae-ahdwa-cai" }' \
+      '}' > canister_ids.json
+
+COPY src/ ./src/
+COPY canisters/ ./canisters/
+
+RUN mops install && dfx build --network ic
+
+CMD ["/bin/bash", "-lc", "sha256sum .dfx/ic/canisters/indexer/indexer.wasm .dfx/ic/canisters/indexer/indexer.wasm.gz .dfx/ic/canisters/icg_ledger/icg_ledger.wasm"]
