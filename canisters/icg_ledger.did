@@ -367,11 +367,14 @@ type Account =
  };
 service : {
   admin_add_dex: (dex_principal: principal) -> (bool);
+  admin_add_fee_exempt_account: (principal) -> (bool);
   admin_init: () -> ();
   admin_remove_dex: (dex_principal: principal) -> (bool);
+  admin_remove_fee_exempt_account: (principal) -> (bool);
   admin_remove_indexer_account: () -> (bool);
   admin_remove_treasury: () -> (bool);
   admin_set_bot_blocking: (enabled: bool) -> (bool);
+  admin_set_fee_exempt_accounts: (vec principal) -> (bool);
   admin_set_indexer_account: (account: Account) -> (bool);
   admin_set_launch_timer: (target_ts: int) -> (bool);
   admin_set_treasury: (account: Account) -> (bool);
@@ -391,6 +394,7 @@ service : {
   getUpgradeError: () -> (text) query;
   get_bot_blocking_status: () -> (bool, bool) query;
   get_cycles_balance: () -> (nat) query;
+  get_fee_exempt_accounts: () -> (vec principal) query;
   get_indexer_account: () -> (opt Account) query;
   get_launch_timestamp: () -> (int) query;
   get_registered_dexes: () -> (vec principal) query;
