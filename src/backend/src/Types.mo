@@ -257,6 +257,17 @@ module Types {
     topRecipients : [(Account, Nat)]; // Top 20 addresses and their rewards
   };
   
+  // Distribution transfer whose outcome is unknown (call threw twice).
+  // Retried later with identical args so the ledger dedupes it.
+  public type UnknownTransfer = {
+    account : Account;
+    amount : Nat;          // net reward sent, excluding fee
+    fee : Nat;
+    memo : ?Blob;
+    created_at_time : Nat64;
+    round : Nat;
+  };
+
   // Per-wallet reward stats: lifetime total and the most recent paid round
   public type WalletRewardRecord = { total : Nat; lastRound : Nat; lastAmount : Nat };
 
@@ -278,6 +289,15 @@ module Types {
     #DistributionStarted;
     #DistributionCompleted : { round : Nat; totalAccounts : Nat; successful : Nat; failed : Nat; distributedICP : Nat; recipients : [(Text, Nat)] };
     #DistributionFailed : { error : Text };
+
+    // === Unknown Transfer Settled ===
+    #UnknownTransferSettled : {
+      originalRound : Nat;
+      settledAtRound : Nat;
+      wallet : Principal;
+      amount : Nat;
+    };
+
     #BalanceSyncCompleted : { accountsSynced : Nat; transactionsProcessed : Nat; lastIndex : ?Nat };
     #BalanceSyncFailed : { error : Text };
     #SwapExecuted : { icgAmount : Nat; icpReceived : Nat; burnNet : Nat; burnGross : Nat };
@@ -302,6 +322,7 @@ module Types {
     #DistributionStarted;
     #DistributionCompleted;
     #DistributionFailed;
+    #UnknownTransferSettled;
     #BalanceSyncCompleted;
     #BalanceSyncFailed;
     #SwapExecuted;
