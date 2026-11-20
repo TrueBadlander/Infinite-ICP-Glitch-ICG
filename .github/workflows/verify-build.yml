@@ -1,0 +1,36 @@
+name: Canister Build Verification
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Verify Canister Hashes vs Mainnet
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Run Canister Build Verification
+        run: |
+          chmod +x ./scripts/verify-build.sh
+          exit_code=0
+          ./scripts/verify-build.sh || exit_code=$?
+
+          # exit 0 = all hashes match   → pass clean
+          # exit 1 = hash mismatch     → warn but pass (green + annotation)
+          # any other code             → fail the workflow (red)
+          if [[ $exit_code -eq 0 ]]; then
+            echo "All canister hashes match mainnet."
+          elif [[ $exit_code -eq 1 ]]; then
+            echo "::warning::Hash mismatch: local build differs from on-chain modules (exit 1)."
+          else
+            echo "::error::Verification failed with exit code $exit_code."
+            exit 1
+          fi

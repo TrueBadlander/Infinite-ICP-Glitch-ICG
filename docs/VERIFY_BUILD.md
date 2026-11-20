@@ -29,6 +29,15 @@ No local installation of `dfx`, `mops`, or Motoko is required on the host machin
 > [!NOTE]
 > A mismatch (exit 1) can occur due to unreleased local changes, pending canister upgrades, or toolchain version differences.
 
+## Automated CI (GitHub Actions)
+
+The workflow `.github/workflows/verify-build.yml` runs automatically on pushes to `main` and via manual `workflow_dispatch`:
+
+- Executes `./scripts/verify-build.sh` in the standard GitHub runner environment.
+- Publishes a comparison table to the GitHub Actions Step Summary.
+- Build/environment failures (exit 2) fail the CI run.
+- Bytecode differences (exit 1) post a warning annotation while preserving runner output.
+
 ## Manual Inspection
 
 Read the current on-chain module hashes:
