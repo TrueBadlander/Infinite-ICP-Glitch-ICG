@@ -2,11 +2,25 @@
 # Compare canister Wasm hashes with the modules currently installed on IC mainnet.
 # Builds in an isolated, standardized container to ensure consistent toolchain inputs.
 #
+# Flags:
+#   --skip-build: Skip container image build and assume the image is already present
+#                 (e.g., built and loaded by CI with Docker cache action).
+#
 # Exit codes:
 #   0 = all hashes match
 #   1 = hash mismatch (build succeeded, but hashes differ from mainnet)
 #   2 = tool or environment error (Docker missing, build failure, network error)
 set -euo pipefail
+
+skip_build=false
+for arg in "$@"; do
+  case "$arg" in
+    --skip-build)
+      skip_build=true
+      shift
+      ;;
+  esac
+done
 
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 indexer_id=velsb-oiaaa-aaaae-ahdwa-cai
@@ -40,13 +54,22 @@ fi
 log_success "Docker is ready."
 
 # ---------------------------------------------------------------------------
-# Step 2: Build container image (compiles canisters inside standardized container)
+# Step 2: Build or verify container image
 # ---------------------------------------------------------------------------
-log_step "Step 2/4: Building canisters in isolated container..."
-"${docker_cmd[@]}" build --platform linux/amd64 \
-  -f "$repo_dir/Dockerfile.reproducible" -t "$image_name" "$repo_dir" \
-  || { log_error "Container build failed."; exit 2; }
-log_success "Container image '$image_name' ready."
+if [[ "$skip_build" == "true" ]]; then
+  log_step "Step 2/4: Verifying pre-built container image (skipped build)..."
+  if ! "${docker_cmd[@]}" image inspect "$image_name" >/dev/null 2>&1; then
+    log_error "Pre-built image '$image_name' not found. Cannot proceed with --skip-build."
+    exit 2
+  fi
+  log_success "Pre-built container image '$image_name' is present."
+else
+  log_step "Step 2/4: Building canisters in isolated container..."
+  "${docker_cmd[@]}" build --platform linux/amd64 \
+    -f "$repo_dir/Dockerfile.reproducible" -t "$image_name" "$repo_dir" \
+    || { log_error "Container build failed."; exit 2; }
+  log_success "Container image '$image_name' ready."
+fi
 
 # ---------------------------------------------------------------------------
 # Helper: parse a 64-hex module hash from dfx canister info output

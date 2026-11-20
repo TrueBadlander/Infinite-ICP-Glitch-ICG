@@ -4,6 +4,7 @@ The verification script builds the backend canisters in a standardized, isolated
 
 ## How to Run
 
+### Standard Local Execution
 Ensure Docker is running, then execute from the repository root:
 
 ```bash
@@ -17,6 +18,14 @@ Everything runs inside an isolated container (`linux/amd64`):
 - Verification of SHA-256 hashes for raw and gzip artifacts.
 
 No local installation of `dfx`, `mops`, or Motoko is required on the host machine.
+
+### Script Flags
+
+- `--skip-build`: Skips the container build step and assumes the target image (`icg-build-compare:latest`) is already built and present locally. Useful in CI pipelines or local testing after an initial build.
+
+```bash
+./scripts/verify-build.sh --skip-build
+```
 
 ## Exit Codes
 
@@ -33,14 +42,14 @@ No local installation of `dfx`, `mops`, or Motoko is required on the host machin
 
 The workflow `.github/workflows/verify-build.yml` runs automatically on pushes to `main` and via manual `workflow_dispatch`:
 
-- Executes `./scripts/verify-build.sh` in the standard GitHub runner environment.
-- Publishes a comparison table to the GitHub Actions Step Summary.
-- Build/environment failures (exit 2) fail the CI run.
-- Bytecode differences (exit 1) post a warning annotation while preserving runner output.
+- **Layer Caching:** Utilizes GitHub Actions cache (`type=gha`) via `docker/build-push-action` to cache container layers between runs, including system packages, DFX, and Motoko dependencies.
+- **Single-Pass Build:** The workflow compiles and loads the container image with cache support, then invokes `./scripts/verify-build.sh --skip-build` to query mainnet and verify hashes without redundant compilation.
+- **Step Summary:** Publishes a Markdown comparison table to the GitHub Actions Step Summary.
+- **Error Handling:** Build/environment failures (exit 2) fail the CI run; hash mismatches (exit 1) generate a warning annotation while completing the job.
 
 ## Manual Inspection
 
-Read the current on-chain module hashes:
+Read the current on-chain module hashes directly:
 
 ```bash
 dfx canister --network ic info velsb-oiaaa-aaaae-ahdwa-cai   # Indexer

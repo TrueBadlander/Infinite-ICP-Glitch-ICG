@@ -17,11 +17,22 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Build and Cache Docker Verification Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.reproducible
+          platforms: linux/amd64
+          load: true
+          tags: icg-build-compare:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       - name: Run Canister Build Verification
         run: |
           chmod +x ./scripts/verify-build.sh
           exit_code=0
-          ./scripts/verify-build.sh || exit_code=$?
+          ./scripts/verify-build.sh --skip-build || exit_code=$?
 
           # exit 0 = all hashes match   → pass clean
           # exit 1 = hash mismatch     → warn but pass (green + annotation)
