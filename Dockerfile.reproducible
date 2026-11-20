@@ -6,7 +6,7 @@ ENV DFX_VERSION=0.32.0
 ENV DFX_MOC_PATH=moc-wrapper
 ENV PATH="/usr/local/bin:${PATH}"
 
-# Install minimal system dependencies
+# 1. Install minimal system dependencies and clean apt cache in single layer
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -16,18 +16,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     npm \
     && rm -rf /var/lib/apt/lists/*
 
-# 1. Install DFX 0.32.0 binary directly (fast & deterministic)
+# 2. Install DFX 0.32.0 binary directly
 RUN curl -fsSL "https://github.com/dfinity/sdk/releases/download/${DFX_VERSION}/dfx-${DFX_VERSION}-x86_64-linux.tar.gz" | \
     tar -xz -C /usr/local/bin && \
     chmod +x /usr/local/bin/dfx
 
-# 2. Install Mops via official npm package (globally accessible)
-RUN npm install -g ic-mops@0.45.3 --omit=dev
+# 3. Install Mops via official npm package and clean npm cache
+RUN npm install -g ic-mops@0.45.3 --omit=dev && \
+    npm cache clean --force
 
 RUN dfx --version && mops --version
 
 WORKDIR /build
 
+# 4. Dependency Layer (Cacheable): Copy only dependency definitions & setup dfx config
 COPY mops.toml mops.lock ./
 COPY scripts/setup_dfx.sh ./scripts/setup_dfx.sh
 RUN bash scripts/setup_dfx.sh && \
@@ -37,10 +39,15 @@ RUN bash scripts/setup_dfx.sh && \
       '  "indexer": { "ic": "velsb-oiaaa-aaaae-ahdwa-cai" }' \
       '}' > canister_ids.json
 
+# 5. Initialize toolchain and pre-install dependencies BEFORE copying source code
+# This ensures that modifying code in src/ or canisters/ will NOT re-download dependencies!
+RUN mops toolchain init && \
+    mops install --lock ignore
+
+# 6. Source Layer: Copy source code and build canisters (fast invalidation only on code changes)
 COPY src/ ./src/
 COPY canisters/ ./canisters/
 
-RUN mops toolchain init
-RUN mops install --lock ignore && dfx build --network ic
+RUN dfx build --network ic
 
 CMD ["/bin/bash", "-lc", "sha256sum .dfx/ic/canisters/indexer/indexer.wasm .dfx/ic/canisters/indexer/indexer.wasm.gz .dfx/ic/canisters/icg_ledger/icg_ledger.wasm"]
