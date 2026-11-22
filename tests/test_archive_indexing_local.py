@@ -154,7 +154,8 @@ def main():
             ledger = run(work, "canister", "--network", "local", "id", "ledger")
             call(work, "indexer", "admin_set_token_canister", f'(principal "{ledger}")')
             users = [principal(i) for i in range(8)]
-            amounts = {user: 100 + i for i, user in enumerate(users)}
+            # Keep archive holders above the ICG dust cutoff.
+            amounts = {user: 10_000 + i for i, user in enumerate(users)}
             txs = [transaction("mint", users[0]), transaction("transfer", users[1], users[2]),
                    transaction("burn", users[3]), transaction("mint", users[4]),
                    transaction("transfer", users[5], users[6]), transaction("mint", users[7])]

@@ -45,6 +45,16 @@ compiler pinned by `mops.toml` already cached locally. They use disposable,
 project-local replicas, never target mainnet, and stop the replicas afterward.
 Each script can be run independently from the repository root.
 
+### Dust balances
+
+Run `python3 tests/test_dust_balances_local.py`.
+
+Checks balances below, at and above the ICG cutoff, pending payouts after dust
+or zero-balance eviction, subsequent rounds without stale holdings, eligibility
+restored by an incoming transaction, and cache/debt persistence across upgrades.
+The production Token and Indexer run unchanged. Assertions compare actual local
+ICP balance changes with expected net payments and wallet reward totals.
+
 ### Distribution progress
 
 Run `python3 tests/test_distribution_progress_local.py`.

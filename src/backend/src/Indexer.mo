@@ -157,7 +157,8 @@ shared persistent actor class Indexer () = this {
   // Parallel Distribution System:
   // - parallel_transfer_limit: How many ICP transfers to execute concurrently
   stable var parallel_transfer_limit : Nat = 50; // Production-safe: matches NNS/SNS standard (protocol limit is 500)
-  stable var min_reward_threshold : Nat = 10_000; // Minimum reward amount (dust threshold)
+  stable var min_reward_threshold : Nat = 10_000; // Minimum ICP reward amount to send (dust threshold)
+  stable var min_holder_balance : Nat = 10_000; // Minimum ICG e8s balance to track (dust filter — independent of reward threshold)
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_timer_started_timestamp : Int = 0; // Track when the timer was started
   stable var distribution_round : Nat = 0; // Track distribution rounds
@@ -3608,9 +3609,12 @@ shared persistent actor class Indexer () = this {
           };
           var i : Nat = 0;
           while (i < chunk.size()) {
-            if (should_cache_account(chunk[i])) {
-              balances.put(chunk[i], balancesArr[i]);
+            let bal = balancesArr[i];
+            if (should_cache_account(chunk[i]) and bal >= min_holder_balance) {
+              balances.put(chunk[i], bal);
             } else {
+              // Always evict: pending_rewards are stored separately and paid
+              // regardless of whether the account appears in the balance cache.
               ignore balances.remove(chunk[i]);
             };
             i += 1;
@@ -4001,21 +4005,11 @@ shared persistent actor class Indexer () = this {
       if (not should_cache_account(account)) {
         // Always remove untracked accounts (canisters, self)
         toRemove.add(account);
-      } else if (balance == 0) {
-        // [FIX]: Only purge zero-balance user accounts if they have NO pending rewards.
-        // A zero-balance account with pending rewards is a "ghost user" (sold their tokens
-        // but still owed a reward from a previous round). Removing it from balances is safe
-        // because distribute_rewards_impl handles pending_rewards separately, but keeping
-        // the explicit check here prevents misleading design and avoids removing accounts
-        // that a concurrent balance_sync may be about to update.
-        let hasPending = switch (pending_rewards.get(account)) {
-          case (?amount) amount > 0;
-          case (null) false;
-        };
-        if (not hasPending) {
-          toRemove.add(account);
-          if (eligible) { eligibleCount -= 1 };
-        };
+      } else if (balance == 0 or balance < min_holder_balance) {
+        // Evict dust/zero balances unconditionally. pending_rewards are stored
+        // in a separate map and paid out regardless of balance cache membership.
+        toRemove.add(account);
+        if (eligible) { eligibleCount -= 1 };
       };
     };
     for (account in toRemove.vals()) {
