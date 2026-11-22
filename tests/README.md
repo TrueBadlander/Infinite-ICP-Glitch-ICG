@@ -72,6 +72,15 @@ team fees, including equal/insufficient balances, pending holder debts and
 upgrade persistence. A temporary setup hook creates the team liability;
 production preview and distribution logic run unchanged.
 
+### Team-fee recovery
+
+Run `python3 tests/test_team_fee_recovery_local.py`.
+
+Checks lost replies, identical retries after upgrades/config changes, duplicate
+confirmations, shared automatic/manual locking, fees accrued during an
+outstanding payment, and expired attempts requiring manual review. Temporary
+hooks exercise the production transfer helper; this does not simulate ICPSwap.
+
 ## Notes
 
 - Ensure the user identity is not the minting account (use `alice` as configured).
