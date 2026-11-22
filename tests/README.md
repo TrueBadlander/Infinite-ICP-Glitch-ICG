@@ -63,6 +63,15 @@ manual ICP buys retain the full input for `depositFromAndSwap`. The pool and
 ledgers are explicit mocks; this verifies request accounting, not the live AMM
 or token tax. A temporary timer-entry hook invokes the real automatic swap.
 
+### Pending team-fee reservations
+
+Run `python3 tests/test_team_fee_reservation_local.py`.
+
+Checks reward previews and actual holder payments without spending reserved
+team fees, including equal/insufficient balances, pending holder debts and
+upgrade persistence. A temporary setup hook creates the team liability;
+production preview and distribution logic run unchanged.
+
 ## Notes
 
 - Ensure the user identity is not the minting account (use `alice` as configured).

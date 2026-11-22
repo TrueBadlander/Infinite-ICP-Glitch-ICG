@@ -3642,7 +3642,7 @@ shared persistent actor class Indexer () = this {
     let ledgerBalance = await icpLedger.icrc1_balance_of(indexerAccount);
     // An uncertain transfer may already have spent these funds, or may still
     // need them. Do not allocate that liability to another holder.
-    let reservedICP = reserved_unknown_icp();
+    let reservedICP = reserved_unknown_icp() + pending_team_fee_balance;
     let availableICP = if (ledgerBalance > reservedICP) { ledgerBalance - reservedICP } else { 0 };
     // Pending rewards are claims on funds already held by the Indexer.
     // Only the remainder can create new proportional rewards this round.
@@ -4118,8 +4118,8 @@ shared persistent actor class Indexer () = this {
       subaccount = null;
     };
     let ledgerBalance = await icpLedger.icrc1_balance_of(indexerAccount);
-    // Unknown ledger outcomes remain a liability until they are resolved.
-    let reservedICP = reserved_unknown_icp();
+    // Unknown ledger outcomes and team fee pending balance remain liabilities until resolved.
+    let reservedICP = reserved_unknown_icp() + pending_team_fee_balance;
     let availableICP = if (ledgerBalance > reservedICP) { ledgerBalance - reservedICP } else { 0 };
     // Prior pending debts use this balance before any new proportional award.
     let pendingICP = reserved_pending_icp();
