@@ -2377,7 +2377,8 @@ shared persistent actor class Indexer () = this {
     );
 
     // Get quote (optional, for logging and slippage calculation)
-    let quoteAmount = await get_swap_quote(pool, swapNetAmount, swap_zero_for_one);
+    let actualSwapAmount = if (swapNetAmount > icg_token_fee) { swapNetAmount - icg_token_fee } else { 0 };
+    let quoteAmount = await get_swap_quote(pool, actualSwapAmount, swap_zero_for_one);
     let minAmountOut = switch (quoteAmount) {
       case (?quote) {
         // Calculate 10% slippage tolerance (90% of quote)
@@ -2432,8 +2433,9 @@ shared persistent actor class Indexer () = this {
           case (#ok(_)) {
             log_debug("Step 2: Deposit credited to pool balance");
 
-            // Step 3: Execute swap
-            let amountInText = Nat.toText(swapNetAmount);
+            // Step 3: Execute swap (deduct deposit fee because pool credits amount - fee)
+            let actualSwapAmount = if (swapNetAmount > icg_token_fee) { swapNetAmount - icg_token_fee } else { 0 };
+            let amountInText = Nat.toText(actualSwapAmount);
             let amountOutMinText = Nat.toText(minAmountOut);
 
             let swapResult = await poolSvc.swap(
@@ -2826,7 +2828,7 @@ shared persistent actor class Indexer () = this {
                   null
                 );
                 // [FIX]: Rollback stranded funds
-                await execute_swap_rollback(pool, token, swapNetAmount, icg_token_fee);
+                await execute_swap_rollback(pool, token, actualSwapAmount, icg_token_fee);
               };
             };
           };
@@ -3109,7 +3111,8 @@ shared persistent actor class Indexer () = this {
     //let minAmountOut = 0; // No slippage protection for testing
     //let quoteAmount : ?Nat = null;
     // [FIX]: Get real quote and enforce slippage protection
-    let quoteAmount = await get_swap_quote(canisterIds.pool, swapNetAmount, zeroForOne);
+    let actualSwapAmount = if (direction == #ICGToICP and swapNetAmount > tokenInFee) { swapNetAmount - tokenInFee } else { swapNetAmount };
+    let quoteAmount = await get_swap_quote(canisterIds.pool, actualSwapAmount, zeroForOne);
     let minAmountOut = switch (quoteAmount) {
       case (?quote) quote * 90 / 100; // 10% Slippage tolerance
       case (null) {
@@ -3174,7 +3177,8 @@ shared persistent actor class Indexer () = this {
 
               // Step 3: Execute swap
               log_debug("Step 4f: Executing swap...");
-              let amountInText = Nat.toText(swapNetAmount);
+              let actualSwapAmount = if (swapNetAmount > tokenInFee) { swapNetAmount - tokenInFee } else { 0 };
+              let amountInText = Nat.toText(actualSwapAmount);
               let amountOutMinText = Nat.toText(minAmountOut);
 
               let swapResult = await poolSvc.swap({
@@ -3284,7 +3288,7 @@ shared persistent actor class Indexer () = this {
                     ?caller
                   );
                   // [FIX]: Rollback stranded funds
-                  await execute_swap_rollback(canisterIds.pool, tokenInCanister, swapNetAmount, tokenInFee);
+                  await execute_swap_rollback(canisterIds.pool, tokenInCanister, actualSwapAmount, tokenInFee);
                   log_debug("=== swap [" # directionName # "] FAILED (Swap) ===");
                   #err(errorText);
                 };
