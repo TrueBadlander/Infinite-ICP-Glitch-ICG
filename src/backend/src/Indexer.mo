@@ -383,6 +383,7 @@ shared persistent actor class Indexer () = this {
     #get_unknown_transfers : () -> ();
     #get_wallet_rewards : () -> Principal;
     #get_distribution_timer_info : () -> ();
+    #is_distribution_in_progress : () -> ();
     #get_team_fee_config : () -> ();
     #get_team_fee_records : () -> (?Nat, ?Nat);
     #get_team_fee_record : () -> Nat;
@@ -459,6 +460,7 @@ shared persistent actor class Indexer () = this {
       case (#get_unknown_transfers _) true;
       case (#get_wallet_rewards _) true;
       case (#get_distribution_timer_info _) true;
+      case (#is_distribution_in_progress _) true;
       case (#get_team_fee_config _) true;
       case (#get_team_fee_records _) true;
       case (#get_team_fee_record _) true;
@@ -493,6 +495,7 @@ shared persistent actor class Indexer () = this {
       #get_unknown_transfers : () -> ();
       #get_wallet_rewards : () -> Principal;
       #get_distribution_timer_info : () -> ();
+    #is_distribution_in_progress : () -> ();
       #get_team_fee_config : () -> ();
       #get_team_fee_records : () -> (?Nat, ?Nat);
       #get_team_fee_record : () -> Nat;
@@ -4805,6 +4808,12 @@ shared persistent actor class Indexer () = this {
     };
   };
   
+  /// Check whether a reward distribution round is actively in progress
+  public query ({ caller }) func is_distribution_in_progress() : async Bool {
+    guard_query(caller);
+    distribution_in_progress;
+  };
+
   // Get team fee configuration.
   // Note: teamFeeAccountPrincipal duplicates the owner field of teamFeeAccount as Text so
   // the Candid UI JSON tab can render the response (Principal is not JSON-serialisable).

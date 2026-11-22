@@ -13,7 +13,7 @@ tests/
 
 ## Safety
 
-All scripts default to the `ic` network and **require** `CONFIRM_MAINNET=1` to mutate state. Set `NETWORK=local` to exercise the same flow against a replica.
+The swap-tax shell scripts default to the `ic` network and **require** `CONFIRM_MAINNET=1` to mutate state. Set `NETWORK=local` to exercise the same flow against a replica.
 
 Example mainnet run:
 
@@ -37,6 +37,21 @@ export CONFIRM_MAINNET=1
 - `integration/test_tax_configuration.sh` – validates treasury/DEX setup
 - `integration/test_edge_cases.sh` – basic failure-mode scenario
 - `unit/*.sh` – placeholders for narrower tests (extend as needed)
+
+## Local Indexer regression tests
+
+These Python scripts require Python 3.11+, `dfx`, and the Mops dependencies and
+compiler pinned by `mops.toml` already cached locally. They use disposable,
+project-local replicas, never target mainnet, and stop the replicas afterward.
+Each script can be run independently from the repository root.
+
+### Distribution progress
+
+Run `python3 tests/test_distribution_progress_local.py`.
+
+Checks owner and anonymous progress queries before, during and after a held
+payout, overlapping rounds, rejected transfers and the next successful retry.
+The production Token and Indexer run unchanged against a controlled ICP ledger.
 
 ## Notes
 
