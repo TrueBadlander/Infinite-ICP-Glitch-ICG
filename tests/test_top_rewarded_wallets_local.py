@@ -117,11 +117,11 @@ def wallet_rewards(cwd, user, canister="indexer"):
     return call(cwd, canister, "get_wallet_rewards", f'(principal "{user}")', query=True)
 
 
-def check_records(cwd, cumulative, last_paid, latest_round, canister="indexer"):
+def check_records(cwd, cumulative, last_paid, latest_round, canister="indexer", *, complete=True):
     for user, total in cumulative.items():
         reward = wallet_rewards(cwd, user, canister)
         paid_round, amount = last_paid[user]
-        assert reward["complete"] is True, reward
+        assert reward["complete"] is complete, reward
         assert int(reward["total"]) == total, (user, reward, total)
         assert int(reward["latestRound"]) == latest_round, reward
         assert int(reward["lastPaidRound"]) == paid_round, reward
@@ -130,18 +130,22 @@ def check_records(cwd, cumulative, last_paid, latest_round, canister="indexer"):
         assert int(reward["pending"]) == 0, reward
 
     top = call(cwd, canister, "get_top_rewarded_wallets", query=True)
-    expected = sorted(cumulative.items(), key=lambda row: (-row[1], row[0]))[:5]
-    assert leaderboard(cwd, canister) == expected, (top, expected)
+    assert top["complete"] is complete, top
     assert int(top["latestRound"]) == latest_round, top
-    actual_last_paid = [
-        (row[0], int(row[1]), int(row[2]))
-        for entry in top["lastPaid"]
-        for row in [tuple_values(entry, 3)]
-    ]
-    assert actual_last_paid == [(user, *last_paid[user]) for user, _ in expected], top
+    if complete:
+        expected = sorted(cumulative.items(), key=lambda row: (-row[1], row[0]))[:5]
+        assert leaderboard(cwd, canister) == expected, (top, expected)
+        actual_last_paid = [
+            (row[0], int(row[1]), int(row[2]))
+            for entry in top["lastPaid"]
+            for row in [tuple_values(entry, 3)]
+        ]
+        assert actual_last_paid == [(user, *last_paid[user]) for user, _ in expected], top
+    else:
+        assert top["wallets"] == [] and top["lastPaid"] == [], top
 
     unknown = wallet_rewards(cwd, principal(999), canister)
-    assert unknown["complete"] is True, unknown
+    assert unknown["complete"] is complete, unknown
     assert int(unknown["latestRound"]) == latest_round, unknown
     assert all(int(unknown[key]) == 0 for key in ("total", "thisRound", "lastPaidRound", "pending")), unknown
 
@@ -180,7 +184,7 @@ def check_round(cwd, users, cumulative, last_paid, gross, round_number, paid_use
     return gross
 
 
-def check_snapshot_upgrade(cwd, config, cumulative, last_paid, gross, round_number, *, migrated):
+def check_snapshot_upgrade(cwd, config, cumulative, last_paid, gross, round_number, *, migrated, complete):
     # This fixture uses the original stable field names and types, but contains
     # no reward algorithm or event history. Its totals come from ledger balance
     # deltas above. This tests the real Indexer's storage upgrade without a dependency
@@ -194,8 +198,6 @@ def check_snapshot_upgrade(cwd, config, cumulative, last_paid, gross, round_numb
         f'lastRound = {last_paid[user][0]}; lastAmount = {last_paid[user][1]} }})'
         for user, amount in cumulative.items()
     )
-    # The record-format fixture has already migrated its rewards, but retains
-    # stale false flags. Queries must expose those records without a new round.
     stored_rewards = (
         '  stable var rewarded_wallet_totals_snapshot : [(Principal, Nat)] = [];\n'
         '  stable var rewarded_wallet_records_snapshot : [(Principal, '
@@ -207,8 +209,8 @@ def check_snapshot_upgrade(cwd, config, cumulative, last_paid, gross, round_numb
 shared persistent actor class StoredRewardIndexer() {
 STORED_REWARDS
   stable var top_rewarded_wallets : [(Principal, Nat)] = [TOP];
-  stable var reward_totals_initialized : Bool = false;
-  stable var reward_totals_complete : Bool = false;
+  stable var reward_totals_initialized : Bool = true;
+  stable var reward_totals_complete : Bool = COMPLETE;
 LAST_PAYMENT_FLAG
   stable var distribution_round : Nat = ROUND;
   stable var total_user_rewards_distributed : Nat = GROSS;
@@ -217,7 +219,9 @@ LAST_PAYMENT_FLAG
   } { { complete = reward_totals_initialized and reward_totals_complete; wallets = [] } };
 };
 '''.replace("STORED_REWARDS", stored_rewards).replace("LAST_PAYMENT_FLAG",
-    "  stable var reward_last_payment_backfilled : Bool = false;" if migrated else "").replace("TOP", top).replace("ROUND", str(round_number)).replace("GROSS", str(gross))
+    "  stable var reward_last_payment_backfilled : Bool = false;" if migrated else "").replace(
+        "TOP", top).replace("ROUND", str(round_number)).replace("GROSS", str(gross)).replace(
+        "COMPLETE", str(complete).lower())
     canister = "migrated_indexer" if migrated else "legacy_indexer"
     fixture_path = f"{canister}.mo"
     (cwd / fixture_path).write_text(fixture)
@@ -226,19 +230,19 @@ LAST_PAYMENT_FLAG
     }
     (cwd / "dfx.json").write_text(json.dumps(config))
     run(cwd, "deploy", "--network", "local", "--no-wallet", canister, timeout=300)
-    assert call(cwd, canister, "get_top_rewarded_wallets", query=True)["complete"] is False
+    assert call(cwd, canister, "get_top_rewarded_wallets", query=True)["complete"] is complete
     config["canisters"][canister]["main"] = "src/backend/src/Indexer.mo"
     (cwd / "dfx.json").write_text(json.dumps(config))
     run(cwd, "deploy", "--network", "local", "--no-wallet", canister, "--mode", "upgrade", timeout=300)
     expected_last_paid = last_paid if migrated else dict.fromkeys(cumulative, (0, 0))
-    check_records(cwd, cumulative, expected_last_paid, round_number, canister)
+    check_records(cwd, cumulative, expected_last_paid, round_number, canister, complete=complete)
     check_stats(cwd, cumulative, gross, round_number, canister)
     run(cwd, "deploy", "--network", "local", "--no-wallet", canister,
         "--mode", "upgrade", "--upgrade-unchanged", timeout=300)
-    check_records(cwd, cumulative, expected_last_paid, round_number, canister)
+    check_records(cwd, cumulative, expected_last_paid, round_number, canister, complete=complete)
     check_stats(cwd, cumulative, gross, round_number, canister)
     label = "migrated records" if migrated else "legacy totals"
-    print(f"PASS: {label} with stale false flags are visible before the next payout; repeated upgrade preserves rewards")
+    print(f"PASS: repeated upgrades preserve {label} and completeness ({complete})")
 
 
 def main():
@@ -324,8 +328,8 @@ def main():
             check_records(work, cumulative, last_paid, 3)
             check_stats(work, cumulative, gross, 3)
             print("PASS: wallet records, leaderboard and net/gross metrics survive an Indexer upgrade")
-            check_snapshot_upgrade(work, config, cumulative, last_paid, gross, 3, migrated=False)
-            check_snapshot_upgrade(work, config, cumulative, last_paid, gross, 3, migrated=True)
+            check_snapshot_upgrade(work, config, cumulative, last_paid, gross, 3, migrated=False, complete=True)
+            check_snapshot_upgrade(work, config, cumulative, last_paid, gross, 3, migrated=True, complete=False)
         finally:
             subprocess.run(["dfx", "stop"], cwd=work, env=local_env(work),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)

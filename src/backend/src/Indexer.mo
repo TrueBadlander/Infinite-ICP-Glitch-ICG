@@ -169,8 +169,27 @@ shared persistent actor class Indexer () = this {
   stable var total_team_fees_collected : Nat = 0; // Track total fees collected for team (gross including fee)
   stable var total_team_fees_distributed : Nat = 0; // [NEW] Net ICP actually received by team wallet (gross - transfer_fee)
   stable var pending_team_fee_balance : Nat = 0; // [NEW] Accumulates skipped rounds (below threshold) — auto-sent next round
+
+  // The pending balance includes this attempt until its payment is confirmed.
+  // Capture the ledger and all arguments so config changes and upgrades cannot
+  // turn an uncertain transfer into a new payment.
+  type TeamFeeTransfer = {
+    ledger : Principal;
+    account : Account;
+    amount : Nat;
+    fee : Nat;
+    memo : ?Blob;
+    created_at_time : Nat64;
+    round : Nat;
+    feePercentage : Nat;
+    availableICPBeforeFee : Nat;
+    needs_manual_check : Bool;
+  };
+  stable var pending_team_transfer : ?TeamFeeTransfer = null;
+  stable var last_team_transfer_timestamp : Nat64 = 0;
   
   // === Cycle Management Configuration ===
+  transient var team_transfer_in_progress : Bool = false;
   stable var auto_topup_enabled : Bool = false; // Enable automatic cycle topping
   stable var min_cycles_threshold : Nat = 500_000_000_000; // 500B cycles (minimum before top-up)
   stable var topup_amount_cycles : Nat = 1_000_000_000_000; // 1T cycles (target top-up amount)
@@ -400,6 +419,7 @@ shared persistent actor class Indexer () = this {
     #get_recent_snapshots : () -> (Nat, ?Nat);
     #get_top_rewarded_wallets : () -> ();
     #get_unknown_transfers : () -> ();
+    #get_pending_team_transfer : () -> ();
     #get_wallet_rewards : () -> Principal;
     #get_distribution_timer_info : () -> ();
     #is_distribution_in_progress : () -> ();
@@ -459,6 +479,8 @@ shared persistent actor class Indexer () = this {
     #get_rewards_preview : () -> (Nat, Nat);
     #distribute_rewards : () -> ();
     #admin_flush_pending_team_fee : () -> ();
+    #admin_resolve_unresolved_transfer : () -> (Account, Nat, Nat64, Bool);
+    #admin_resolve_team_transfer : () -> Bool;
     #admin_set_debug_mode : () -> Bool;
     #admin_set_max_events : () -> Nat;
     #admin_clear_events : () -> ();
@@ -480,6 +502,7 @@ shared persistent actor class Indexer () = this {
       case (#get_recent_snapshots _) true;
       case (#get_top_rewarded_wallets _) true;
       case (#get_unknown_transfers _) true;
+      case (#get_pending_team_transfer _) true;
       case (#get_wallet_rewards _) true;
       case (#get_distribution_timer_info _) true;
       case (#is_distribution_in_progress _) true;
@@ -516,6 +539,7 @@ shared persistent actor class Indexer () = this {
       #get_recent_snapshots : () -> (Nat, ?Nat);
       #get_top_rewarded_wallets : () -> ();
       #get_unknown_transfers : () -> ();
+      #get_pending_team_transfer : () -> ();
       #get_wallet_rewards : () -> Principal;
       #get_distribution_timer_info : () -> ();
     #is_distribution_in_progress : () -> ();
@@ -579,6 +603,8 @@ shared persistent actor class Indexer () = this {
       #get_rewards_preview : () -> (Nat, Nat);
       #distribute_rewards : () -> ();
       #admin_flush_pending_team_fee : () -> ();
+      #admin_resolve_unresolved_transfer : () -> (Account, Nat, Nat64, Bool);
+      #admin_resolve_team_transfer : () -> Bool;
       #admin_set_debug_mode : () -> Bool;
       #admin_set_reward_excluded_accounts : () -> [Principal];
       #admin_add_reward_excluded_account : () -> Principal;
@@ -2437,7 +2463,8 @@ shared persistent actor class Indexer () = this {
     );
 
     // Get quote (optional, for logging and slippage calculation)
-    let quoteAmount = await get_swap_quote(pool, swapNetAmount, swap_zero_for_one);
+    let actualSwapAmount = if (swapNetAmount > icg_token_fee) { swapNetAmount - icg_token_fee } else { 0 };
+    let quoteAmount = await get_swap_quote(pool, actualSwapAmount, swap_zero_for_one);
     let minAmountOut = switch (quoteAmount) {
       case (?quote) {
         // Calculate 10% slippage tolerance (90% of quote)
@@ -2492,8 +2519,9 @@ shared persistent actor class Indexer () = this {
           case (#ok(_)) {
             log_debug("Step 2: Deposit credited to pool balance");
 
-            // Step 3: Execute swap
-            let amountInText = Nat.toText(swapNetAmount);
+            // Step 3: Execute swap (deduct deposit fee because pool credits amount - fee)
+            let actualSwapAmount = if (swapNetAmount > icg_token_fee) { swapNetAmount - icg_token_fee } else { 0 };
+            let amountInText = Nat.toText(actualSwapAmount);
             let amountOutMinText = Nat.toText(minAmountOut);
 
             let swapResult = await poolSvc.swap(
@@ -2565,78 +2593,24 @@ shared persistent actor class Indexer () = this {
                     var actualTeamFee : Nat = 0;
                     switch (team_fee_account) {
                       case (?teamAccount) {
-                        let totalTeamShareToSend = teamICPShare + pending_team_fee_balance;
-                        if (totalTeamShareToSend > icp_token_fee + min_reward_threshold) {
-                          let teamNetAmount = totalTeamShareToSend - icp_token_fee;
-
-                          // Get ICP ledger actor for transfer
-                          let icpLedgerActor : ICPLedger = actor (Principal.toText(icpCanisterId));
-                          let teamTransferResult = await icpLedgerActor.icrc1_transfer({
-                            from_subaccount = null;
-                            to = teamAccount;
-                            amount = teamNetAmount;
-                            fee = ?icp_token_fee;
-                            memo = Memos.teamFee(distribution_round + 1);
-                            created_at_time = null;
-                          });
-
-                          switch (teamTransferResult) {
-                            case (#Ok(_)) {
-                              actualTeamFee := totalTeamShareToSend;
-                              total_team_fees_collected += totalTeamShareToSend;
-                              total_team_fees_distributed += teamNetAmount;
-                              pending_team_fee_balance := 0;
-                              log_debug("Team fee transferred: " # Nat.toText(teamNetAmount) # " e8s (+ " # Nat.toText(icp_token_fee) # " fee)");
-
-                              // Create team fee record
-                              let teamFeeRecord : TeamFeeRecord = {
-                                round = distribution_round + 1;
-                                timestamp = Time.now();
-                                teamFeeAmount = totalTeamShareToSend;
-                                teamFeeRecipient = ?teamAccount;
-                                teamFeePercentage = team_fee_percentage;
-                                availableICPBeforeFee = icpReceived;
-                                success = true;
-                                skipped = 0;
-                                pendingTotal = 0;
-                              };
-
-                              // Append to team fee records
-                              let newTeamFeeRecords = Buffer.Buffer<TeamFeeRecord>(max_team_fee_records);
-                              for (tfr in team_fee_records.vals()) {
-                                newTeamFeeRecords.add(tfr);
-                              };
-                              newTeamFeeRecords.add(teamFeeRecord);
-
-                              if (newTeamFeeRecords.size() > max_team_fee_records) {
-                                let arr = Buffer.toArray(newTeamFeeRecords);
-                                let startIdx = arr.size() - max_team_fee_records;
-                                team_fee_records := Array.tabulate<TeamFeeRecord>(
-                                  max_team_fee_records,
-                                  func(i) { arr[startIdx + i] },
-                                );
-                              } else {
-                                team_fee_records := Buffer.toArray(newTeamFeeRecords);
-                              };
+                        pending_team_fee_balance += teamICPShare;
+                        let totalTeamShareToSend = pending_team_fee_balance;
+                        if (pending_team_transfer != null or totalTeamShareToSend > icp_token_fee + min_reward_threshold) {
+                          switch (await* send_pending_team_fee(Memos.teamFee(distribution_round + 1), distribution_round + 1, icpReceived)) {
+                            case (#ok(gross)) {
+                              actualTeamFee := gross;
                             };
-                            case (#Err(err)) {
-                              let errText = transfer_error_to_text(err);
-                              pending_team_fee_balance := totalTeamShareToSend;
+                            case (#err(errText)) {
                               log_event(
                                 #Error({
                                   message = "Team fee transfer from swap failed: " # errText;
                                 }),
-                                ?(
-                                  "Attempted: " # Nat.toText(teamNetAmount)
-                                  # " e8s to team. Pending gross: "
-                                  # Nat.toText(pending_team_fee_balance) # " e8s"
-                                ),
+                                ?("Pending gross: " # Nat.toText(pending_team_fee_balance) # " e8s"),
                                 null,
                               );
                             };
                           };
                         } else {
-                          pending_team_fee_balance += teamICPShare;
                           log_event(
                             #TeamFeeSkipped({
                               skipped = teamICPShare;
@@ -2674,7 +2648,18 @@ shared persistent actor class Indexer () = this {
                           };
                         };
                       };
-                      case (null) {};
+                      case (null) {
+                        // Disabling future team fees must not abandon a
+                        // previously dispatched transfer to the old account.
+                        if (pending_team_transfer != null) {
+                          switch (await* send_pending_team_fee(Memos.teamFee(distribution_round + 1), distribution_round + 1, icpReceived)) {
+                            case (#ok(gross)) { actualTeamFee := gross };
+                            case (#err(message)) {
+                              log_event(#Error({ message = message }), null, null);
+                            };
+                          };
+                        };
+                      };
                     };
 
                     // Fix: Avoid checking the live balance to prevent a race condition.
@@ -2886,7 +2871,7 @@ shared persistent actor class Indexer () = this {
                   null
                 );
                 // [FIX]: Rollback stranded funds
-                await execute_swap_rollback(pool, token, swapNetAmount, icg_token_fee);
+                await execute_swap_rollback(pool, token, actualSwapAmount, icg_token_fee);
               };
             };
           };
@@ -3169,7 +3154,8 @@ shared persistent actor class Indexer () = this {
     //let minAmountOut = 0; // No slippage protection for testing
     //let quoteAmount : ?Nat = null;
     // [FIX]: Get real quote and enforce slippage protection
-    let quoteAmount = await get_swap_quote(canisterIds.pool, swapNetAmount, zeroForOne);
+    let actualSwapAmount = if (direction == #ICGToICP and swapNetAmount > tokenInFee) { swapNetAmount - tokenInFee } else { swapNetAmount };
+    let quoteAmount = await get_swap_quote(canisterIds.pool, actualSwapAmount, zeroForOne);
     let minAmountOut = switch (quoteAmount) {
       case (?quote) quote * 90 / 100; // 10% Slippage tolerance
       case (null) {
@@ -3234,7 +3220,8 @@ shared persistent actor class Indexer () = this {
 
               // Step 3: Execute swap
               log_debug("Step 4f: Executing swap...");
-              let amountInText = Nat.toText(swapNetAmount);
+              let actualSwapAmount = if (swapNetAmount > tokenInFee) { swapNetAmount - tokenInFee } else { 0 };
+              let amountInText = Nat.toText(actualSwapAmount);
               let amountOutMinText = Nat.toText(minAmountOut);
 
               let swapResult = await poolSvc.swap({
@@ -3344,7 +3331,7 @@ shared persistent actor class Indexer () = this {
                     ?caller
                   );
                   // [FIX]: Rollback stranded funds
-                  await execute_swap_rollback(canisterIds.pool, tokenInCanister, swapNetAmount, tokenInFee);
+                  await execute_swap_rollback(canisterIds.pool, tokenInCanister, actualSwapAmount, tokenInFee);
                   log_debug("=== swap [" # directionName # "] FAILED (Swap) ===");
                   #err(errorText);
                 };
@@ -3755,7 +3742,7 @@ shared persistent actor class Indexer () = this {
     let ledgerBalance = await icpLedger.icrc1_balance_of(indexerAccount);
     // An uncertain transfer may already have spent these funds, or may still
     // need them. Do not allocate that liability to another holder.
-    let reservedICP = reserved_unknown_icp();
+    let reservedICP = reserved_unknown_icp() + pending_team_fee_balance;
     let availableICP = if (ledgerBalance > reservedICP) { ledgerBalance - reservedICP } else { 0 };
     // Pending rewards are claims on funds already held by the Indexer.
     // Only the remainder can create new proportional rewards this round.
@@ -4238,8 +4225,8 @@ shared persistent actor class Indexer () = this {
       subaccount = null;
     };
     let ledgerBalance = await icpLedger.icrc1_balance_of(indexerAccount);
-    // Unknown ledger outcomes remain a liability until they are resolved.
-    let reservedICP = reserved_unknown_icp();
+    // Unknown ledger outcomes and team fee pending balance remain liabilities until resolved.
+    let reservedICP = reserved_unknown_icp() + pending_team_fee_balance;
     let availableICP = if (ledgerBalance > reservedICP) { ledgerBalance - reservedICP } else { 0 };
     // Prior pending debts use this balance before any new proportional award.
     let pendingICP = reserved_pending_icp();
@@ -4346,6 +4333,13 @@ shared persistent actor class Indexer () = this {
     // - Parallel: fire all 9 → wait once → process results (0.49s total)
     // ============================================================================
     
+
+    // A fresh install has no historical rewards to migrate. Mark its first
+    // round complete without changing the status of upgraded installations.
+    if (distribution_round == 0 and not reward_totals_initialized) {
+      reward_totals_initialized := true;
+      reward_totals_complete := true;
+    };
 
     // Increment early(BEFORE the batch loop, NOT after) to ensure batch logs and snapshots share the exact same round number
     distribution_round += 1;
@@ -4742,7 +4736,7 @@ shared persistent actor class Indexer () = this {
     lastPaid : [(Text, Nat, Nat)]; // (wallet, round, amount) for each top wallet
   } {
     guard_query(caller);
-    let complete = true;
+    let complete = if (reward_totals_initialized) { reward_totals_complete } else { distribution_round == 0 };
     {
       complete = complete;
       wallets = if (complete) {
@@ -4771,10 +4765,43 @@ shared persistent actor class Indexer () = this {
     { pending = unknown_transfers; needs_manual_check = unresolved_transfers };
   };
 
+  /// Owner: record the verified ledger result of a payout past the ledger's
+  /// 24 h deduplication window. Each transfer is resolved at most once.
+  /// paid = true  → count the payment in wallet totals and net/gross metrics.
+  /// paid = false → return the gross amount to pending_rewards for the next round.
+  public shared ({ caller }) func admin_resolve_unresolved_transfer(
+    account : Account, round : Nat, created_at_time : Nat64, paid : Bool
+  ) : async Result.Result<Text, Text> {
+    assert_owner(caller);
+    if (distribution_in_progress) return #err("Distribution in progress");
+    let matches = func (x : UnknownTransfer) : Bool {
+      x.round == round and x.created_at_time == created_at_time and accountEq(x.account, account)
+    };
+    let t = switch (Array.find<UnknownTransfer>(unresolved_transfers, matches)) {
+      case (?t) t;
+      case (null) return #err("No matching unresolved transfer");
+    };
+    unresolved_transfers := Array.filter<UnknownTransfer>(unresolved_transfers, func (x) { not matches(x) });
+    if (paid) {
+      add_rewarded_wallet_total(t.account.owner, t.amount, t.round);
+      ignore Set.put(unique_rewarded_wallets, Set.phash, t.account.owner);
+      total_net_rewards_distributed += t.amount;
+      total_user_rewards_distributed += t.amount + t.fee;
+    } else {
+      set_pending_reward(t.account, get_pending_reward(t.account) + t.amount + t.fee);
+    };
+    log_event(
+      #Info({ message = "Unresolved transfer resolved manually: " # Principal.toText(t.account.owner) # " round " # Nat.toText(round) # " paid=" # debug_show(paid) }),
+      ?(Nat.toText(t.amount) # " e8s"),
+      ?caller
+    );
+    #ok(if (paid) "Recorded as paid" else "Returned to pending rewards");
+  };
+
   /// Public: a wallet's lifetime rewards and what it received in the latest round.
   /// Amounts are net ICP in e8s. Totals are per principal (all subaccounts).
   public query ({ caller }) func get_wallet_rewards(wallet : Principal) : async {
-    complete : Bool;     // always true; historical migration is a deployment prerequisite
+    complete : Bool;     // true once historical migration is verified
     total : Nat;         // net ICP received across all rounds
     latestRound : Nat;
     thisRound : Nat;     // net ICP received in latestRound (0 if not paid in it)
@@ -4782,7 +4809,7 @@ shared persistent actor class Indexer () = this {
     pending : Nat;       // owed and carried to the next round, default account
   } {
     guard_query(caller);
-    let complete = true;
+    let complete = if (reward_totals_initialized) { reward_totals_complete } else { distribution_round == 0 };
     let r : WalletRewardRecord = switch (rewarded_wallet_totals.get(wallet)) {
       case (?r) r;
       case (null) { { total = 0; lastRound = 0; lastAmount = 0 } };
@@ -4926,50 +4953,186 @@ shared persistent actor class Indexer () = this {
     };
   };
 
-  // Manually force-send any accumulated pending team fees
-  public shared ({ caller }) func admin_flush_pending_team_fee() : async Result.Result<Text, Text> {
+  /// Owner: inspect the original attempt, including expired transfers that
+  /// require checking the ledger before any new payment can be made.
+  public query ({ caller }) func get_pending_team_transfer() : async ?TeamFeeTransfer {
     assert_owner(caller);
+    pending_team_transfer;
+  };
 
-    if (pending_team_fee_balance <= icp_token_fee) {
-      return #err("Pending balance too small to cover transfer fee");
+  // Both automatic payments and manual flushes use this journal and lock.
+  // The journaled gross amount stays in pending_team_fee_balance while unknown.
+  private func send_pending_team_fee(memo : ?Blob, round : Nat, availableICPBeforeFee : Nat) : async* Result.Result<Nat, Text> {
+    if (team_transfer_in_progress) {
+      return #err("Team fee transfer already in progress");
     };
-
-    switch (team_fee_account) {
-      case (?teamAccount) {
-        let teamNetAmount = pending_team_fee_balance - icp_token_fee;
-        let icpLedgerActor : ICPLedger = actor (Principal.toText(switch (icp_canister_id) { case (?id) id; case (null) return #err("ICP canister not set") }));
-
-        let transferResult = await icpLedgerActor.icrc1_transfer({
-          from_subaccount = null;
-          to = teamAccount;
-          amount = teamNetAmount;
-          fee = ?icp_token_fee;
-          memo = Memos.teamFlush(distribution_round);
-          created_at_time = null;
-        });
-
-        switch (transferResult) {
-          case (#Ok(_)) {
-            let sentAmount = pending_team_fee_balance;
-            total_team_fees_distributed += teamNetAmount;
-            pending_team_fee_balance := 0;
-
-            log_event(
-              #Info({ message = "Admin flushed pending team fees" }),
-              ?("Sent gross: " # Nat.toText(sentAmount) # " e8s, net: " # Nat.toText(teamNetAmount) # " e8s"),
-              ?caller,
-            );
-            return #ok("Successfully flushed " # Nat.toText(teamNetAmount) # " e8s net to team wallet");
+    team_transfer_in_progress := true;
+    try {
+      let isRetry = pending_team_transfer != null;
+      let transfer = switch (pending_team_transfer) {
+        case (?saved) saved;
+        case (null) {
+          let account = switch (team_fee_account) {
+            case (?configured) configured;
+            case (null) return #err("Team fee account not configured");
           };
-          case (#Err(e)) {
-            return #err("Transfer failed: " # transfer_error_to_text(e));
+          let ledger = switch (icp_canister_id) {
+            case (?configured) configured;
+            case (null) return #err("ICP canister not set");
           };
+          if (pending_team_fee_balance <= icp_token_fee) {
+            return #err("Pending balance too small to cover transfer fee");
+          };
+          let now = Nat64.fromNat(Int.abs(Time.now()));
+          // Two new payments must not collide even when IC time is unchanged.
+          let created_at_time = if (now > last_team_transfer_timestamp) { now } else { last_team_transfer_timestamp + 1 };
+          last_team_transfer_timestamp := created_at_time;
+          let fresh : TeamFeeTransfer = {
+            ledger = ledger;
+            account = account;
+            amount = pending_team_fee_balance - icp_token_fee;
+            fee = icp_token_fee;
+            memo = memo;
+            created_at_time = created_at_time;
+            round = round;
+            feePercentage = team_fee_percentage;
+            availableICPBeforeFee = availableICPBeforeFee;
+            needs_manual_check = false;
+          };
+          pending_team_transfer := ?fresh;
+          fresh;
         };
       };
-      case (null) {
-        return #err("Team fee account not configured");
+      if (transfer.needs_manual_check) {
+        return #err("Team fee transfer requires manual ledger review; original payment remains reserved");
       };
+
+      let ledger : ICPLedger = actor (Principal.toText(transfer.ledger));
+      let result : ?TransferResult = try {
+        ?(await ledger.icrc1_transfer({
+          from_subaccount = null;
+          to = transfer.account;
+          amount = transfer.amount;
+          fee = ?transfer.fee;
+          memo = transfer.memo;
+          created_at_time = ?transfer.created_at_time;
+        }))
+      } catch (_) { null };
+
+      switch (result) {
+        case (null) {
+          #err("Team fee transfer outcome unknown; original arguments saved for retry");
+        };
+        case (?#Ok(_) or ?#Err(#Duplicate(_))) {
+          let gross = transfer.amount + transfer.fee;
+          // Other swaps can accrue fees during the await. Only remove this
+          // confirmed payment; never clear the whole pending balance.
+          pending_team_fee_balance -= gross;
+          total_team_fees_collected += gross;
+          total_team_fees_distributed += transfer.amount;
+          pending_team_transfer := null;
+
+          let record : TeamFeeRecord = {
+            round = transfer.round;
+            timestamp = Time.now();
+            teamFeeAmount = gross;
+            teamFeeRecipient = ?transfer.account;
+            teamFeePercentage = transfer.feePercentage;
+            availableICPBeforeFee = transfer.availableICPBeforeFee;
+            success = true;
+            skipped = 0;
+            pendingTotal = pending_team_fee_balance;
+          };
+          let records = Array.append<TeamFeeRecord>(team_fee_records, [record]);
+          let count = Nat.min(records.size(), max_team_fee_records);
+          team_fee_records := Array.tabulate<TeamFeeRecord>(count, func(i) {
+            records[records.size() - count + i];
+          });
+          log_event(
+            #Info({ message = "Team fee transfer confirmed" }),
+            ?("Round " # Nat.toText(transfer.round) # ": " # Nat.toText(transfer.amount)
+              # " e8s net to " # Principal.toText(transfer.account.owner)
+              # ", fee " # Nat.toText(transfer.fee)
+              # ", pending gross " # Nat.toText(pending_team_fee_balance)),
+            null,
+          );
+          #ok(gross);
+        };
+        case (?#Err(err)) {
+          if (not isRetry) {
+            // A definite rejection of the first send leaves unpaid debt, but
+            // there is no older unknown result to reconcile.
+            pending_team_transfer := null;
+          } else {
+            switch (err) {
+              case (#TooOld) {
+                pending_team_transfer := ?{ transfer with needs_manual_check = true };
+              };
+              case (_) {};
+            };
+          };
+          #err("Team fee transfer: " # transfer_error_to_text(err));
+        };
+      };
+    } finally {
+      team_transfer_in_progress := false;
     };
+  };
+
+  // Settle any existing attempt first; a later call can send newer accruals.
+  public shared ({ caller }) func admin_flush_pending_team_fee() : async Result.Result<Text, Text> {
+    assert_owner(caller);
+    switch (await* send_pending_team_fee(Memos.teamFlush(distribution_round), distribution_round, pending_team_fee_balance)) {
+      case (#ok(gross)) {
+        #ok("Confirmed team fee payment of " # Nat.toText(gross) # " e8s including transfer fee");
+      };
+      case (#err(message)) { #err(message) };
+    };
+  };
+
+  /// Owner: record the verified ledger result of a team fee payment that
+  /// needs a manual check (expired deduplication window). Each transfer is
+  /// resolved at most once.
+  /// paid = true  → debit the confirmed gross amount from pending_team_fee_balance.
+  /// paid = false → leave the balance pending so the next flush re-sends it.
+  public shared ({ caller }) func admin_resolve_team_transfer(paid : Bool) : async Result.Result<Text, Text> {
+    assert_owner(caller);
+    if (team_transfer_in_progress) return #err("Team fee transfer in progress");
+    let t = switch (pending_team_transfer) {
+      case (?t) { if (not t.needs_manual_check) return #err("Transfer does not need manual review"); t };
+      case (null) return #err("No pending team transfer");
+    };
+    if (paid) {
+      let gross = t.amount + t.fee;
+      pending_team_fee_balance -= gross;
+      total_team_fees_collected += gross;
+      total_team_fees_distributed += t.amount;
+      // Record the confirmed payment so it appears in get_recent_team_fee_records
+      let record : TeamFeeRecord = {
+        round = t.round;
+        timestamp = Time.now();
+        teamFeeAmount = gross;
+        teamFeeRecipient = ?t.account;
+        teamFeePercentage = t.feePercentage;
+        availableICPBeforeFee = t.availableICPBeforeFee;
+        success = true;
+        skipped = 0;
+        pendingTotal = pending_team_fee_balance;
+      };
+      let records = Array.append<TeamFeeRecord>(team_fee_records, [record]);
+      let count = Nat.min(records.size(), max_team_fee_records);
+      team_fee_records := Array.tabulate<TeamFeeRecord>(count, func(i) {
+        records[records.size() - count + i];
+      });
+    };
+    // If unpaid, the gross amount stays in pending_team_fee_balance and the next flush sends it.
+    pending_team_transfer := null;
+    log_event(
+      #Info({ message = "Team fee transfer resolved manually: round " # Nat.toText(t.round) # " paid=" # debug_show(paid) }),
+      ?(Nat.toText(t.amount + t.fee) # " e8s"),
+      ?caller
+    );
+    #ok(if (paid) "Recorded as paid" else "Released for re-send");
   };
 
   // === Token Cycle Auto Top-up Query Functions ===

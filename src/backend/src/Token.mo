@@ -377,8 +377,8 @@ shared ({ caller = _owner }) actor class Token(
   // Accounts exempt from transfer fees/tax (e.g., liquidity routers, arbitrage, protocol ops)
   stable var fee_exempt_accounts : [Principal] = [];
 
-  private func is_fee_exempt(p : Principal) : Bool {
-    if (is_registered_dex(p)) return true;
+  /// Binary search over the explicit fee_exempt_accounts list only.
+  private func is_in_fee_exempt_list(p : Principal) : Bool {
     var lo = 0;
     var hi = fee_exempt_accounts.size();
     while (lo < hi) {
@@ -390,6 +390,11 @@ shared ({ caller = _owner }) actor class Token(
       };
     };
     false;
+  };
+
+  private func is_fee_exempt(p : Principal) : Bool {
+    if (is_registered_dex(p)) return true;
+    is_in_fee_exempt_list(p);
   };
 
   let #v0_1_0(#data(icrc1_state_current)) = icrc1_migration_state;
@@ -1274,7 +1279,7 @@ shared ({ caller = _owner }) actor class Token(
   /// Admin: Add a single account to the fee-exempt list
   public shared ({ caller }) func admin_add_fee_exempt_account(account : Principal) : async Bool {
     if (caller != owner) { D.trap("Unauthorized") };
-    if (not is_fee_exempt(account)) {
+    if (not is_in_fee_exempt_list(account)) {
       fee_exempt_accounts := Array.sort<Principal>(
         Array.append<Principal>(fee_exempt_accounts, [account]),
         Principal.compare
