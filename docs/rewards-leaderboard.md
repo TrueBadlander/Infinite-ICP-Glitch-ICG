@@ -17,7 +17,9 @@ The Indexer updates each wallet's cumulative total when a distribution completes
 
 `lastPaid` contains `(principal, round, amount)` for each ranked wallet. A wallet's latest-round reward is its last-paid amount only if that round equals `latestRound`; otherwise it received zero in the latest round.
 
-Historical reward migration must already be completed before deploying this version. The query reads the persisted records directly and always returns `complete = true`; this compatibility field is not a check of historical completeness. Unused migration flags remain declared for upgrade compatibility, but no longer hide valid stored rewards. This version does not reconstruct wallet totals or last-payment metadata from events. A legacy total-only snapshot preserves the totals when converted to records, but its last-payment fields start at zero until a later confirmed payment updates them.
+Complete the historical reward migration before deployment. The query returns empty `wallets` and `lastPaid` arrays when `complete = false`. The wallet query still exposes stored values with the completeness flag.
+
+A legacy total-only snapshot preserves the totals when converted to records. Its last-payment fields start at zero and update after a confirmed payment.
 
 ## Local test
 
@@ -27,4 +29,4 @@ Run this test from the repository root after installing the pinned Mops dependen
 python3 tests/test_top_rewarded_wallets_local.py
 ```
 
-The test compares rewards against actual local ledger balance changes, then checks upgrades from both legacy totals and migrated wallet records with unused migration flags set to false. Stored rewards must be visible before another payout, and repeated upgrades must preserve totals and last-payment metadata.
+The test compares rewards against local ledger balance changes. It checks that upgrades preserve stored totals, last-payment metadata, and the completeness flag before the next payout.
