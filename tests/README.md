@@ -53,6 +53,34 @@ Checks owner and anonymous progress queries before, during and after a held
 payout, overlapping rounds, rejected transfers and the next successful retry.
 The production Token and Indexer run unchanged against a controlled ICP ledger.
 
+### ICPSwap deposit fees
+
+Run `python3 tests/test_swap_deposit_fees_local.py`.
+
+Checks automatic and manual ICG sells against the pool's credited deposit,
+including quote inputs, swap inputs and rollback withdrawals. Also checks that
+manual ICP buys retain the full input for `depositFromAndSwap`. The pool and
+ledgers are explicit mocks; this verifies request accounting, not the live AMM
+or token tax. A temporary timer-entry hook invokes the real automatic swap.
+
+### Pending team-fee reservations
+
+Run `python3 tests/test_team_fee_reservation_local.py`.
+
+Checks reward previews and actual holder payments without spending reserved
+team fees, including equal/insufficient balances, pending holder debts and
+upgrade persistence. A temporary setup hook creates the team liability;
+production preview and distribution logic run unchanged.
+
+### Team-fee recovery
+
+Run `python3 tests/test_team_fee_recovery_local.py`.
+
+Checks lost replies, identical retries after upgrades/config changes, duplicate
+confirmations, shared automatic/manual locking, fees accrued during an
+outstanding payment, and expired attempts requiring manual review. Temporary
+hooks exercise the production transfer helper; this does not simulate ICPSwap.
+
 ## Notes
 
 - Ensure the user identity is not the minting account (use `alice` as configured).
