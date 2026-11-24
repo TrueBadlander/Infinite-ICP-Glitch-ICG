@@ -461,6 +461,7 @@ shared persistent actor class Indexer () = this {
     #distribute_rewards : () -> ();
     #admin_flush_pending_team_fee : () -> ();
     #admin_resolve_unresolved_transfer : () -> (Account, Nat, Nat64, Bool);
+    #admin_resolve_team_transfer : () -> Bool;
     #admin_set_debug_mode : () -> Bool;
     #admin_set_max_events : () -> Nat;
     #admin_clear_events : () -> ();
@@ -580,6 +581,7 @@ shared persistent actor class Indexer () = this {
       #distribute_rewards : () -> ();
       #admin_flush_pending_team_fee : () -> ();
       #admin_resolve_unresolved_transfer : () -> (Account, Nat, Nat64, Bool);
+      #admin_resolve_team_transfer : () -> Bool;
       #admin_set_debug_mode : () -> Bool;
       #admin_set_max_events : () -> Nat;
       #admin_clear_events : () -> ();
@@ -5043,6 +5045,51 @@ shared persistent actor class Indexer () = this {
       };
       case (#err(message)) { #err(message) };
     };
+  };
+
+  /// Owner: record the verified ledger result of a team fee payment that
+  /// needs a manual check (expired deduplication window). Each transfer is
+  /// resolved at most once.
+  /// paid = true  → debit the confirmed gross amount from pending_team_fee_balance.
+  /// paid = false → leave the balance pending so the next flush re-sends it.
+  public shared ({ caller }) func admin_resolve_team_transfer(paid : Bool) : async Result.Result<Text, Text> {
+    assert_owner(caller);
+    if (team_transfer_in_progress) return #err("Team fee transfer in progress");
+    let t = switch (pending_team_transfer) {
+      case (?t) { if (not t.needs_manual_check) return #err("Transfer does not need manual review"); t };
+      case (null) return #err("No pending team transfer");
+    };
+    if (paid) {
+      let gross = t.amount + t.fee;
+      pending_team_fee_balance -= gross;
+      total_team_fees_collected += gross;
+      total_team_fees_distributed += t.amount;
+      // Record the confirmed payment so it appears in get_recent_team_fee_records
+      let record : TeamFeeRecord = {
+        round = t.round;
+        timestamp = Time.now();
+        teamFeeAmount = gross;
+        teamFeeRecipient = ?t.account;
+        teamFeePercentage = t.feePercentage;
+        availableICPBeforeFee = t.availableICPBeforeFee;
+        success = true;
+        skipped = 0;
+        pendingTotal = pending_team_fee_balance;
+      };
+      let records = Array.append<TeamFeeRecord>(team_fee_records, [record]);
+      let count = Nat.min(records.size(), max_team_fee_records);
+      team_fee_records := Array.tabulate<TeamFeeRecord>(count, func(i) {
+        records[records.size() - count + i];
+      });
+    };
+    // If unpaid, the gross amount stays in pending_team_fee_balance and the next flush sends it.
+    pending_team_transfer := null;
+    log_event(
+      #Info({ message = "Team fee transfer resolved manually: round " # Nat.toText(t.round) # " paid=" # debug_show(paid) }),
+      ?(Nat.toText(t.amount + t.fee) # " e8s"),
+      ?caller
+    );
+    #ok(if (paid) "Recorded as paid" else "Released for re-send");
   };
 
   // === Token Cycle Auto Top-up Query Functions ===
