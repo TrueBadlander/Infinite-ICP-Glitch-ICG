@@ -440,6 +440,7 @@ shared persistent actor class Indexer () = this {
     #get_rewards_preview : () -> (Nat, Nat);
     #distribute_rewards : () -> ();
     #admin_flush_pending_team_fee : () -> ();
+    #admin_resolve_unresolved_transfer : () -> (Account, Nat, Nat64, Bool);
     #admin_set_debug_mode : () -> Bool;
     #admin_set_max_events : () -> Nat;
     #admin_clear_events : () -> ();
@@ -556,6 +557,7 @@ shared persistent actor class Indexer () = this {
       #get_rewards_preview : () -> (Nat, Nat);
       #distribute_rewards : () -> ();
       #admin_flush_pending_team_fee : () -> ();
+      #admin_resolve_unresolved_transfer : () -> (Account, Nat, Nat64, Bool);
       #admin_set_debug_mode : () -> Bool;
       #admin_set_max_events : () -> Nat;
       #admin_clear_events : () -> ();
@@ -4640,7 +4642,7 @@ shared persistent actor class Indexer () = this {
     lastPaid : [(Text, Nat, Nat)]; // (wallet, round, amount) for each top wallet
   } {
     guard_query(caller);
-    let complete = true;
+    let complete = if (reward_totals_initialized) { reward_totals_complete } else { distribution_round == 0 };
     {
       complete = complete;
       wallets = if (complete) {
@@ -4667,6 +4669,39 @@ shared persistent actor class Indexer () = this {
   } {
     assert_owner(caller);
     { pending = unknown_transfers; needs_manual_check = unresolved_transfers };
+  };
+
+  /// Owner: record the verified ledger result of a payout past the ledger's
+  /// 24 h deduplication window. Each transfer is resolved at most once.
+  /// paid = true  → count the payment in wallet totals and net/gross metrics.
+  /// paid = false → return the gross amount to pending_rewards for the next round.
+  public shared ({ caller }) func admin_resolve_unresolved_transfer(
+    account : Account, round : Nat, created_at_time : Nat64, paid : Bool
+  ) : async Result.Result<Text, Text> {
+    assert_owner(caller);
+    if (distribution_in_progress) return #err("Distribution in progress");
+    let matches = func (x : UnknownTransfer) : Bool {
+      x.round == round and x.created_at_time == created_at_time and accountEq(x.account, account)
+    };
+    let t = switch (Array.find<UnknownTransfer>(unresolved_transfers, matches)) {
+      case (?t) t;
+      case (null) return #err("No matching unresolved transfer");
+    };
+    unresolved_transfers := Array.filter<UnknownTransfer>(unresolved_transfers, func (x) { not matches(x) });
+    if (paid) {
+      add_rewarded_wallet_total(t.account.owner, t.amount, t.round);
+      ignore Set.put(unique_rewarded_wallets, Set.phash, t.account.owner);
+      total_net_rewards_distributed += t.amount;
+      total_user_rewards_distributed += t.amount + t.fee;
+    } else {
+      set_pending_reward(t.account, get_pending_reward(t.account) + t.amount + t.fee);
+    };
+    log_event(
+      #Info({ message = "Unresolved transfer resolved manually: " # Principal.toText(t.account.owner) # " round " # Nat.toText(round) # " paid=" # debug_show(paid) }),
+      ?(Nat.toText(t.amount) # " e8s"),
+      ?caller
+    );
+    #ok(if (paid) "Recorded as paid" else "Returned to pending rewards");
   };
 
   /// Admin: Rebuild distribution_snapshots from event_log for rounds that were lost
@@ -4746,7 +4781,7 @@ shared persistent actor class Indexer () = this {
     pending : Nat;       // owed and carried to the next round, default account
   } {
     guard_query(caller);
-    let complete = true;
+    let complete = if (reward_totals_initialized) { reward_totals_complete } else { distribution_round == 0 };
     let r : WalletRewardRecord = switch (rewarded_wallet_totals.get(wallet)) {
       case (?r) r;
       case (null) { { total = 0; lastRound = 0; lastAmount = 0 } };
