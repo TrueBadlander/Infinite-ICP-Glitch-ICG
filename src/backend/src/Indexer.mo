@@ -4094,6 +4094,13 @@ shared persistent actor class Indexer () = this {
     // ============================================================================
     
 
+    // A fresh install has no historical rewards to migrate. Mark its first
+    // round complete without changing the status of upgraded installations.
+    if (distribution_round == 0 and not reward_totals_initialized) {
+      reward_totals_initialized := true;
+      reward_totals_complete := true;
+    };
+
     // Increment early(BEFORE the batch loop, NOT after) to ensure batch logs and snapshots share the exact same round number
     distribution_round += 1;
     let round = distribution_round;
@@ -4450,7 +4457,7 @@ shared persistent actor class Indexer () = this {
     lastPaid : [(Text, Nat, Nat)]; // (wallet, round, amount) for each top wallet
   } {
     guard_query(caller);
-    let complete = true;
+    let complete = if (reward_totals_initialized) { reward_totals_complete } else { distribution_round == 0 };
     {
       complete = complete;
       wallets = if (complete) {
@@ -4539,7 +4546,7 @@ shared persistent actor class Indexer () = this {
   /// Public: a wallet's lifetime rewards and what it received in the latest round.
   /// Amounts are net ICP in e8s. Totals are per principal (all subaccounts).
   public query ({ caller }) func get_wallet_rewards(wallet : Principal) : async {
-    complete : Bool;     // always true; historical migration is a deployment prerequisite
+    complete : Bool;     // true once historical migration is verified
     total : Nat;         // net ICP received across all rounds
     latestRound : Nat;
     thisRound : Nat;     // net ICP received in latestRound (0 if not paid in it)
@@ -4547,7 +4554,7 @@ shared persistent actor class Indexer () = this {
     pending : Nat;       // owed and carried to the next round, default account
   } {
     guard_query(caller);
-    let complete = true;
+    let complete = if (reward_totals_initialized) { reward_totals_complete } else { distribution_round == 0 };
     let r : WalletRewardRecord = switch (rewarded_wallet_totals.get(wallet)) {
       case (?r) r;
       case (null) { { total = 0; lastRound = 0; lastAmount = 0 } };
