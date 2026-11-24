@@ -45,6 +45,16 @@ compiler pinned by `mops.toml` already cached locally. They use disposable,
 project-local replicas, never target mainnet, and stop the replicas afterward.
 Each script can be run independently from the repository root.
 
+### Dust balances
+
+Run `python3 tests/test_dust_balances_local.py`.
+
+Checks balances below, at and above the ICG cutoff, pending payouts after dust
+or zero-balance eviction, subsequent rounds without stale holdings, eligibility
+restored by an incoming transaction, and cache/debt persistence across upgrades.
+The production Token and Indexer run unchanged. Assertions compare actual local
+ICP balance changes with expected net payments and wallet reward totals.
+
 ### Distribution progress
 
 Run `python3 tests/test_distribution_progress_local.py`.
@@ -86,4 +96,21 @@ hooks exercise the production transfer helper; this does not simulate ICPSwap.
 - Ensure the user identity is not the minting account (use `alice` as configured).
 - Balances and tax deltas are logged to stdout for audit purposes.
 - Extend or duplicate scripts for staging/local networks as required.
+
+## Archive indexing (local only)
+
+Run `python3 tests/test_archive_indexing_local.py` with Python 3.11+, `dfx`,
+and the pinned Mops dependencies installed. The script creates an ephemeral
+local network and test canisters in a temporary directory, then stops them.
+It does not use the project's deployment configuration or call mainnet.
+
+The test verifies the archive callback's Candid interface against the pinned
+ICRC-3 library, account discovery from archived mint/transfer/burn transactions,
+partial and empty archive pages, unordered archive references, missing ranges,
+archive and balance-query failures, retries, nonzero cursors, and the per-tick
+transaction limit. Live transactions cannot move the cursor past an unread archive.
+
+The fix preserves the current sync cursor. If older indexing skipped archived
+history, the owner can call `admin_reset_sync_index` and resume normal sync ticks
+to discover those accounts; resetting the cursor does not clear balances.
 

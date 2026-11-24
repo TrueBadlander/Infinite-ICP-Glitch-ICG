@@ -1020,8 +1020,8 @@ shared ({ caller = _owner }) actor class Token(
 
     let results = icrc3().get_blocks_legacy(args);
     return {
-      first_index = icrc3().get_state().firstIndex;
-      log_length = icrc3().get_state().lastIndex + 1;
+      first_index = results.first_index;
+      log_length = results.log_length;
       transactions = results.transactions;
       archived_transactions = results.archived_transactions;
     };

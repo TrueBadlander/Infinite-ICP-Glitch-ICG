@@ -157,7 +157,8 @@ shared persistent actor class Indexer () = this {
   // Parallel Distribution System:
   // - parallel_transfer_limit: How many ICP transfers to execute concurrently
   stable var parallel_transfer_limit : Nat = 50; // Production-safe: matches NNS/SNS standard (protocol limit is 500)
-  stable var min_reward_threshold : Nat = 10_000; // Minimum reward amount (dust threshold)
+  stable var min_reward_threshold : Nat = 10_000; // Minimum ICP reward amount to send (dust threshold)
+  stable var min_holder_balance : Nat = 10_000; // Minimum ICG e8s balance to track (dust filter — independent of reward threshold)
   stable var last_distribution_timestamp : Int = 0; // Track last distribution time
   stable var distribution_timer_started_timestamp : Int = 0; // Track when the timer was started
   stable var distribution_round : Nat = 0; // Track distribution rounds
@@ -491,7 +492,6 @@ shared persistent actor class Indexer () = this {
     #admin_remove_reward_excluded_account : () -> Principal;
     #get_reward_excluded_accounts : () -> ();
     #get_distribution_stats : () -> ();
-    #admin_rebuild_snapshots_from_events : () -> ();
   }) : Bool {
     switch (method) {
       case (#status _) true;
@@ -614,7 +614,6 @@ shared persistent actor class Indexer () = this {
       #admin_clear_events : () -> ();
       #admin_register_compounder_vault : () -> Principal;
       #admin_deregister_compounder_vault : () -> Principal;
-      #admin_rebuild_snapshots_from_events : () -> ();
     }
   }) : Bool {
     if (is_query_method(msg)) {
@@ -3510,12 +3509,63 @@ shared persistent actor class Indexer () = this {
     };
     let resp = await svc.get_transactions({ start = start; length = maxPerTick });
 
+    // Legacy get_transactions returns live transactions and archive references
+    // separately. Only consume a contiguous prefix starting at our cursor: an
+    // unavailable archive must never let a later archive/live page skip history.
+    let end = Nat.min(start + maxPerTick, resp.log_length);
+    // Token.mo exposes the first retained ledger index, even when this request
+    // starts later; its returned live array starts at max(request start, first_index).
+    let firstLive = Nat.max(start, resp.first_index);
+    let transactions = Buffer.Buffer<Types.Transaction>(Nat.min(maxPerTick, 500));
+    var next = start;
+    label collect while (next < end) {
+      if (next >= firstLive) {
+        let offset = next - firstLive;
+        if (offset < resp.transactions.size()) {
+          let count = Nat.min(end - next, resp.transactions.size() - offset);
+          var i = 0;
+          while (i < count) {
+            transactions.add(resp.transactions[offset + i]);
+            i += 1;
+          };
+          next += count;
+          break collect;
+        };
+      };
+
+      // Archive references are not guaranteed to be ordered. Find the range
+      // covering exactly the next transaction, including a partially read range.
+      var found = false;
+      label ranges for (archive in resp.archived_transactions.vals()) {
+        let archiveEnd = archive.start + archive.length;
+        if (archive.start <= next and next < archiveEnd) {
+          found := true;
+          let length = Nat.min(end - next, archiveEnd - next);
+          let page = await archive.callback({ start = next; length = length });
+          let count = Nat.min(length, page.transactions.size());
+          var i = 0;
+          while (i < count) {
+            transactions.add(page.transactions[i]);
+            i += 1;
+          };
+          next += count;
+          // Retry from this exact position next tick if the archive caps its page.
+          if (count < length) break collect;
+          break ranges;
+        };
+      };
+      if (not found) break collect;
+    };
+    if (start < end and transactions.size() == 0) {
+      throw Error.reject("Transaction history unavailable at index " # Nat.toText(start));
+    };
+
     // Deduplicate accounts in this batch to minimize downstream balance queries
     let touched = Buffer.Buffer<Account>(16);
     // Sized for a normal tick (up to 16 transfers); a burst grows it by doubling
     let seen = HashMap.HashMap<Account, ()>(500, AccountUtils.accountEq, AccountUtils.accountHash);
 
-    for (t in resp.transactions.vals()) {
+    for (t in transactions.vals()) {
       switch (t.mint) { case (?m) { addUnique(touched, seen, m.to) }; case (null) {} };
       switch (t.transfer) {
         case (?x) { addUnique(touched, seen, x.from); addUnique(touched, seen, x.to) };
@@ -3541,11 +3591,17 @@ shared persistent actor class Indexer () = this {
           let balancesArr = await svc.icrc4_balance_of_batch({
             accounts = chunk;
           });
+          if (balancesArr.size() != chunk.size()) {
+            throw Error.reject("Token returned an incomplete balance batch");
+          };
           var i : Nat = 0;
           while (i < chunk.size()) {
-            if (should_cache_account(chunk[i])) {
-              balances.put(chunk[i], balancesArr[i]);
+            let bal = balancesArr[i];
+            if (should_cache_account(chunk[i]) and bal >= min_holder_balance) {
+              balances.put(chunk[i], bal);
             } else {
+              // Always evict: pending_rewards are stored separately and paid
+              // regardless of whether the account appears in the balance cache.
               ignore balances.remove(chunk[i]);
             };
             i += 1;
@@ -3554,12 +3610,12 @@ shared persistent actor class Indexer () = this {
       );
     };
     // Update cursors if we actually processed anything
-    if (resp.transactions.size() > 0) {
-      lastProcessedIndex := ?(start + (resp.transactions.size() - 1));
+    if (transactions.size() > 0) {
+      lastProcessedIndex := ?(next - 1);
       last_updated_at_nanos := Time.now();
     };
     let syncedCount = touched.size();
-    let processedCount = resp.transactions.size();
+    let processedCount = transactions.size();
     return {
       accountsSynced = syncedCount;
       transactionsProcessed = processedCount;
@@ -3936,21 +3992,11 @@ shared persistent actor class Indexer () = this {
       if (not should_cache_account(account)) {
         // Always remove untracked accounts (canisters, self)
         toRemove.add(account);
-      } else if (balance == 0) {
-        // [FIX]: Only purge zero-balance user accounts if they have NO pending rewards.
-        // A zero-balance account with pending rewards is a "ghost user" (sold their tokens
-        // but still owed a reward from a previous round). Removing it from balances is safe
-        // because distribute_rewards_impl handles pending_rewards separately, but keeping
-        // the explicit check here prevents misleading design and avoids removing accounts
-        // that a concurrent balance_sync may be about to update.
-        let hasPending = switch (pending_rewards.get(account)) {
-          case (?amount) amount > 0;
-          case (null) false;
-        };
-        if (not hasPending) {
-          toRemove.add(account);
-          if (eligible) { eligibleCount -= 1 };
-        };
+      } else if (balance == 0 or balance < min_holder_balance) {
+        // Evict dust/zero balances unconditionally. pending_rewards are stored
+        // in a separate map and paid out regardless of balance cache membership.
+        toRemove.add(account);
+        if (eligible) { eligibleCount -= 1 };
       };
     };
     for (account in toRemove.vals()) {
@@ -4523,14 +4569,6 @@ shared persistent actor class Indexer () = this {
     // Update distribution tracking
     last_distribution_timestamp := endTimestamp;
 
-    // Build recipients array: [(principal_text, amount)] for all successful transfers
-    let recipientsArr : [(Text, Nat)] = Array.map<(Account, Nat), (Text, Nat)>(
-      Buffer.toArray(recipientRewards),
-      func(r : (Account, Nat)) : (Text, Nat) {
-        (Principal.toText(r.0.owner), r.1);
-      },
-    );
-
     // Single final log event for the entire distribution round
     if (successful == 0 and failed == 0 and unknownCount == 0) {
       log_event(
@@ -4566,7 +4604,7 @@ shared persistent actor class Indexer () = this {
           successful = successful;
           failed = failed;
           distributedICP = distributedICP;
-          recipients = recipientsArr;
+          recipients = [];
         }),
         ?(statusNote # ". Available ICP: " # Nat.toText(availableICP) # ", Total users: " # Nat.toText(totalAccounts)),
         null,
@@ -4621,28 +4659,12 @@ shared persistent actor class Indexer () = this {
     };
 
     // Append snapshot to history (keep last max_snapshots)
-    let newSnapshots = Buffer.Buffer<DistributionSnapshot>(max_snapshots);
-    
-    // Add existing snapshots
-    for (s in distribution_snapshots.vals()) {
-      newSnapshots.add(s);
-    };
-    
-    // Add new snapshot
-    newSnapshots.add(snapshot);
-    
-    // Keep only last max_snapshots records
-    if (newSnapshots.size() > max_snapshots) {
-      let toKeep = Buffer.Buffer<DistributionSnapshot>(max_snapshots);
-      var i = newSnapshots.size() - max_snapshots;
-      while (i < newSnapshots.size()) {
-        toKeep.add(newSnapshots.get(i));
-        i += 1;
-      };
-      distribution_snapshots := Buffer.toArray(toKeep);
-    } else {
-      distribution_snapshots := Buffer.toArray(newSnapshots);
-    };
+    let all = distribution_snapshots.size() + 1;
+    let drop = if (all > max_snapshots) { all - max_snapshots } else { 0 };
+    distribution_snapshots := Array.tabulate<DistributionSnapshot>(all - drop, func(i) {
+      let j = i + drop;
+      if (j < distribution_snapshots.size()) { distribution_snapshots[j] } else { snapshot }
+    });
 
     // All confirmed transfers are reflected in the round totals and snapshot.
     // Keep the journal until this point so an upgrade between replies can
@@ -4774,72 +4796,6 @@ shared persistent actor class Indexer () = this {
       ?caller
     );
     #ok(if (paid) "Recorded as paid" else "Returned to pending rewards");
-  };
-
-  /// Admin: Rebuild distribution_snapshots from event_log for rounds that were lost
-  /// due to the old max_snapshots=100 cap. Safe to call multiple times — it only
-  /// inserts snapshots for rounds not already present. Returns count of new snapshots added.
-  public shared ({ caller }) func admin_rebuild_snapshots_from_events() : async Nat {
-    assert_owner(caller);
-    var existingRounds = Set.new<Nat>();
-    for (snap in distribution_snapshots.vals()) {
-      ignore Set.put(existingRounds, Set.nhash, snap.round);
-    };
-
-    let buf = Buffer.Buffer<DistributionSnapshot>(distribution_snapshots.size() + 265);
-
-    // Keep existing snapshots unchanged
-    for (snap in distribution_snapshots.vals()) {
-      buf.add(snap);
-    };
-
-    var added : Nat = 0;
-
-    // Rebuild missing rounds from event_log
-    for (ev in event_log.vals()) {
-      switch (ev.eventType) {
-        case (#DistributionCompleted(d)) {
-          // Skip rounds already present in snapshots
-          if (not Set.has(existingRounds, Set.nhash, d.round)) {
-            // Convert recipients: (Text, Nat) -> (Account, Nat)
-            let topRecipients = Buffer.Buffer<(Account, Nat)>(d.recipients.size());
-            for ((principalText, amount) in d.recipients.vals()) {
-              let account : Account = {
-                owner = Principal.fromText(principalText);
-                subaccount = null;
-              };
-              topRecipients.add((account, amount));
-            };
-
-            let snap : DistributionSnapshot = {
-              round             = d.round;
-              startTimestamp    = ev.timestamp; // best approximation from event timestamp
-              endTimestamp      = ev.timestamp;
-              totalAccounts     = d.totalAccounts;
-              successful        = d.successful;
-              failed            = d.failed;
-              availableICP      = d.distributedICP; // approximation (no availableICP in event)
-              totalUserBalances = 0;                // unknown — not stored in event
-              distributedICP    = d.distributedICP;
-              feePerTransfer    = 10_000;           // standard ICP ledger fee
-              topRecipients     = Buffer.toArray(topRecipients);
-            };
-            buf.add(snap);
-            ignore Set.put(existingRounds, Set.nhash, d.round);
-            added += 1;
-          };
-        };
-        case (_) {};
-      };
-    };
-
-    // Sort all snapshots by round ascending before storing
-    let all = Buffer.toArray(buf);
-    let sorted = Array.sort<DistributionSnapshot>(all, func(a, b) {
-      Nat.compare(a.round, b.round)
-    });
-    distribution_snapshots := sorted;
-    added;
   };
 
   /// Public: a wallet's lifetime rewards and what it received in the latest round.
