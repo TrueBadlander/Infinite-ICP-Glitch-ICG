@@ -127,6 +127,7 @@ module LoggingHelpers {
       case (#DistributionStarted,    #DistributionStarted)      true;
       case (#DistributionCompleted,  #DistributionCompleted(_)) true;
       case (#DistributionFailed,     #DistributionFailed(_))    true;
+      case (#UnknownTransferSettled, #UnknownTransferSettled(_)) true;
       case (#BalanceSyncCompleted,   #BalanceSyncCompleted(_))  true;
       case (#BalanceSyncFailed,      #BalanceSyncFailed(_))     true;
       case (#SwapExecuted,           #SwapExecuted(_))          true;
