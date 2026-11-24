@@ -83,7 +83,7 @@ parse_module_hash() {
     log_error "No valid 64-hex module hash in output for $canister_id"
     return 1
   fi
-  printf '%s\n' "${module_hash,,}"
+  printf '%s\n' "$module_hash" | tr '[:upper:]' '[:lower:]'
 }
 
 # ---------------------------------------------------------------------------
