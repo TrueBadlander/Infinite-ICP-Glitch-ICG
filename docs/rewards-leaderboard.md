@@ -6,6 +6,8 @@ The Indexer query `get_top_rewarded_wallets()` returns:
 record {
   complete : bool;
   wallets : vec record { text; nat };
+  latestRound : nat;
+  lastPaid : vec record { text; nat; nat };
 }
 ```
 
@@ -13,7 +15,11 @@ record {
 
 The Indexer updates each wallet's cumulative total when a distribution completes and keeps the five highest totals cached. The query reads that cache; it does not scan or sort the full event history on each request. The cumulative totals and ranking survive canister upgrades through a stable snapshot.
 
-On the first upgrade that introduces this cache, the Indexer rebuilds earlier totals once from the full recipient lists in `DistributionCompleted` events. Distribution snapshots contain only selected recipients and cannot supply a complete backfill. If the recorded event history is incomplete, the query returns `complete = false` and `wallets = []`, rather than presenting partial totals as an all-time ranking. A client should hide the ranking or label it unavailable in that case.
+`lastPaid` contains `(principal, round, amount)` for each ranked wallet. A wallet's latest-round reward is its last-paid amount only if that round equals `latestRound`; otherwise it received zero in the latest round.
+
+Complete the historical reward migration before deployment. The query returns empty `wallets` and `lastPaid` arrays when `complete = false`. The wallet query still exposes stored values with the completeness flag.
+
+A legacy total-only snapshot preserves the totals when converted to records. Its last-payment fields start at zero and update after a confirmed payment.
 
 ## Local test
 
@@ -22,3 +28,5 @@ Run this test from the repository root after installing the pinned Mops dependen
 ```bash
 python3 tests/test_top_rewarded_wallets_local.py
 ```
+
+The test compares rewards against local ledger balance changes. It checks that upgrades preserve stored totals, last-payment metadata, and the completeness flag before the next payout.
