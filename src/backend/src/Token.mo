@@ -18,6 +18,11 @@ import ICRC4 "mo:icrc4-mo/ICRC4";
 import Error "mo:base/Error";
 import Iter "mo:base/Iter";
 import Nat "mo:base/Nat";
+import Nat8 "mo:base/Nat8";
+import Nat64 "mo:base/Nat64";
+import Text "mo:base/Text";
+import HashMap "mo:base/HashMap";
+import Heap "mo:base/Heap";
 
 import UpgradeArchive = "mo:icrc3-mo/upgradeArchive";
 
@@ -493,11 +498,86 @@ shared ({ caller = _owner }) actor class Token(
     (amount * 5) / 100;
   };
 
-  /// Checks if a principal is registered in the DEX registry.
-  /// Only registered DEXes can perform canister-to-canister transfers/swaps.
-  /// This is the single source of truth for allowed canister operations.
-  /// @param principal The principal to check
-  /// @return true if the principal is a registered DEX, false otherwise
+  // Deduplication state for taxed transfers (keyed by caller + transfer args + created_at_time)
+  private stable var taxed_tx_dedup_entries : [(Text, Nat)] = [];
+  private stable var taxed_tx_partial_entries : [(Text, Nat)] = [];
+  // Never accept an expired request again if the ledger's window is later widened.
+  private stable var taxed_tx_expired_before : Nat64 = 0;
+  private let taxed_tx_dedup = HashMap.HashMap<Text, Nat>(16, Text.equal, Text.hash);
+  private let taxed_tx_partial = HashMap.HashMap<Text, Nat>(16, Text.equal, Text.hash);
+  private let taxed_tx_expiry = Heap.Heap<(Nat64, Text)>(func(a, b) { Nat64.compare(a.0, b.0) });
+
+  private func prune_completed_transfers() {
+    let ledger = icrc1();
+    let state = ledger.get_state();
+    let now = Nat64.toNat(ledger.get_time64());
+    let window = Nat64.toNat(state.transaction_window) + Nat64.toNat(state.permitted_drift);
+    let cutoff = Nat64.fromNat(if (now > window) { now - window } else { 0 });
+    if (cutoff > taxed_tx_expired_before) taxed_tx_expired_before := cutoff;
+    label prune loop {
+      switch (taxed_tx_expiry.peekMin()) {
+        case (?(timestamp, key)) {
+          if (timestamp >= taxed_tx_expired_before) break prune;
+          taxed_tx_expiry.deleteMin();
+          ignore taxed_tx_dedup.remove(key);
+        };
+        case (null) break prune;
+      };
+    };
+  };
+
+  private func record_completed_transfer(key : Text, timestamp : Nat64, index : Nat) {
+    // A partial payment may finish after expiry; future retries then return TooOld.
+    if (timestamp < taxed_tx_expired_before) return;
+    if (taxed_tx_dedup.get(key) == null) taxed_tx_expiry.put((timestamp, key));
+    taxed_tx_dedup.put(key, index);
+  };
+
+  private func completed_transfer_timestamp(key : Text) : ?Nat64 {
+    // Keep the existing stable snapshot type; generated keys end in the timestamp.
+    var last = "";
+    for (part in Text.split(key, #char '|')) last := part;
+    switch (Nat.fromText(last)) {
+      case (?n) {
+        if (n <= 18_446_744_073_709_551_615) ?Nat64.fromNat(n) else null;
+      };
+      case (null) null;
+    };
+  };
+
+  private func blob_to_key(b : Blob) : Text {
+    var s = "";
+    for (byte in b.vals()) {
+      s #= Nat.toText(Nat8.toNat(byte)) # ",";
+    };
+    s;
+  };
+
+  private func taxed_op_key(caller : Principal, args : ICRC1.TransferArgs) : ?Text {
+    let ts = switch (args.created_at_time) {
+      case (?t) t;
+      case (null) return null;
+    };
+    let fromSub = switch (args.from_subaccount) {
+      case (?b) blob_to_key(b);
+      case (null) "null";
+    };
+    let toSub = switch (args.to.subaccount) {
+      case (?b) blob_to_key(b);
+      case (null) "null";
+    };
+    let feeText = switch (args.fee) {
+      case (?f) Nat.toText(f);
+      case (null) "null";
+    };
+    let memoText = switch (args.memo) {
+      case (?m) blob_to_key(m);
+      case (null) "null";
+    };
+    ?(Principal.toText(caller) # "|" # fromSub # "|" # Principal.toText(args.to.owner) # "|" # toSub # "|" # Nat.toText(args.amount) # "|" # feeText # "|" # memoText # "|" # Nat64.toText(ts));
+  };
+
+  /// Checks whether a principal is registered in the DEX registry.
   private func is_registered_dex(principal : Principal) : Bool {
     switch (Map.get(dex_registry_map, Map.phash, principal)) {
       case (?true) true;
@@ -575,12 +655,17 @@ shared ({ caller = _owner }) actor class Token(
   /// @param args Transfer arguments
   /// @return Transfer result with transaction index
   private func plain_transfer(caller : Principal, args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
-    switch (await* icrc1().transfer_tokens(caller, args, false, null)) {
+    let res = switch (await* icrc1().transfer_tokens(caller, args, false, null)) {
       case (#trappable(val)) val;
       case (#awaited(val)) val;
       case (#err(#trappable(err))) return #Err(#GenericError { message = "Transfer failed: " # err; error_code = 11 });
       case (#err(#awaited(err))) return #Err(#GenericError { message = "Transfer failed: " # err; error_code = 11 });
     };
+    switch (taxed_op_key(caller, args), args.created_at_time, res) {
+      case (?k, ?timestamp, #Ok(txIdx)) { record_completed_transfer(k, timestamp, txIdx) };
+      case (_, _, _) {};
+    };
+    res;
   };
 
   private func get_icrc3_environment() : ICRC3.Environment {
@@ -710,6 +795,63 @@ shared ({ caller = _owner }) actor class Token(
       case (?_) {};
     };
 
+    prune_completed_transfers();
+
+    // Check completed and partial taxed-transfer deduplication before policy/balance checks.
+    // Partial payments remain recoverable even after the request's timestamp expires.
+    let topOpKey = taxed_op_key(caller, args);
+    switch (topOpKey) {
+      case (?k) {
+        switch (taxed_tx_dedup.get(k)) {
+          case (?dupIdx) return #Err(#Duplicate { duplicate_of = dupIdx });
+          case (null) {};
+        };
+        switch (taxed_tx_partial.get(k)) {
+          case (?remainingAmount) {
+            let remArgs : ICRC1.TransferArgs = {
+              to = args.to;
+              amount = remainingAmount;
+              fee = null;
+              memo = args.memo;
+              from_subaccount = args.from_subaccount;
+              created_at_time = null;
+            };
+            let remResult = switch (await* icrc1().transfer_tokens(caller, remArgs, false, null)) {
+              case (#trappable(val)) val;
+              case (#awaited(val)) val;
+              case (#err(#trappable(err))) return #Err(#GenericError { message = "User transfer failed: " # err; error_code = 8 });
+              case (#err(#awaited(err))) return #Err(#GenericError { message = "User transfer failed: " # err; error_code = 8 });
+            };
+            switch (remResult) {
+              case (#Ok(txIdx)) {
+                ignore taxed_tx_partial.remove(k);
+                switch (args.created_at_time) {
+                  case (?timestamp) record_completed_transfer(k, timestamp, txIdx);
+                  case (null) {};
+                };
+              };
+              case (#Err(_)) {};
+            };
+            return remResult;
+          };
+          case (null) {};
+        };
+      };
+      case (null) {};
+    };
+
+    switch (args.created_at_time) {
+      case (?timestamp) {
+        if (timestamp < taxed_tx_expired_before) return #Err(#TooOld);
+      };
+      case (null) {};
+    };
+    switch (icrc1().testCreatedAt(args.created_at_time)) {
+      case (#Err(#TooOld)) return #Err(#TooOld);
+      case (#Err(#InTheFuture(ledgerTime))) return #Err(#CreatedInFuture { ledger_time = ledgerTime });
+      case (#ok(_)) {};
+    };
+
     // STEP 1: Bot Blocking - Block canister callers that are not registered DEXes
     if (is_launch_phase) {
       // If caller is canister must be registered DEX
@@ -797,6 +939,15 @@ shared ({ caller = _owner }) actor class Token(
           case (#err(#trappable(err))) return #Err(#GenericError { message = "Tax transfer failed: " # err; error_code = 7 });
           case (#err(#awaited(err))) return #Err(#GenericError { message = "Tax transfer failed: " # err; error_code = 7 });
         };
+        switch (_tax_result) {
+          case (#Ok(_)) {
+            switch (topOpKey) {
+              case (?k) taxed_tx_partial.put(k, user_net);
+              case (null) {};
+            };
+          };
+          case (#Err(err)) return #Err(err);
+        };
       };
 
       // Transfer to user (95% after deduction)
@@ -815,6 +966,14 @@ shared ({ caller = _owner }) actor class Token(
         case (#awaited(val)) val;
         case (#err(#trappable(err))) return #Err(#GenericError { message = "User transfer failed: " # err; error_code = 8 });
         case (#err(#awaited(err))) return #Err(#GenericError { message = "User transfer failed: " # err; error_code = 8 });
+      };
+
+      switch (topOpKey, args.created_at_time, user_result) {
+        case (?k, ?timestamp, #Ok(txIdx)) {
+          ignore taxed_tx_partial.remove(k);
+          record_completed_transfer(k, timestamp, txIdx);
+        };
+        case (_, _, _) {};
       };
 
       return user_result;
@@ -884,6 +1043,15 @@ shared ({ caller = _owner }) actor class Token(
         case (#err(#trappable(err))) return #Err(#GenericError { message = "Failed to transfer tax: " # err; error_code = 7 });
         case (#err(#awaited(err))) return #Err(#GenericError { message = "Failed to transfer tax: " # err; error_code = 7 });
       };
+      switch (_tax_result) {
+        case (#Ok(_)) {
+          switch (topOpKey) {
+            case (?k) taxed_tx_partial.put(k, args.amount);
+            case (null) {};
+          };
+        };
+        case (#Err(err)) return #Err(err);
+      };
 
       // Transfer full amount to recipient
       let recipient_transfer_args : ICRC1.TransferArgs = {
@@ -896,12 +1064,22 @@ shared ({ caller = _owner }) actor class Token(
         created_at_time = null;
       };
 
-      return switch (await* icrc1().transfer_tokens(caller, recipient_transfer_args, false, null)) {
+      let recipient_result = switch (await* icrc1().transfer_tokens(caller, recipient_transfer_args, false, null)) {
         case (#trappable(val)) val;
         case (#awaited(val)) val;
         case (#err(#trappable(err))) return #Err(#GenericError { message = "User transfer failed: " # err; error_code = 8 });
         case (#err(#awaited(err))) return #Err(#GenericError { message = "User transfer failed: " # err; error_code = 8 });
       };
+
+      switch (topOpKey, args.created_at_time, recipient_result) {
+        case (?k, ?timestamp, #Ok(txIdx)) {
+          ignore taxed_tx_partial.remove(k);
+          record_completed_transfer(k, timestamp, txIdx);
+        };
+        case (_, _, _) {};
+      };
+
+      return recipient_result;
     } else {
       // STEP 4: No tax - Treasury not set or other conditions
       // Return recipient transfer result instead of tax result
@@ -1376,7 +1554,25 @@ shared ({ caller = _owner }) actor class Token(
     ExperimentalCycles.balance();
   };
 
+  system func preupgrade() {
+    prune_completed_transfers();
+    taxed_tx_dedup_entries := Iter.toArray(taxed_tx_dedup.entries());
+    taxed_tx_partial_entries := Iter.toArray(taxed_tx_partial.entries());
+  };
+
   system func postupgrade() {
+    prune_completed_transfers();
+    for ((k, v) in taxed_tx_dedup_entries.vals()) {
+      switch (completed_transfer_timestamp(k)) {
+        case (?timestamp) record_completed_transfer(k, timestamp, v);
+        case (null) {}; // Malformed historical keys cannot match a generated request key.
+      };
+    };
+    for ((k, v) in taxed_tx_partial_entries.vals()) {
+      taxed_tx_partial.put(k, v);
+    };
+    taxed_tx_dedup_entries := [];
+    taxed_tx_partial_entries := [];
     //re wire up the listener after upgrade
     //uncomment the following line to register the transfer_listener
     //icrc1().register_token_transferred_listener("my_namespace", transfer_listener);
