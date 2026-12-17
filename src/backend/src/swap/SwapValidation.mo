@@ -28,11 +28,13 @@ module SwapValidation {
         };
 
         case (#ICPToICG) {
-          // For ICP, leave room for fees
-          if (balance < tokenFee) {
-            return #err(Types.Errors.ICP_BALANCE_TOO_LOW # ". Balance: " # Nat.toText(balance) # ", Required: " # Nat.toText(tokenFee));
+          // For ICP, leave room for 2 approval fees + 1 transfer_from fee,
+          // and ensure remaining input > tokenFee (pool minimum).
+          let totalFees = tokenFee * 3;
+          if (balance <= totalFees + tokenFee) {
+            return #err(Types.Errors.ICP_BALANCE_TOO_LOW # ". Balance: " # Nat.toText(balance) # ", Required: > " # Nat.toText(totalFees + tokenFee));
           };
-          balance - tokenFee;
+          balance - totalFees;
         };
       };
     } else {
@@ -45,7 +47,10 @@ module SwapValidation {
           requestedAmount;
         };
         case (#ICPToICG) {
-          let requiredWithFee = requestedAmount + tokenFee;
+          if (requestedAmount <= tokenFee) {
+            return #err("Swap amount must exceed pool fee (" # Nat.toText(tokenFee) # ")");
+          };
+          let requiredWithFee = requestedAmount + (tokenFee * 3);
           if (requiredWithFee > balance) {
             return #err(Types.Errors.INSUFFICIENT_ICP_BALANCE # ". Available: " # Nat.toText(balance) # ", Required: " # Nat.toText(requiredWithFee));
           };
