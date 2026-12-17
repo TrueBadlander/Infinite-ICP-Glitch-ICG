@@ -704,6 +704,12 @@ shared ({ caller = _owner }) actor class Token(
   /// @param caller The principal making the transfer call
   /// @return Transfer result with transaction index
   public shared ({ caller }) func icrc1_transfer(args : ICRC1.TransferArgs) : async ICRC1.TransferResult {
+    // Validate recipient memo using the ledger's configured limit before any tax transfer
+    switch (icrc1().testMemo(args.memo)) {
+      case (null) return #Err(#GenericError { message = "Memo exceeds maximum length"; error_code = 10 });
+      case (?_) {};
+    };
+
     // STEP 1: Bot Blocking - Block canister callers that are not registered DEXes
     if (is_launch_phase) {
       // If caller is canister must be registered DEX
