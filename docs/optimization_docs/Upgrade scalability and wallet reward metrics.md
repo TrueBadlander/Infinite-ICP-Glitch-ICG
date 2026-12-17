@@ -1,7 +1,4 @@
-# Upgrade scalability and wallet reward metrics
-
 - **Author:** Youssef Rady
-- **Started:** 2026-11-12
 - **Scope:** `src/backend/src/Indexer.mo` and `src/backend/src/Types.mo`
 - **Status:** Description of the current source; upgrade behavior still requires validation against the exact deployed stable state.
 

@@ -152,6 +152,7 @@ shared persistent actor class Indexer () = this {
   transient var distribution_timer_id : ?Timer.TimerId = null;
   transient var swap_timer_id : ?Timer.TimerId = null;
   transient var distribution_in_progress : Bool = false;
+  private var sync_epoch : Nat = 0;
 
   // === Reward Distribution Configuration ===
   // Parallel Distribution System:
@@ -1205,6 +1206,7 @@ shared persistent actor class Indexer () = this {
 
   // Internal callback for balance sync timer
   private func balance_sync_timer_callback() : async () {
+    if (distribution_in_progress) { return };
     // An idle tick changes nothing in balances, so it skips the O(n) purge.
     // A failed tick still purges: it may have written some balances before failing.
     var balancesChanged = true;
@@ -3494,6 +3496,17 @@ shared persistent actor class Indexer () = this {
     accountsSynced : Nat;
     transactionsProcessed : Nat;
   } {
+    await step_internal(maxPerTick, false);
+  };
+
+  private func step_internal(maxPerTick : Nat, fromDistribution : Bool) : async {
+    accountsSynced : Nat;
+    transactionsProcessed : Nat;
+  } {
+    if (not fromDistribution and distribution_in_progress) {
+      return { accountsSynced = 0; transactionsProcessed = 0 };
+    };
+    let entryEpoch = sync_epoch;
     let token = switch (token_canister) {
       case (?t) t;
       case (null) return { accountsSynced = 0; transactionsProcessed = 0 };
@@ -3508,6 +3521,9 @@ shared persistent actor class Indexer () = this {
       transactionsProcessed = 0;
     };
     let resp = await svc.get_transactions({ start = start; length = maxPerTick });
+    if ((not fromDistribution and distribution_in_progress) or sync_epoch != entryEpoch) {
+      return { accountsSynced = 0; transactionsProcessed = 0 };
+    };
 
     // Legacy get_transactions returns live transactions and archive references
     // separately. Only consume a contiguous prefix starting at our cursor: an
@@ -3577,6 +3593,7 @@ shared persistent actor class Indexer () = this {
       };
     };
 
+    var syncAborted = false;
     if (touched.size() > 0) {
       let accounts = Buffer.toArray(touched);
       // ICRC-4 limit safeguard
@@ -3594,6 +3611,10 @@ shared persistent actor class Indexer () = this {
           if (balancesArr.size() != chunk.size()) {
             throw Error.reject("Token returned an incomplete balance batch");
           };
+          if ((not fromDistribution and distribution_in_progress) or sync_epoch != entryEpoch) {
+            syncAborted := true;
+            return;
+          };
           var i : Nat = 0;
           while (i < chunk.size()) {
             let bal = balancesArr[i];
@@ -3608,6 +3629,9 @@ shared persistent actor class Indexer () = this {
           };
         },
       );
+    };
+    if (syncAborted or (not fromDistribution and distribution_in_progress) or sync_epoch != entryEpoch) {
+      return { accountsSynced = 0; transactionsProcessed = 0 };
     };
     // Update cursors if we actually processed anything
     if (transactions.size() > 0) {
@@ -3856,10 +3880,11 @@ shared persistent actor class Indexer () = this {
   };
 
   private func addUnique(buf : Buffer.Buffer<Account>, seen : HashMap.HashMap<Account, ()>, acc : Account) : () {
-    if (should_cache_account(acc)) {
-      AccountUtils.addUnique(buf, seen, acc);
+    let canonical = AccountUtils.canonicalize(acc);
+    if (should_cache_account(canonical)) {
+      AccountUtils.addUnique(buf, seen, canonical);
     } else {
-      ignore balances.remove(acc);
+      ignore balances.remove(canonical);
     };
   };
 
@@ -4193,6 +4218,7 @@ shared persistent actor class Indexer () = this {
       };
     };
     distribution_in_progress := true;
+    sync_epoch += 1;
     try { await* distribute_rewards_inner() }
     finally { distribution_in_progress := false };
   };
@@ -4244,6 +4270,57 @@ shared persistent actor class Indexer () = this {
         results = [];
         distributionRound = distribution_round;
       };
+    };
+
+    // Ensure the indexer is caught up with the token ledger before distributing
+    // so stale cached balances (e.g. from a >500 tx burst) cannot receive payouts.
+    if (token_canister != null and max_per_tick > 0) {
+      var syncResult = await step_internal(max_per_tick, true);
+      while (syncResult.transactionsProcessed > 0) {
+        syncResult := await step_internal(max_per_tick, true);
+      };
+    };
+
+    // Refresh all cached balances in one pass so all reward weights reflect
+    // a consistent ledger state (prevents cross-page transfer inflation).
+    switch (token_canister) {
+      case (?t) {
+        let svc : Token = actor (Principal.toText(t));
+        let cachedAccounts = Buffer.Buffer<Account>(balances.size());
+        for ((acc, _) in balances.entries()) {
+          cachedAccounts.add(acc);
+        };
+        if (cachedAccounts.size() > 0) {
+          let allAccounts = Buffer.toArray(cachedAccounts);
+          await process_in_chunks<Account>(
+            allAccounts,
+            1000,
+            func(chunk : [Account]) : async () {
+              let balancesArr = await svc.icrc4_balance_of_batch({ accounts = chunk });
+              if (balancesArr.size() != chunk.size()) {
+                throw Error.reject("Token returned an incomplete balance batch");
+              };
+              var i : Nat = 0;
+              while (i < chunk.size()) {
+                let bal = balancesArr[i];
+                if (should_cache_account(chunk[i]) and bal >= min_holder_balance) {
+                  balances.put(chunk[i], bal);
+                } else {
+                  ignore balances.remove(chunk[i]);
+                };
+                i += 1;
+              };
+            },
+          );
+          if (max_per_tick > 0) {
+            var postRefreshSync = await step_internal(max_per_tick, true);
+            while (postRefreshSync.transactionsProcessed > 0) {
+              postRefreshSync := await step_internal(max_per_tick, true);
+            };
+          };
+        };
+      };
+      case (null) {};
     };
 
     // Calculate total user ICG balances (for proportional distribution)
@@ -5368,14 +5445,20 @@ shared persistent actor class Indexer () = this {
     // Initialize tracked account count cache (counts only user accounts, not canisters)
     update_tracked_account_count();
 
-    // Restore pending rewards from snapshot
-    // Without this, all pending rewards are lost on every upgrade
-    pending_rewards := HashMap.fromIter<Account, Nat>(
-      Iter.fromArray(pending_rewards_snapshot),
+    // Preserve every owed amount when legacy null/zero aliases become one key.
+    pending_rewards := HashMap.HashMap<Account, Nat>(
       pending_rewards_snapshot.size(),
       accountEq,
       accountHash
     );
+    for ((account, amount) in pending_rewards_snapshot.vals()) {
+      let canonical = AccountUtils.canonicalize(account);
+      let previous = switch (pending_rewards.get(canonical)) {
+        case (?owed) owed;
+        case (null) 0;
+      };
+      pending_rewards.put(canonical, previous + amount);
+    };
 
     // Backfill cumulative net distributed ICP from wallet totals on first upgrade
     if (total_net_rewards_distributed == 0 and total_user_rewards_distributed > 0) {
