@@ -3856,10 +3856,11 @@ shared persistent actor class Indexer () = this {
   };
 
   private func addUnique(buf : Buffer.Buffer<Account>, seen : HashMap.HashMap<Account, ()>, acc : Account) : () {
-    if (should_cache_account(acc)) {
-      AccountUtils.addUnique(buf, seen, acc);
+    let canonical = AccountUtils.canonicalize(acc);
+    if (should_cache_account(canonical)) {
+      AccountUtils.addUnique(buf, seen, canonical);
     } else {
-      ignore balances.remove(acc);
+      ignore balances.remove(canonical);
     };
   };
 
@@ -5368,14 +5369,20 @@ shared persistent actor class Indexer () = this {
     // Initialize tracked account count cache (counts only user accounts, not canisters)
     update_tracked_account_count();
 
-    // Restore pending rewards from snapshot
-    // Without this, all pending rewards are lost on every upgrade
-    pending_rewards := HashMap.fromIter<Account, Nat>(
-      Iter.fromArray(pending_rewards_snapshot),
+    // Preserve every owed amount when legacy null/zero aliases become one key.
+    pending_rewards := HashMap.HashMap<Account, Nat>(
       pending_rewards_snapshot.size(),
       accountEq,
       accountHash
     );
+    for ((account, amount) in pending_rewards_snapshot.vals()) {
+      let canonical = AccountUtils.canonicalize(account);
+      let previous = switch (pending_rewards.get(canonical)) {
+        case (?owed) owed;
+        case (null) 0;
+      };
+      pending_rewards.put(canonical, previous + amount);
+    };
 
     // Backfill cumulative net distributed ICP from wallet totals on first upgrade
     if (total_net_rewards_distributed == 0 and total_user_rewards_distributed > 0) {
