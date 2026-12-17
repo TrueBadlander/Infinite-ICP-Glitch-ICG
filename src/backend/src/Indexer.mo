@@ -208,6 +208,7 @@ shared persistent actor class Indexer () = this {
   transient var token_topup_lock_expires : Int = 0;  // Lock to prevent concurrent top-up checks
   stable var pending_topup_block_index : ?Nat = null; // Block index of ICP transferred to CMC awaiting notification
   stable var pending_topup_target : ?Principal = null; // The target canister for the pending top-up
+  stable var pending_topup_blocks : [(Nat, Principal)] = [];
 
   stable var token_auto_topup_enabled : Bool = false; // Enable automatic token cycle top-up
   stable var token_canister_id : ?Principal = null; // ICG token canister ID for cycle monitoring
@@ -1908,6 +1909,7 @@ shared persistent actor class Indexer () = this {
         // [FIX]: Persist block index before the notify await to prevent loss on traps
         pending_topup_block_index := ?idx;
         pending_topup_target := ?targetCanister;
+        pending_topup_blocks := Array.append(pending_topup_blocks, [(idx, targetCanister)]);
 
         log_debug("[Cycles] ICP transfer successful. Block: " # Nat.toText(idx));
         idx;
@@ -1930,16 +1932,24 @@ shared persistent actor class Indexer () = this {
     
     switch (notifyResult) {
       case (#Ok(cycles)) {
-        // [FIX]: Clear pending states on success
+        // [FIX]: Clear pending states on success and prevent double-counting if concurrently confirmed
+        var wasPending = false;
+        for ((b, _) in pending_topup_blocks.vals()) {
+          if (b == blockIndex) { wasPending := true };
+        };
         pending_topup_block_index := null;
         pending_topup_target := null;
+        pending_topup_blocks := Array.filter<(Nat, Principal)>(pending_topup_blocks, func((b, _)) { b != blockIndex });
+
         // Result is just the cycles amount (Nat), not a record
         log_debug("[Cycles] SUCCESS! Cycles deposited: " # Nat.toText(cycles));
         
-        // Update tracking
-        total_cycles_deposited += cycles;
-        last_topup_timestamp := Time.now();
-        cycle_topup_count += 1;
+        // Update tracking (only if not already counted by a concurrent retry)
+        if (wasPending) {
+          total_cycles_deposited += cycles;
+          cycle_topup_count += 1;
+          last_topup_timestamp := Time.now();
+        };
         
         log_event(
           #CycleTopupCompleted({
@@ -1975,32 +1985,64 @@ shared persistent actor class Indexer () = this {
   // Admin function to retry a failed notify_top_up using saved block index
   public shared ({ caller }) func admin_retry_pending_topup() : async Result.Result<Nat, Text> {
     assert_owner(caller);
-    let blockIdx = switch (pending_topup_block_index) {
-      case (null) return #err("No pending top-up to retry");
-      case (?idx) idx;
-    };
-    let target = switch (pending_topup_target) {
-      case (null) return #err("No pending target canister");
-      case (?t) t;
-    };
-    
-    let cmc : Types.CyclesManagementCanister = actor(Types.CMC_CANISTER_ID);
-    
-    // Attempt notify_top_up again
-    let result = await cmc.notify_top_up({
-      block_index = Nat64.fromNat(blockIdx);
-      canister_id = target;
-    });
-    
-    switch (result) {
-      case (#Ok(cycles)) {
-        pending_topup_block_index := null;
-        pending_topup_target := null;
-        total_cycles_deposited += cycles;
-        #ok(cycles);
+    if (pending_topup_blocks.size() == 0) {
+      switch (pending_topup_block_index, pending_topup_target) {
+        case (?idx, ?t) { pending_topup_blocks := [(idx, t)] };
+        case (_, _) return #err("No pending top-up to retry");
       };
-      case (#Err(e)) {
-        #err("Retry failed: " # debug_show(e));
+    };
+    let cmc : Types.CyclesManagementCanister = actor(Types.CMC_CANISTER_ID);
+    let snapshot = pending_topup_blocks;
+    var totalCycles : Nat = 0;
+    var lastErr : ?Text = null;
+
+    for ((blockIdx, target) in snapshot.vals()) {
+      let result = await cmc.notify_top_up({
+        block_index = Nat64.fromNat(blockIdx);
+        canister_id = target;
+      });
+      switch (result) {
+        case (#Ok(cycles)) {
+          var wasPending = false;
+          for ((b, _) in pending_topup_blocks.vals()) {
+            if (b == blockIdx) { wasPending := true };
+          };
+          if (wasPending) {
+            pending_topup_blocks := Array.filter<(Nat, Principal)>(pending_topup_blocks, func((b, _)) { b != blockIdx });
+            total_cycles_deposited += cycles;
+            totalCycles += cycles;
+            cycle_topup_count += 1;
+            last_topup_timestamp := Time.now();
+          };
+        };
+        case (#Err(e)) {
+          let isPermanent = switch (e) {
+            case (#Refunded(_)) true;
+            case (#TransactionTooOld(_)) true;
+            case (#InvalidTransaction(_)) true;
+            case (_) false;
+          };
+          if (isPermanent) {
+            pending_topup_blocks := Array.filter<(Nat, Principal)>(pending_topup_blocks, func((b, _)) { b != blockIdx });
+          };
+          lastErr := ?("Retry failed for block " # Nat.toText(blockIdx) # ": " # debug_show(e));
+        };
+      };
+    };
+
+    if (pending_topup_blocks.size() == 0) {
+      pending_topup_block_index := null;
+      pending_topup_target := null;
+      switch (lastErr) {
+        case (?message) #err(message);
+        case (null) #ok(totalCycles);
+      };
+    } else {
+      let (lastIdx, lastTarget) = pending_topup_blocks[pending_topup_blocks.size() - 1];
+      pending_topup_block_index := ?lastIdx;
+      pending_topup_target := ?lastTarget;
+      if (totalCycles > 0) { #ok(totalCycles) } else {
+        #err(switch (lastErr) { case (?m) m; case (null) "Retry failed" });
       };
     };
   };
@@ -5504,6 +5546,12 @@ shared persistent actor class Indexer () = this {
   };
 
   system func postupgrade() {
+    if (pending_topup_blocks.size() == 0) {
+      switch (pending_topup_block_index, pending_topup_target) {
+        case (?idx, ?t) { pending_topup_blocks := [(idx, t)] };
+        case (_, _) {};
+      };
+    };
     if (pending_rollbacks.size() == 0) {
       switch (pending_rollback_pool, pending_rollback_token, pending_rollback_amount) {
         case (?p, ?t, ?a) {
