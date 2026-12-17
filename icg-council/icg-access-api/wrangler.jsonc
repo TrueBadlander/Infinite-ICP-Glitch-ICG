@@ -1,0 +1,20 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "icg-whale-api",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-11-27",
+	"compatibility_flags": ["nodejs_compat"],
+	"observability": { "enabled": true },
+	"upload_source_maps": true,
+	"vars": {
+		"WHALE_THRESHOLD": "1000000000000000",
+		"AUTH_CANISTER_ID": "2hs7c-xaaaa-aaaaj-a7aoa-cai"
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "icg-whale-db",
+			"database_id": "48fbfb22-f88f-4eea-8bd7-91ec27079196"
+		}
+	]
+}

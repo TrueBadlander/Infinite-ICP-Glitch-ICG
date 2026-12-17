@@ -1,0 +1,20 @@
+node_modules/
+.mops/
+.dfx/
+.wrangler/
+dist/
+coverage/
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example
+*.pem
+*.key
+*.log
+*.tsbuildinfo
+.vscode/
+.DS_Store
+
+# Include this component's build configuration and public canister IDs.
+!icg-auth-canister/dfx.json
+!icg-auth-canister/canister_ids.json
