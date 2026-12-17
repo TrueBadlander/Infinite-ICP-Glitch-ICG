@@ -2803,6 +2803,10 @@ shared persistent actor class Indexer () = this {
                     // withdraw it. last_swap_timestamp is intentionally left
                     // unchanged so the next tick retries.
                     record_stranded_pool_funds(pool, icpCanisterId, icpReceived, icp_token_fee);
+                    if (team_fee_account != null) {
+                      let swapPct = if (needsCycleTopup) { 475 } else { 450 };
+                      pending_team_fee_balance += (icpReceived * 50) / swapPct;
+                    };
                     // The burn step was never reached; the next swap burns it first
                     pending_burn += burnAmountGross;
                   };
@@ -2813,6 +2817,10 @@ shared persistent actor class Indexer () = this {
                   let exText = Error.message(ex) # " (" # debug_show (Error.code(ex)) # ")";
                   if (postSwapStep == "withdraw") {
                     record_stranded_pool_funds(pool, icpCanisterId, icpReceived, icp_token_fee);
+                    if (team_fee_account != null) {
+                      let swapPct = if (needsCycleTopup) { 475 } else { 450 };
+                      pending_team_fee_balance += (icpReceived * 50) / swapPct;
+                    };
                     pending_burn += burnAmountGross; // burn step never reached
                     log_event(
                       #PoolWithdrawFailed({
@@ -3368,6 +3376,11 @@ shared persistent actor class Indexer () = this {
                       log_debug("Step 4i: Withdraw successful");
                       last_swap_timestamp := Time.now();
 
+                      if (direction == #ICGToICP and team_fee_account != null) {
+                        let teamICPShare = (icpReceived * 50) / 450;
+                        pending_team_fee_balance += teamICPShare;
+                      };
+
                       // Handle burn if needed
                       var burnNote : Text = if (burnNetAmount == 0) {
                         if (swap_burn_rate_percent == 0) {
@@ -3438,6 +3451,9 @@ shared persistent actor class Indexer () = this {
                       // unused balance. Record it so admin_retry_rollback() can
                       // withdraw it instead of leaving it stranded.
                       record_stranded_pool_funds(canisterIds.pool, canisterIds.icp, icpReceived, tokenOutFee);
+                      if (direction == #ICGToICP and team_fee_account != null) {
+                        pending_team_fee_balance += (icpReceived * 50) / 450;
+                      };
                       log_debug("=== swap [" # directionName # "] FAILED (Withdraw) ===");
                       #err("Withdraw failed: " # errorText);
                     };
