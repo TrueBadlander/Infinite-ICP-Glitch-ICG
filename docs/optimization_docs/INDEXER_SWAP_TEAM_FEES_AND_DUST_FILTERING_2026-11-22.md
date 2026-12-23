@@ -263,5 +263,5 @@ See [Local Indexer regression tests](../../tests/README.md#local-indexer-regress
 ## Related Reports
 
 - [Distribution payout hardening and reconciliation](DISTRIBUTION_PAYOUT_HARDENING_AND_IDEMPOTENCY_2026-11-12.md): holder transfer recovery and pending reward accounting.
-- [Upgrade scalability and wallet reward metrics](UPGRADE_SCALABILITY_AND_REWARD_METRICS_2026-11-12.md): persisted wallet totals, round metadata and net/gross reward metrics.
+- [Upgrade scalability and wallet reward metrics](<Upgrade scalability and wallet reward metrics.md>): persisted wallet totals, round metadata and net/gross reward metrics.
 - [Query and algorithm performance optimization](QUERY_AND_SYNC_PERFORMANCE_OPTIMIZATION_2026-10-23.md): cached account counts and sync behavior. Section 5 of this report updates the earlier zero-balance retention behavior.
