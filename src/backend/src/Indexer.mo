@@ -209,6 +209,7 @@ shared persistent actor class Indexer () = this {
   transient var token_topup_lock_expires : Int = 0;  // Lock to prevent concurrent top-up checks
   stable var pending_topup_block_index : ?Nat = null; // Block index of ICP transferred to CMC awaiting notification
   stable var pending_topup_target : ?Principal = null; // The target canister for the pending top-up
+  stable var pending_topup_blocks : [(Nat, Principal)] = [];
 
   stable var token_auto_topup_enabled : Bool = false; // Enable automatic token cycle top-up
   stable var token_canister_id : ?Principal = null; // ICG token canister ID for cycle monitoring
@@ -234,10 +235,14 @@ shared persistent actor class Indexer () = this {
   stable var compounder_vaults : [Principal] = [];
   
   // === Pending Swap Rollback for recovery ===
+  // Retained for migration from the legacy singleton recovery record.
   stable var pending_rollback_pool : ?Principal = null; // Pool canister with stranded funds
   stable var pending_rollback_token : ?Principal = null; // Token type to withdraw
   stable var pending_rollback_amount : ?Nat = null; // Amount stranded in pool
   stable var pending_rollback_fee : ?Nat = null; // Fee for withdrawal
+  stable var pending_rollbacks : [(Principal, Principal, Nat, Nat)] = []; // (pool, token, amount, fee)
+  stable var pending_deposit_entries : [(Principal, Principal, Nat, Nat)] = []; // (pool, token, amount, fee) awaiting pool.deposit
+  transient var recovery_in_progress : Bool = false;
   
   // Distribution Snapshot (comprehensive history) - using Types from Types.mo
   public type DistributionSnapshot = Types.DistributionSnapshot;
@@ -1906,6 +1911,7 @@ shared persistent actor class Indexer () = this {
         // [FIX]: Persist block index before the notify await to prevent loss on traps
         pending_topup_block_index := ?idx;
         pending_topup_target := ?targetCanister;
+        pending_topup_blocks := Array.append(pending_topup_blocks, [(idx, targetCanister)]);
 
         log_debug("[Cycles] ICP transfer successful. Block: " # Nat.toText(idx));
         idx;
@@ -1928,16 +1934,24 @@ shared persistent actor class Indexer () = this {
     
     switch (notifyResult) {
       case (#Ok(cycles)) {
-        // [FIX]: Clear pending states on success
+        // [FIX]: Clear pending states on success and prevent double-counting if concurrently confirmed
+        var wasPending = false;
+        for ((b, _) in pending_topup_blocks.vals()) {
+          if (b == blockIndex) { wasPending := true };
+        };
         pending_topup_block_index := null;
         pending_topup_target := null;
+        pending_topup_blocks := Array.filter<(Nat, Principal)>(pending_topup_blocks, func((b, _)) { b != blockIndex });
+
         // Result is just the cycles amount (Nat), not a record
         log_debug("[Cycles] SUCCESS! Cycles deposited: " # Nat.toText(cycles));
         
-        // Update tracking
-        total_cycles_deposited += cycles;
-        last_topup_timestamp := Time.now();
-        cycle_topup_count += 1;
+        // Update tracking (only if not already counted by a concurrent retry)
+        if (wasPending) {
+          total_cycles_deposited += cycles;
+          cycle_topup_count += 1;
+          last_topup_timestamp := Time.now();
+        };
         
         log_event(
           #CycleTopupCompleted({
@@ -1973,32 +1987,64 @@ shared persistent actor class Indexer () = this {
   // Admin function to retry a failed notify_top_up using saved block index
   public shared ({ caller }) func admin_retry_pending_topup() : async Result.Result<Nat, Text> {
     assert_owner(caller);
-    let blockIdx = switch (pending_topup_block_index) {
-      case (null) return #err("No pending top-up to retry");
-      case (?idx) idx;
-    };
-    let target = switch (pending_topup_target) {
-      case (null) return #err("No pending target canister");
-      case (?t) t;
-    };
-    
-    let cmc : Types.CyclesManagementCanister = actor(Types.CMC_CANISTER_ID);
-    
-    // Attempt notify_top_up again
-    let result = await cmc.notify_top_up({
-      block_index = Nat64.fromNat(blockIdx);
-      canister_id = target;
-    });
-    
-    switch (result) {
-      case (#Ok(cycles)) {
-        pending_topup_block_index := null;
-        pending_topup_target := null;
-        total_cycles_deposited += cycles;
-        #ok(cycles);
+    if (pending_topup_blocks.size() == 0) {
+      switch (pending_topup_block_index, pending_topup_target) {
+        case (?idx, ?t) { pending_topup_blocks := [(idx, t)] };
+        case (_, _) return #err("No pending top-up to retry");
       };
-      case (#Err(e)) {
-        #err("Retry failed: " # debug_show(e));
+    };
+    let cmc : Types.CyclesManagementCanister = actor(Types.CMC_CANISTER_ID);
+    let snapshot = pending_topup_blocks;
+    var totalCycles : Nat = 0;
+    var lastErr : ?Text = null;
+
+    for ((blockIdx, target) in snapshot.vals()) {
+      let result = await cmc.notify_top_up({
+        block_index = Nat64.fromNat(blockIdx);
+        canister_id = target;
+      });
+      switch (result) {
+        case (#Ok(cycles)) {
+          var wasPending = false;
+          for ((b, _) in pending_topup_blocks.vals()) {
+            if (b == blockIdx) { wasPending := true };
+          };
+          if (wasPending) {
+            pending_topup_blocks := Array.filter<(Nat, Principal)>(pending_topup_blocks, func((b, _)) { b != blockIdx });
+            total_cycles_deposited += cycles;
+            totalCycles += cycles;
+            cycle_topup_count += 1;
+            last_topup_timestamp := Time.now();
+          };
+        };
+        case (#Err(e)) {
+          let isPermanent = switch (e) {
+            case (#Refunded(_)) true;
+            case (#TransactionTooOld(_)) true;
+            case (#InvalidTransaction(_)) true;
+            case (_) false;
+          };
+          if (isPermanent) {
+            pending_topup_blocks := Array.filter<(Nat, Principal)>(pending_topup_blocks, func((b, _)) { b != blockIdx });
+          };
+          lastErr := ?("Retry failed for block " # Nat.toText(blockIdx) # ": " # debug_show(e));
+        };
+      };
+    };
+
+    if (pending_topup_blocks.size() == 0) {
+      pending_topup_block_index := null;
+      pending_topup_target := null;
+      switch (lastErr) {
+        case (?message) #err(message);
+        case (null) #ok(totalCycles);
+      };
+    } else {
+      let (lastIdx, lastTarget) = pending_topup_blocks[pending_topup_blocks.size() - 1];
+      pending_topup_block_index := ?lastIdx;
+      pending_topup_target := ?lastTarget;
+      if (totalCycles > 0) { #ok(totalCycles) } else {
+        #err(switch (lastErr) { case (?m) m; case (null) "Retry failed" });
       };
     };
   };
@@ -2294,23 +2340,12 @@ shared persistent actor class Indexer () = this {
       return; // Not time yet
     };
 
-    // Auto-retry any pending rollback from a previous failed withdraw.
-    // If a prior swap succeeded but the ICP withdraw failed, the ICP sits in the
-    // pool's unused balance. Attempt recovery silently on every tick until it clears.
-    // This runs before the new swap so recovered ICP joins this round's distribution.
-    // NOTE: calls execute_swap_rollback directly (not admin_retry_rollback) because the
-    // timer has no external caller, so assert_owner in the public function would trap.
-    switch (pending_rollback_pool, pending_rollback_token, pending_rollback_amount) {
-      case (?pool, ?token, ?amount) {
-        // Always use current icp_token_fee — the stored fee may be stale (e.g. captured
-        // when the fee was misconfigured, causing the original failure).
-        ignore await execute_swap_rollback(pool, token, amount, icp_token_fee);
-      };
-      case _ {};
-    };
+    // Timer and owner retries share a lock across both recovery stages.
+    // Recover before the new swap so returned ICP joins this round's distribution.
+    ignore await retry_pending_recoveries();
 
-    // Validate the configuration before any funds move. get_canister_ids() also covers the
-    // ICP ledger id used by the withdraw in Step 4. No await has happened yet, so this event is kept.
+    // Validate configuration before moving new swap funds, including the ICP
+    // ledger used by the withdrawal in Step 4.
     let canisterIds = switch (get_canister_ids()) {
       case (#ok(ids)) ids;
       case (#err(msg)) {
@@ -2511,11 +2546,15 @@ shared persistent actor class Indexer () = this {
 
         // Step 2: Deposit to pool (credits internal balance)
         let poolSvc : SwapPool = actor (Principal.toText(pool));
-        let depositResult = await poolSvc.deposit({
-          fee = icg_token_fee;
-          token = Principal.toText(token);
-          amount = swapNetAmount;
-        });
+        let depositResult : SwapPoolResult = try {
+          await poolSvc.deposit({
+            fee = icg_token_fee;
+            token = Principal.toText(token);
+            amount = swapNetAmount;
+          });
+        } catch (ex) {
+          #err(#InternalError(Error.message(ex)));
+        };
 
         switch (depositResult) {
           case (#ok(_)) {
@@ -2808,6 +2847,10 @@ shared persistent actor class Indexer () = this {
                     // withdraw it. last_swap_timestamp is intentionally left
                     // unchanged so the next tick retries.
                     record_stranded_pool_funds(pool, icpCanisterId, icpReceived, icp_token_fee);
+                    if (team_fee_account != null) {
+                      let swapPct = if (needsCycleTopup) { 475 } else { 450 };
+                      pending_team_fee_balance += (icpReceived * 50) / swapPct;
+                    };
                     // The burn step was never reached; the next swap burns it first
                     pending_burn += burnAmountGross;
                   };
@@ -2818,6 +2861,10 @@ shared persistent actor class Indexer () = this {
                   let exText = Error.message(ex) # " (" # debug_show (Error.code(ex)) # ")";
                   if (postSwapStep == "withdraw") {
                     record_stranded_pool_funds(pool, icpCanisterId, icpReceived, icp_token_fee);
+                    if (team_fee_account != null) {
+                      let swapPct = if (needsCycleTopup) { 475 } else { 450 };
+                      pending_team_fee_balance += (icpReceived * 50) / swapPct;
+                    };
                     pending_burn += burnAmountGross; // burn step never reached
                     log_event(
                       #PoolWithdrawFailed({
@@ -2889,6 +2936,7 @@ shared persistent actor class Indexer () = this {
               ?("ICG amount: " # Nat.toText(swapNetAmount)),
               null
             );
+            record_stranded_pool_funds_with_stage(pool, token, swapNetAmount, icg_token_fee, true);
           };
         };
       };
@@ -2903,6 +2951,68 @@ shared persistent actor class Indexer () = this {
     };
   };
 
+  private func upsert_deposit_entry(pool : Principal, token : Principal, amount : Nat, fee : Nat) {
+    var found = false;
+    let updated = Buffer.Buffer<(Principal, Principal, Nat, Nat)>(pending_deposit_entries.size() + 1);
+    for ((p, t, a, f) in pending_deposit_entries.vals()) {
+      if (p == pool and t == token) {
+        updated.add((p, t, a + amount, fee));
+        found := true;
+      } else {
+        updated.add((p, t, a, f));
+      };
+    };
+    if (not found) {
+      updated.add((pool, token, amount, fee));
+    };
+    pending_deposit_entries := Buffer.toArray(updated);
+  };
+
+  private func subtract_deposit_entry(pool : Principal, token : Principal, amount : Nat) {
+    let updated = Buffer.Buffer<(Principal, Principal, Nat, Nat)>(pending_deposit_entries.size());
+    for ((p, t, a, f) in pending_deposit_entries.vals()) {
+      if (p == pool and t == token) {
+        if (a > amount) {
+          updated.add((p, t, a - amount, f));
+        };
+      } else {
+        updated.add((p, t, a, f));
+      };
+    };
+    pending_deposit_entries := Buffer.toArray(updated);
+  };
+
+  private func subtract_pending_rollback_amount(pool : Principal, token : Principal, recovered : Nat) {
+    let updated = Buffer.Buffer<(Principal, Principal, Nat, Nat)>(pending_rollbacks.size());
+    for ((p, t, a, f) in pending_rollbacks.vals()) {
+      if (p == pool and t == token) {
+        if (a > recovered) {
+          updated.add((p, t, a - recovered, f));
+        };
+      } else {
+        updated.add((p, t, a, f));
+      };
+    };
+    pending_rollbacks := Buffer.toArray(updated);
+  };
+
+  private func upsert_pending_rollback(pool : Principal, token : Principal, amount : Nat, fee : Nat) {
+    var found = false;
+    let updated = Buffer.Buffer<(Principal, Principal, Nat, Nat)>(pending_rollbacks.size() + 1);
+    for ((p, t, a, f) in pending_rollbacks.vals()) {
+      if (p == pool and t == token) {
+        updated.add((p, t, a + amount, fee));
+        found := true;
+      } else {
+        updated.add((p, t, a, f));
+      };
+    };
+    if (not found) {
+      updated.add((pool, token, amount, fee));
+    };
+    pending_rollbacks := Buffer.toArray(updated);
+  };
+
   // Helper function to recover stranded funds that are stuck in the ICP Pool if a swap fails
   // Record tokens left in the pool's unused balance after a swap succeeded but
   // the follow-up withdraw failed. Without this, the ICP is invisible to
@@ -2910,24 +3020,69 @@ shared persistent actor class Indexer () = this {
   // If a pending record already exists for the same pool and token, the
   // amounts are summed so repeated failures do not overwrite each other.
   private func record_stranded_pool_funds(pool : Principal, token : Principal, amount : Nat, fee : Nat) : () {
-    let samePool = switch (pending_rollback_pool) { case (?p) p == pool; case (null) false };
-    let sameToken = switch (pending_rollback_token) { case (?t) t == token; case (null) false };
-    let previous = switch (pending_rollback_amount) { case (?a) a; case (null) 0 };
-    let total = if (samePool and sameToken) { previous + amount } else { amount };
+    record_stranded_pool_funds_with_stage(pool, token, amount, fee, false);
+  };
 
-    pending_rollback_pool := ?pool;
-    pending_rollback_token := ?token;
-    pending_rollback_amount := ?total;
-    pending_rollback_fee := ?fee;
+  private func record_stranded_pool_funds_with_stage(pool : Principal, token : Principal, amount : Nat, fee : Nat, needsDeposit : Bool) : () {
+    if (needsDeposit) {
+      upsert_deposit_entry(pool, token, amount, fee);
+      log_event(
+        #RollbackFailed({ pool = Principal.toText(pool); amount = amount }),
+        ?("Deposit failed after ledger transfer. Funds stranded in pool deposit subaccount. Use admin_retry_rollback() to deposit and withdraw."),
+        null,
+      );
+      return;
+    };
+
+    upsert_pending_rollback(pool, token, amount, fee);
 
     log_event(
-      #RollbackFailed({ pool = Principal.toText(pool); amount = total }),
+      #RollbackFailed({ pool = Principal.toText(pool); amount = amount }),
       ?("Withdraw failed after a successful swap. Funds stranded in pool unused balance. Use admin_retry_rollback() to recover."),
       null,
     );
   };
 
+  private func execute_deposit_recovery(pool : Principal, token : Principal, amount : Nat, fee : Nat, isRetry : Bool) : async () {
+    let poolSvc : SwapPool = actor (Principal.toText(pool));
+    let depRes : SwapPoolResult = try {
+      await poolSvc.deposit({
+        fee = fee;
+        token = Principal.toText(token);
+        amount = amount;
+      });
+    } catch (ex) {
+      #err(#InternalError(Error.message(ex)));
+    };
+    switch (depRes) {
+      case (#ok(_)) {
+        let creditedAmt = if (amount > fee) { amount - fee } else { 0 };
+        if (isRetry) {
+          subtract_deposit_entry(pool, token, amount);
+        };
+        if (creditedAmt > 0) {
+          upsert_pending_rollback(pool, token, creditedAmt, fee);
+          await execute_swap_rollback_with_mode(pool, token, creditedAmt, fee, true);
+        };
+      };
+      case (#err(_)) {
+        if (not isRetry) {
+          upsert_deposit_entry(pool, token, amount, fee);
+        };
+        log_event(
+          #RollbackFailed({ pool = Principal.toText(pool); amount = amount }),
+          ?("CRITICAL: Deposit recovery failed. Funds still in deposit subaccount. Use admin_retry_rollback() to retry."),
+          null,
+        );
+      };
+    };
+  };
+
   private func execute_swap_rollback(pool : Principal, token : Principal, amount : Nat, fee : Nat) : async () {
+    await execute_swap_rollback_with_mode(pool, token, amount, fee, false);
+  };
+
+  private func execute_swap_rollback_with_mode(pool : Principal, token : Principal, amount : Nat, fee : Nat, isRetry : Bool) : async () {
     log_debug("Initiating Rollback: withdrawing " # Nat.toText(amount) # " stranded tokens...");
 
     log_event(
@@ -2942,20 +3097,23 @@ shared persistent actor class Indexer () = this {
     );
 
     let poolSvc : SwapPool = actor (Principal.toText(pool));
-
-    let rollbackResult = await poolSvc.withdraw({
-      fee = fee;
-      token = Principal.toText(token);
-      amount = amount;
-    });
+    let rollbackResult : SwapPoolResult = try {
+      await poolSvc.withdraw({
+        fee = fee;
+        token = Principal.toText(token);
+        amount = amount;
+      });
+    } catch (ex) {
+      #err(#InternalError(Error.message(ex)));
+    };
 
     switch (rollbackResult) {
       case (#ok(_)) {
-        // [FIX]: Clear pending rollback state on success
-        pending_rollback_pool := null;
-        pending_rollback_token := null;
-        pending_rollback_amount := null;
-        pending_rollback_fee := null;
+        // Only subtract from pending_rollbacks when retrying an existing stored entry.
+        // A successful fresh rollback was never added to pending_rollbacks.
+        if (isRetry) {
+          subtract_pending_rollback_amount(pool, token, amount);
+        };
 
         log_event(
           #RollbackCompleted({
@@ -2968,11 +3126,11 @@ shared persistent actor class Indexer () = this {
         log_debug("Rollback successful: Tokens safely returned to wallet.");
       };
       case (#err(_)) {
-        // [FIX]: Persist rollback state so Admin can retry via admin_retry_rollback()
-        pending_rollback_pool := ?pool;
-        pending_rollback_token := ?token;
-        pending_rollback_amount := ?amount;
-        pending_rollback_fee := ?fee;
+        // A retry already has a queued liability. Only new failures add debt.
+        // Never restore the retired singleton from an asynchronous response.
+        if (not isRetry) {
+          upsert_pending_rollback(pool, token, amount, fee);
+        };
 
         log_event(
           #RollbackFailed({ pool = Principal.toText(pool); amount = amount }),
@@ -2983,37 +3141,42 @@ shared persistent actor class Indexer () = this {
     };
   };
 
-  // Admin function to manually retry a failed swap rollback
+  private func retry_pending_recoveries() : async Result.Result<Text, Text> {
+    if (recovery_in_progress) return #err("Recovery already in progress");
+    if (pending_deposit_entries.size() == 0 and pending_rollbacks.size() == 0) {
+      return #err("No pending rollback to retry");
+    };
+    recovery_in_progress := true;
+    try {
+      let depItems = pending_deposit_entries;
+      for ((p, t, a, _) in depItems.vals()) {
+        let tokenFee = if (token_canister == ?t) { icg_token_fee } else { icp_token_fee };
+        try {
+          await execute_deposit_recovery(p, t, a, tokenFee, true);
+        } catch (_) {};
+      };
+      let items = pending_rollbacks;
+      for ((p, t, a, _) in items.vals()) {
+        let tokenFee = if (token_canister == ?t) { icg_token_fee } else { icp_token_fee };
+        try {
+          await execute_swap_rollback_with_mode(p, t, a, tokenFee, true);
+        } catch (_) {};
+      };
+      let remainingCount = pending_deposit_entries.size() + pending_rollbacks.size();
+      if (remainingCount == 0) {
+        #ok("Rollback retry successful: funds recovered.")
+      } else {
+        #err("Rollback retry failed again for " # Nat.toText(remainingCount) # " pending entries.")
+      };
+    } finally {
+      recovery_in_progress := false;
+    };
+  };
+
+  // Admin function to manually retry a failed swap rollback.
   public shared ({ caller }) func admin_retry_rollback() : async Result.Result<Text, Text> {
     assert_owner(caller);
-
-    let pool = switch (pending_rollback_pool) {
-      case (null) return #err("No pending rollback to retry");
-      case (?p) p;
-    };
-
-    let token = switch (pending_rollback_token) {
-      case (null) return #err("No pending rollback token");
-      case (?t) t;
-    };
-
-    let amount = switch (pending_rollback_amount) {
-      case (null) return #err("No pending rollback amount");
-      case (?a) a;
-    };
-
-    // Always use the current icp_token_fee, not the stored one.
-    // pending_rollback_fee captured the fee at failure time (which may have been wrong).
-    // Retrying with that stale value would fail again for the same reason.
-    let fee = icp_token_fee;
-
-    await execute_swap_rollback(pool, token, amount, fee);
-
-    if (pending_rollback_pool == null) {
-      #ok("Rollback retry successful: funds recovered.")
-    } else {
-      #err("Rollback retry failed again. Funds still stranded in pool: " # Principal.toText(pool))
-    };
+    await retry_pending_recoveries();
   };
 
   // Manual tick (call from a scheduler every minute)
@@ -3210,11 +3373,15 @@ shared persistent actor class Indexer () = this {
 
           // Step 2: Deposit to pool (credits internal balance)
           log_debug("Step 4d: Depositing " # Nat.toText(swapNetAmount) # " ICG to pool...");
-          let depositResult = await poolSvc.deposit({
-            fee = tokenInFee;
-            token = Principal.toText(tokenInCanister);
-            amount = swapNetAmount;
-          });
+          let depositResult : SwapPoolResult = try {
+            await poolSvc.deposit({
+              fee = tokenInFee;
+              token = Principal.toText(tokenInCanister);
+              amount = swapNetAmount;
+            });
+          } catch (ex) {
+            #err(#InternalError(Error.message(ex)));
+          };
 
           switch (depositResult) {
             case (#ok(_)) {
@@ -3238,16 +3405,25 @@ shared persistent actor class Indexer () = this {
 
                   // Step 4: Withdraw ICP to indexer
                   log_debug("Step 4h: Withdrawing " # Nat.toText(icpReceived) # " ICP from pool...");
-                  let withdrawResult = await poolSvc.withdraw({
-                    fee = tokenOutFee;
-                    token = Principal.toText(canisterIds.icp);
-                    amount = icpReceived;
-                  });
+                  let withdrawResult : SwapPoolResult = try {
+                    await poolSvc.withdraw({
+                      fee = tokenOutFee;
+                      token = Principal.toText(canisterIds.icp);
+                      amount = icpReceived;
+                    });
+                  } catch (ex) {
+                    #err(#InternalError(Error.message(ex)));
+                  };
 
                   switch (withdrawResult) {
                     case (#ok(_)) {
                       log_debug("Step 4i: Withdraw successful");
                       last_swap_timestamp := Time.now();
+
+                      if (direction == #ICGToICP and team_fee_account != null) {
+                        let teamICPShare = (icpReceived * 50) / 450;
+                        pending_team_fee_balance += teamICPShare;
+                      };
 
                       // Handle burn if needed
                       var burnNote : Text = if (burnNetAmount == 0) {
@@ -3319,6 +3495,9 @@ shared persistent actor class Indexer () = this {
                       // unused balance. Record it so admin_retry_rollback() can
                       // withdraw it instead of leaving it stranded.
                       record_stranded_pool_funds(canisterIds.pool, canisterIds.icp, icpReceived, tokenOutFee);
+                      if (direction == #ICGToICP and team_fee_account != null) {
+                        pending_team_fee_balance += (icpReceived * 50) / 450;
+                      };
                       log_debug("=== swap [" # directionName # "] FAILED (Withdraw) ===");
                       #err("Withdraw failed: " # errorText);
                     };
@@ -3347,6 +3526,7 @@ shared persistent actor class Indexer () = this {
                 ?("Manual swap " # directionName # " failed at deposit step"),
                 ?caller
               );
+              record_stranded_pool_funds_with_stage(canisterIds.pool, tokenInCanister, swapNetAmount, tokenInFee, true);
               log_debug("=== swap [" # directionName # "] FAILED (Deposit) ===");
               #err("Deposit failed: " # errorText);
             };
@@ -3397,25 +3577,33 @@ shared persistent actor class Indexer () = this {
             # ", tokenOutFee: " # Nat.toText(tokenOutFee)
           );
 
-          let swapResult = await poolSvc.depositFromAndSwap(
-            {
-              tokenInFee = tokenInFee;
-              amountIn = amountInText;
-              zeroForOne = zeroForOne;
-              amountOutMinimum = amountOutMinText;
-              tokenOutFee = tokenOutFee;
-            } : DepositAndSwapArgs
-          );
+          let swapResult : SwapPoolResult = try {
+            await poolSvc.depositFromAndSwap(
+              {
+                tokenInFee = tokenInFee;
+                amountIn = amountInText;
+                zeroForOne = zeroForOne;
+                amountOutMinimum = amountOutMinText;
+                tokenOutFee = tokenOutFee;
+              } : DepositAndSwapArgs
+            );
+          } catch (ex) {
+            #err(#InternalError(Error.message(ex)));
+          };
 
           log_debug("Swap result received");
           switch (swapResult) {
             case (#ok(txIdOrAmount)) {
               log_debug("Swap SUCCESS! TxID/Amount: " # Nat.toText(txIdOrAmount));
-              let withdrawResult = await poolSvc.withdraw({
-                fee = tokenOutFee;
-                token = Principal.toText(canisterIds.token);
-                amount = txIdOrAmount;
-              });
+              let withdrawResult : SwapPoolResult = try {
+                await poolSvc.withdraw({
+                  fee = tokenOutFee;
+                  token = Principal.toText(canisterIds.token);
+                  amount = txIdOrAmount;
+                });
+              } catch (ex) {
+                #err(#InternalError(Error.message(ex)));
+              };
               switch (withdrawResult) {
                 case (#ok(_)) {
                   last_swap_timestamp := Time.now();
@@ -5435,6 +5623,27 @@ shared persistent actor class Indexer () = this {
   };
 
   system func postupgrade() {
+    if (pending_topup_blocks.size() == 0) {
+      switch (pending_topup_block_index, pending_topup_target) {
+        case (?idx, ?t) { pending_topup_blocks := [(idx, t)] };
+        case (_, _) {};
+      };
+    };
+    if (pending_rollbacks.size() == 0) {
+      switch (pending_rollback_pool, pending_rollback_token, pending_rollback_amount) {
+        case (?p, ?t, ?a) {
+          let f = switch (pending_rollback_fee) { case (?fee) fee; case (null) icp_token_fee };
+          pending_rollbacks := [(p, t, a, f)];
+        };
+        case (_, _, _) {};
+      };
+    };
+    // Consume the legacy record once; the queues are authoritative from here on.
+    pending_rollback_pool := null;
+    pending_rollback_token := null;
+    pending_rollback_amount := null;
+    pending_rollback_fee := null;
+
     balances := HashMap.fromIter<Account, Nat>(
       Iter.fromArray(balances_snapshot),
       balances_snapshot.size(),
