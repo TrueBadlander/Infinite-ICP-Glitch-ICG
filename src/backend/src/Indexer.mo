@@ -242,6 +242,7 @@ shared persistent actor class Indexer () = this {
   stable var pending_rollback_fee : ?Nat = null; // Fee for withdrawal
   stable var pending_rollbacks : [(Principal, Principal, Nat, Nat)] = []; // (pool, token, amount, fee)
   stable var pending_deposit_entries : [(Principal, Principal, Nat, Nat)] = []; // (pool, token, amount, fee) awaiting pool.deposit
+  stable var pending_deposit_tx_ids : [(Principal, Principal, Nat, Nat)] = []; // (pool, token, txId, amount)
   transient var recovery_in_progress : Bool = false;
   
   // Distribution Snapshot (comprehensive history) - using Types from Types.mo
@@ -366,6 +367,16 @@ shared persistent actor class Indexer () = this {
   type GetTransactionsResponse = Types.GetTransactionsResponse;
   type Token = Types.Token;
   type SwapPool = Types.SwapPool;
+  type PoolBalanceProbe = actor {
+    metadata : shared query () -> async {
+      #ok : { token0 : { address : Text }; token1 : { address : Text } };
+      #err : SwapPoolError;
+    };
+    getUserUnusedBalance : shared query Principal -> async {
+      #ok : { balance0 : Nat; balance1 : Nat };
+      #err : SwapPoolError;
+    };
+  };
   type DepositAndSwapArgs = Types.DepositAndSwapArgs;
   type SwapArgs = Types.SwapArgs;
   type DepositArgs = Types.DepositArgs;
@@ -498,6 +509,7 @@ shared persistent actor class Indexer () = this {
     #admin_remove_reward_excluded_account : () -> Principal;
     #get_reward_excluded_accounts : () -> ();
     #get_distribution_stats : () -> ();
+    #get_pending_recoveries : () -> ();
   }) : Bool {
     switch (method) {
       case (#status _) true;
@@ -529,6 +541,7 @@ shared persistent actor class Indexer () = this {
       case (#calculate_estimated_rewards _) true;
       case (#get_registered_compounder_vaults _) true;
       case (#get_distribution_stats _) true;
+      case (#get_pending_recoveries _) true;
       case _ false;
     };
   };
@@ -565,6 +578,7 @@ shared persistent actor class Indexer () = this {
       #calculate_estimated_rewards : () -> (Nat, Nat, Nat);
       #get_registered_compounder_vaults : () -> ();
       #get_distribution_stats : () -> ();
+      #get_pending_recoveries : () -> ();
 
       // ---- update methods ----
       #fetch_and_analyze : () -> ();
@@ -2544,6 +2558,10 @@ shared persistent actor class Indexer () = this {
       case (#Ok(txId)) {
         log_debug("Step 1: Transferred " # Nat.toText(swapNetAmount) # " ICG to pool subaccount, txId: " # Nat.toText(txId));
 
+        // Journal the ledger transfer BEFORE calling pool.deposit so lost replies or traps stay recoverable.
+        upsert_deposit_entry(pool, token, swapNetAmount, icg_token_fee);
+        record_deposit_tx_id(pool, token, txId, swapNetAmount);
+
         // Step 2: Deposit to pool (credits internal balance)
         let poolSvc : SwapPool = actor (Principal.toText(pool));
         let depositResult : SwapPoolResult = try {
@@ -2558,6 +2576,8 @@ shared persistent actor class Indexer () = this {
 
         switch (depositResult) {
           case (#ok(_)) {
+            subtract_deposit_entry(pool, token, swapNetAmount);
+            remove_deposit_tx_id(pool, token, txId);
             log_debug("Step 2: Deposit credited to pool balance");
 
             // Step 3: Execute swap (deduct deposit fee because pool credits amount - fee)
@@ -2933,10 +2953,14 @@ shared persistent actor class Indexer () = this {
             };
             log_event(
               #SwapFailed({ error = "Step 2 deposit failed: " # depositError }),
-              ?("ICG amount: " # Nat.toText(swapNetAmount)),
+              ?("ICG amount: " # Nat.toText(swapNetAmount) # ", txId: " # Nat.toText(txId)),
               null
             );
-            record_stranded_pool_funds_with_stage(pool, token, swapNetAmount, icg_token_fee, true);
+            log_event(
+              #RollbackFailed({ pool = Principal.toText(pool); amount = swapNetAmount }),
+              ?("Deposit outcome uncertain or failed after ledger transfer (txId: " # Nat.toText(txId) # "). Journaled for admin_retry_rollback()."),
+              null,
+            );
           };
         };
       };
@@ -2949,6 +2973,24 @@ shared persistent actor class Indexer () = this {
         );
       };
     };
+  };
+
+  private func record_deposit_tx_id(pool : Principal, token : Principal, txId : Nat, amount : Nat) {
+    pending_deposit_tx_ids := Array.append(pending_deposit_tx_ids, [(pool, token, txId, amount)]);
+  };
+
+  private func remove_deposit_tx_id(pool : Principal, token : Principal, txId : Nat) {
+    pending_deposit_tx_ids := Array.filter<(Principal, Principal, Nat, Nat)>(
+      pending_deposit_tx_ids,
+      func((p, t, id, _)) { not (p == pool and t == token and id == txId) },
+    );
+  };
+
+  private func clear_deposit_tx_ids_for(pool : Principal, token : Principal) {
+    pending_deposit_tx_ids := Array.filter<(Principal, Principal, Nat, Nat)>(
+      pending_deposit_tx_ids,
+      func((p, t, _, _)) { not (p == pool and t == token) },
+    );
   };
 
   private func upsert_deposit_entry(pool : Principal, token : Principal, amount : Nat, fee : Nat) {
@@ -3043,8 +3085,50 @@ shared persistent actor class Indexer () = this {
     );
   };
 
+  private func query_pool_unused_balance(pool : Principal, token : Principal) : async ?Nat {
+    let poolProbe : PoolBalanceProbe = actor (Principal.toText(pool));
+    let tokenText = Principal.toText(token);
+    try {
+      let meta = await poolProbe.metadata();
+      let balRes = await poolProbe.getUserUnusedBalance(Principal.fromActor(this));
+      switch (meta, balRes) {
+        case (#ok(m), #ok(b)) {
+          if (m.token0.address == tokenText) {
+            ?b.balance0;
+          } else if (m.token1.address == tokenText) {
+            ?b.balance1;
+          } else {
+            null;
+          };
+        };
+        case (_, _) null;
+      };
+    } catch (_) {
+      null;
+    };
+  };
+
   private func execute_deposit_recovery(pool : Principal, token : Principal, amount : Nat, fee : Nat, isRetry : Bool) : async () {
     let poolSvc : SwapPool = actor (Principal.toText(pool));
+    let creditedAmt = if (amount > fee) { amount - fee } else { 0 };
+
+    // Reconcile whether pool.deposit already credited the pool's internal balance
+    // (e.g. if the reply was lost or timed out).
+    let alreadyCredited = switch (await query_pool_unused_balance(pool, token)) {
+      case (?unusedBal) unusedBal >= creditedAmt and creditedAmt > 0;
+      case (null) false;
+    };
+
+    if (alreadyCredited) {
+      if (isRetry) {
+        subtract_deposit_entry(pool, token, amount);
+        clear_deposit_tx_ids_for(pool, token);
+      };
+      upsert_pending_rollback(pool, token, creditedAmt, fee);
+      await execute_swap_rollback_with_mode(pool, token, creditedAmt, fee, true);
+      return;
+    };
+
     let depRes : SwapPoolResult = try {
       await poolSvc.deposit({
         fee = fee;
@@ -3056,9 +3140,9 @@ shared persistent actor class Indexer () = this {
     };
     switch (depRes) {
       case (#ok(_)) {
-        let creditedAmt = if (amount > fee) { amount - fee } else { 0 };
         if (isRetry) {
           subtract_deposit_entry(pool, token, amount);
+          clear_deposit_tx_ids_for(pool, token);
         };
         if (creditedAmt > 0) {
           upsert_pending_rollback(pool, token, creditedAmt, fee);
@@ -3177,6 +3261,19 @@ shared persistent actor class Indexer () = this {
   public shared ({ caller }) func admin_retry_rollback() : async Result.Result<Text, Text> {
     assert_owner(caller);
     await retry_pending_recoveries();
+  };
+
+  public shared query ({ caller }) func get_pending_recoveries() : async {
+    deposits : [(Principal, Principal, Nat, Nat)];
+    depositTxIds : [(Principal, Principal, Nat, Nat)];
+    withdrawals : [(Principal, Principal, Nat, Nat)];
+  } {
+    guard_query(caller);
+    {
+      deposits = pending_deposit_entries;
+      depositTxIds = pending_deposit_tx_ids;
+      withdrawals = pending_rollbacks;
+    };
   };
 
   // Manual tick (call from a scheduler every minute)
@@ -3371,6 +3468,10 @@ shared persistent actor class Indexer () = this {
         case (#Ok(txId)) {
           log_debug("Step 4c: Transferred ICG to pool subaccount, txId: " # Nat.toText(txId));
 
+          // Journal the ledger transfer BEFORE calling pool.deposit so lost replies or traps stay recoverable.
+          upsert_deposit_entry(canisterIds.pool, tokenInCanister, swapNetAmount, tokenInFee);
+          record_deposit_tx_id(canisterIds.pool, tokenInCanister, txId, swapNetAmount);
+
           // Step 2: Deposit to pool (credits internal balance)
           log_debug("Step 4d: Depositing " # Nat.toText(swapNetAmount) # " ICG to pool...");
           let depositResult : SwapPoolResult = try {
@@ -3385,6 +3486,8 @@ shared persistent actor class Indexer () = this {
 
           switch (depositResult) {
             case (#ok(_)) {
+              subtract_deposit_entry(canisterIds.pool, tokenInCanister, swapNetAmount);
+              remove_deposit_tx_id(canisterIds.pool, tokenInCanister, txId);
               log_debug("Step 4e: Deposit successful");
 
               // Step 3: Execute swap
@@ -3523,10 +3626,14 @@ shared persistent actor class Indexer () = this {
               log_error("Deposit ERROR: " # errorText);
               log_event(
                 #SwapFailed({ error = "Deposit failed: " # errorText }),
-                ?("Manual swap " # directionName # " failed at deposit step"),
+                ?("Manual swap " # directionName # " failed at deposit step (txId: " # Nat.toText(txId) # ")"),
                 ?caller
               );
-              record_stranded_pool_funds_with_stage(canisterIds.pool, tokenInCanister, swapNetAmount, tokenInFee, true);
+              log_event(
+                #RollbackFailed({ pool = Principal.toText(canisterIds.pool); amount = swapNetAmount }),
+                ?("Deposit outcome uncertain or failed after ledger transfer (txId: " # Nat.toText(txId) # "). Journaled for admin_retry_rollback()."),
+                null,
+              );
               log_debug("=== swap [" # directionName # "] FAILED (Deposit) ===");
               #err("Deposit failed: " # errorText);
             };
