@@ -23,6 +23,7 @@ Distribution snapshots and paged events make the rounds and swap outcomes inspec
 - `src/backend/src/Token.mo` — ICG token canister.
 - `src/backend/src/Indexer.mo` — balance tracking, swaps, and reward distribution.
 - `canisters/icg_ledger.did` — token Candid interface.
+- [`icg-council/`](icg-council/README.md) — wallet verification, linked balances, and Telegram access for the Badlands Council.
 - `tests/` — local and integration tests.
 - `docs/` — design notes, deployment notes, and incident reports.
 
